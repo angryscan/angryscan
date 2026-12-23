@@ -18,6 +18,7 @@ use ads_types::Severity;
 use ads_validate::Verdict;
 
 use crate::error::{SdkError, SdkResult};
+use crate::ffi::connector::{ConnectorCallCancel, ConnectorCancelToken};
 use crate::host::HostContext;
 
 /// Common lifecycle trait implemented by all native `ADS_ABI_V1` plugins.
@@ -919,31 +920,29 @@ pub trait ExtractorPlugin: NativePlugin {
 // 5. Connector
 // ---------------------------------------------------------------------------
 
-/// Object open mode passed to [`ConnectorPlugin::open_object`] (`ADS_CONNECTOR_OPEN_*` in
-/// `spec/c/ads_plugin.h`).
+/// Object open mode passed to [`ConnectorPlugin::open_object`] /
+/// [`ConnectorPlugin::open_object_v2`] (`ADS_CONNECTOR_OPEN_*` in `spec/c/ads_plugin.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum ConnectorOpenMode {
     /// Sequential raw byte read (`ADS_CONNECTOR_OPEN_READ = 1`).
     ///
-    /// **ABI v1.1 status (`spec/c/ads_plugin.h`):** `ads_connector_ops_v1_t` in `ADS_ABI_V1` v1.1
-    /// defines `next_row_batch` for structured record handles and does **not** yet expose a byte-stream
-    /// `read(handle, ...)` method. Connectors that only implement structured record streams should
-    /// return `SdkError::unsupported_dialect(...)` (or `SdkError::invalid_argument(...)`) when
-    /// `open_object` is called with [`ConnectorOpenMode::Read`].
+    /// In `ADS_ABI_V1` v1.4, opened handles are read sequentially via
+    /// [`ConnectorPlugin::read_bytes`] and metadata is captured atomically via
+    /// [`ConnectorPlugin::get_object_meta`]. Tabular-only connectors should reject this mode with
+    /// `SdkError::unsupported(...)`.
     Read = ADS_CONNECTOR_OPEN_READ,
     /// Structured multi-row record stream (`ADS_CONNECTOR_OPEN_RECORD_STREAM = 2`).
     ///
-    /// Opened handles are drained via repeated calls to [`ConnectorPlugin::next_row_batch`] until
-    /// `Ok(None)` is returned, then closed automatically via `close_object` (`Drop`).
+    /// Opened handles are drained via repeated calls to [`ConnectorPlugin::next_row_batch_v2`]
+    /// (or v1.1 [`ConnectorPlugin::next_row_batch`]) until `Ok(None)` is returned, then closed
+    /// automatically via `close_object` (`Drop`).
     RecordStream = ADS_CONNECTOR_OPEN_RECORD_STREAM,
     /// Random-access byte read (`ADS_CONNECTOR_OPEN_RANDOM_ACCESS = 3`).
     ///
-    /// **ABI v1.1 status (`spec/c/ads_plugin.h`):** `ads_connector_ops_v1_t` in `ADS_ABI_V1` v1.1
-    /// does **not** yet expose a `read_at(handle, ...)` method on opened object handles; targeted
-    /// byte/text retrieval for reveal and masking is instead served via
-    /// [`ConnectorPlugin::fetch_locator_slice`]. Connectors that do not support handle-based
-    /// random access should return `SdkError::unsupported_dialect(...)`.
+    /// In `ADS_ABI_V1` v1.4, opened handles support thread-safe (`&self`) random-access reads via
+    /// [`ConnectorPlugin::read_bytes_at`]. Connectors that do not advertise
+    /// `ADS_CONNECTOR_CAP_RANDOM_ACCESS` should reject this mode with `SdkError::unsupported(...)`.
     RandomAccess = ADS_CONNECTOR_OPEN_RANDOM_ACCESS,
 }
 
@@ -1183,6 +1182,12 @@ impl<'a> MutableSlice<'a> {
 
     #[doc(hidden)]
     #[must_use]
+    pub const fn written_len(&self) -> usize {
+        self.written
+    }
+
+    #[doc(hidden)]
+    #[must_use]
     pub const fn output_len(&self) -> usize {
         match self.required_len {
             Some(req) => req,
@@ -1197,57 +1202,292 @@ impl<'a> MutableSlice<'a> {
     }
 }
 
+/// Static capability descriptor advertised by an `ADS_ABI_V1` v1.4 [`ConnectorPlugin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorCapabilities {
+    /// Bitmask of `ADS_CONNECTOR_CAP_*` flags.
+    pub cap_flags: u32,
+    /// Maximum recommended concurrent open handles.
+    pub max_concurrent_opens: u32,
+    /// URI schemes handled by this connector (e.g. `["s3", "s3a"]`).
+    pub uri_schemes: Vec<String>,
+}
+
+impl Default for ConnectorCapabilities {
+    fn default() -> Self {
+        Self {
+            cap_flags: 0,
+            max_concurrent_opens: 1,
+            uri_schemes: Vec::new(),
+        }
+    }
+}
+
+/// Discovery parameters passed to [`ConnectorPlugin::discover_v2`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorDiscoverContext<'a> {
+    /// Read plan kind (`ADS_READ_PLAN_FULL` or `ADS_READ_PLAN_FAST_SCAN`).
+    pub read_plan_kind: u32,
+    /// Maximum file size in bytes (`0` means unlimited).
+    pub max_file_size_bytes: u64,
+    /// Optional JSON array of include glob patterns.
+    pub include_globs_json: Option<&'a str>,
+    /// Optional JSON array of exclude glob patterns.
+    pub exclude_globs_json: Option<&'a str>,
+}
+
+/// Object open options passed to [`ConnectorPlugin::open_object_v2`].
+#[derive(Debug, Clone)]
+pub struct ConnectorOpenOptions<'a> {
+    /// Requested open mode (`Read`, `RecordStream`, `RandomAccess`).
+    pub mode: ConnectorOpenMode,
+    /// Read plan kind (`ADS_READ_PLAN_FULL` or `ADS_READ_PLAN_FAST_SCAN`).
+    pub read_plan_kind: u32,
+    /// Maximum rows to read under `FastScan` pushdown (`0` means unlimited).
+    pub fast_scan_max_rows: u64,
+    /// Maximum bytes to read under `FastScan` pushdown (`0` means unlimited).
+    pub fast_scan_max_bytes: u64,
+    /// Optional opaque cursor for checkpoint resumption.
+    pub resume_cursor: Option<&'a str>,
+    /// Handle-scoped cooperative cancellation token (automatically revoked on `close_object`).
+    pub cancel: ConnectorCancelToken,
+}
+
+/// Atomic object metadata captured from an open READ handle via [`ConnectorPlugin::get_object_meta`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectorObjectMeta {
+    /// Known total byte length of the object.
+    pub total_len: Option<u64>,
+    /// Modification timestamp in nanoseconds since Unix epoch.
+    pub mtime_ns: Option<i64>,
+    /// Whether `read_bytes_at` is supported on this handle.
+    pub supports_random_access: bool,
+    /// Optional `ETag` or inode identifier.
+    pub etag_or_inode: Option<String>,
+    /// Optional MIME content type.
+    pub content_type: Option<String>,
+}
+
+/// Batch of v1.4 structured rows and optional checkpoint cursor returned by
+/// [`ConnectorPlugin::next_row_batch_v2`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorRowBatchV2 {
+    /// Rows in this batch (with 64-bit locator segments).
+    pub rows: Vec<OwnedRecordRow>,
+    /// Optional opaque checkpoint cursor after this batch.
+    pub cursor: Option<String>,
+}
+
+/// Write-back request metadata passed to [`ConnectorPlugin::write_object`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorWriteRequest<'a> {
+    /// Target connector opaque key.
+    pub opaque_key: &'a str,
+    /// Total byte size of the new masked payload.
+    pub total_bytes: u64,
+    /// Optional expected original size in bytes (for SMB TOCTOU verification).
+    pub expected_size_bytes: Option<u64>,
+    /// Optional expected original modification timestamp in nanoseconds.
+    pub expected_mtime_ns: Option<i64>,
+    /// Optional expected original `ETag` (always `None` when `has_expected_etag == 0`).
+    pub expected_etag: Option<&'a str>,
+    /// Optional SHA-256 digest of the new masked payload.
+    pub content_sha256: Option<[u8; 32]>,
+    /// Optional MIME content type for the written object.
+    pub content_type: Option<&'a str>,
+    /// Whether a backup copy must be created before overwriting.
+    pub create_backup_copy: bool,
+    /// Optional backup file extension (e.g. `".bak"`).
+    pub backup_ext: Option<&'a str>,
+}
+
+#[doc(hidden)]
+pub trait ConnectorWriteReaderOps {
+    fn read(&mut self, buf: &mut [u8]) -> SdkResult<usize>;
+    fn is_cancelled(&self) -> bool;
+}
+
+/// Safe streaming payload reader passed to [`ConnectorPlugin::write_object`].
+pub struct ConnectorWriteReader<'a> {
+    ops: &'a mut dyn ConnectorWriteReaderOps,
+}
+
+impl fmt::Debug for ConnectorWriteReader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectorWriteReader")
+            .field("is_cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ConnectorWriteReader<'a> {
+    #[doc(hidden)]
+    pub fn new(ops: &'a mut dyn ConnectorWriteReaderOps) -> Self {
+        Self { ops }
+    }
+
+    /// Reads up to `buf.len()` bytes of masked payload. Returns `0` at EOF.
+    pub fn read_chunk(&mut self, buf: &mut [u8]) -> SdkResult<usize> {
+        self.ops.read(buf)
+    }
+
+    /// Returns `true` if the host cooperatively cancelled the write operation.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.ops.is_cancelled()
+    }
+}
+
+impl Read for ConnectorWriteReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.ops
+            .read(buf)
+            .map_err(|err| io::Error::other(err.to_string()))
+    }
+}
+
+/// Result returned by [`ConnectorPlugin::write_object`] after committing the write.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectorWriteResult {
+    /// Size of the newly written object in bytes.
+    pub new_size_bytes: u64,
+    /// Optional new modification timestamp in nanoseconds since Unix epoch.
+    pub new_mtime_ns: Option<i64>,
+    /// Optional new `ETag` (truncated with `new_etag_truncated = 1` if it exceeds host buffer).
+    pub new_etag: Option<String>,
+    /// Optional SHA-256 digest of the newly written object.
+    pub new_content_sha256: Option<[u8; 32]>,
+}
+
 /// External data source connector plugin (`ADS_PLUGIN_KIND_CONNECTOR`).
 ///
-/// # C-ABI Contract (`ads_connector_ops_v1_t` in `spec/c/ads_plugin.h`)
-///
-/// - `discover`: Enumerates objects/tables/collections and reports them via
-///   [`DiscoverCallbacks`], returning when complete or cancelled.
-/// - `open_object`: Opens an object previously emitted during `discover` by its `opaque_key` in
-///   the requested [`ConnectorOpenMode`], returning an owned `Self::ObjectHandle`.
-///   - [`ConnectorOpenMode::RecordStream`] (`ADS_CONNECTOR_OPEN_RECORD_STREAM`) is the primary
-///     streaming mode supported by `ads_connector_ops_v1_t` v1.1 via [`Self::next_row_batch`].
-///   - [`ConnectorOpenMode::Read`] (`ADS_CONNECTOR_OPEN_READ`) and
-///     [`ConnectorOpenMode::RandomAccess`] (`ADS_CONNECTOR_OPEN_RANDOM_ACCESS`) are reserved in
-///     `ads_plugin.h` for byte-oriented sources, as `ads_connector_ops_v1_t` v1.1 does not yet
-///     expose `read`/`read_at` methods on opened handles. Structured connectors should reject them
-///     with `SdkError::unsupported_dialect(...)`.
-/// - `next_row_batch`: Pulls the next batch of structured rows from `handle`. Returning `Ok(None)`
-///   (or an empty `Vec`) signals EOF (`*out_row_count = 0`). The SDK retains ownership of the
-///   emitted row buffers inside the handle wrapper until the next `next_row_batch` call or
-///   `close_object` (`Drop`).
-/// - `close_object`: Invoked automatically when the host closes the handle by dropping
-///   `Self::ObjectHandle`.
-/// - `fetch_locator_slice`: Fetches raw bytes addressed by `(uri, segments_json)` into the
-///   host-owned [`MutableSlice`], setting `out_buf.len` to the required size and returning
-///   `ADS_ERR_BUFFER_TOO_SMALL` if `out_buf.capacity()` is insufficient.
+/// Supports both `ADS_ABI_V1` v1.1 base methods and additive v1.4 streaming, random-access,
+/// cursor-resume, health-check, and write-back methods.
 pub trait ConnectorPlugin: NativePlugin {
-    /// Per-object cursor/session handle created by [`Self::open_object`] and released on `Drop`.
-    type ObjectHandle: Send + 'static;
+    /// Per-object cursor/session handle created by [`Self::open_object`] or [`Self::open_object_v2`]
+    /// and released on `Drop`. Must be `Sync` to support thread-safe `&self` [`Self::read_bytes_at`].
+    type ObjectHandle: Send + Sync + 'static;
 
-    /// Discovers scannable objects/tables/collections in the configured external source.
+    /// Discovers scannable objects/tables/collections in the configured external source (v1.1).
     fn discover(&self, callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()>;
 
-    /// Opens an object by its `opaque_key` (from [`DiscoveredObject::opaque_key`]) in `mode`.
+    /// Opens an object by its `opaque_key` (from [`DiscoveredObject::opaque_key`]) in `mode` (v1.1).
     fn open_object(
         &self,
         opaque_key: &str,
         mode: ConnectorOpenMode,
     ) -> SdkResult<Self::ObjectHandle>;
 
-    /// Pulls the next batch of structured rows from `handle`, or `Ok(None)` at EOF.
+    /// Pulls the next batch of structured rows from `handle`, or `Ok(None)` at EOF (v1.1).
     fn next_row_batch(
         &self,
         handle: &mut Self::ObjectHandle,
     ) -> SdkResult<Option<Vec<OwnedRecordRow>>>;
 
-    /// Fetches raw bytes for a locator (`uri` + JSON-encoded `segments`) into `out_buf`.
+    /// Fetches raw bytes for a locator (`uri` + JSON-encoded `segments`) into `out_buf` (v1.1).
     fn fetch_locator_slice(
         &self,
         uri: &str,
         segments_json: &[u8],
         out_buf: &mut MutableSlice<'_>,
     ) -> SdkResult<()>;
+
+    /// v1.4: Returns static connector capability flags, concurrency limit, and URI schemes.
+    fn capabilities(&self) -> ConnectorCapabilities {
+        ConnectorCapabilities::default()
+    }
+
+    /// v1.4: Probes connectivity to the configured external source, optionally writing a diagnostic
+    /// UTF-8 detail string into `out_detail`.
+    fn test_connection(
+        &self,
+        _host: &HostContext<'_>,
+        _cancel: &ConnectorCallCancel<'_>,
+        _out_detail: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        Err(SdkError::unsupported("test_connection is not supported"))
+    }
+
+    /// v1.4: Discovers objects with `ReadPlan`, max file size, and glob pushdown context.
+    /// Defaults to delegating to [`Self::discover`].
+    fn discover_v2(
+        &self,
+        _host: &HostContext<'_>,
+        _ctx: &ConnectorDiscoverContext<'_>,
+        callbacks: &mut DiscoverCallbacks<'_>,
+    ) -> SdkResult<()> {
+        self.discover(callbacks)
+    }
+
+    /// v1.4: Opens an object with `ReadPlan`, resume cursor, and cooperative cancellation options.
+    /// Defaults to delegating to [`Self::open_object`].
+    fn open_object_v2(
+        &self,
+        _host: &HostContext<'_>,
+        opaque_key: &str,
+        opts: &ConnectorOpenOptions<'_>,
+    ) -> SdkResult<Self::ObjectHandle> {
+        self.open_object(opaque_key, opts.mode)
+    }
+
+    /// v1.4: Captures atomic metadata from an open handle without a separate `HEAD` request.
+    fn get_object_meta(&self, _handle: &Self::ObjectHandle) -> SdkResult<ConnectorObjectMeta> {
+        Ok(ConnectorObjectMeta::default())
+    }
+
+    /// v1.4: Sequential byte read on an open handle (`Ok(0)` indicates EOF).
+    fn read_bytes(
+        &self,
+        _handle: &mut Self::ObjectHandle,
+        _out_buf: &mut [u8],
+    ) -> SdkResult<usize> {
+        Err(SdkError::unsupported("read_bytes is not supported"))
+    }
+
+    /// v1.4: Thread-safe (`&self`) random-access byte read at `offset` on an open handle (`Ok(0)` at EOF).
+    fn read_bytes_at(
+        &self,
+        _handle: &Self::ObjectHandle,
+        _offset: u64,
+        _out_buf: &mut [u8],
+    ) -> SdkResult<usize> {
+        Err(SdkError::unsupported("read_bytes_at is not supported"))
+    }
+
+    /// v1.4: Pulls the next batch of 64-bit structured rows and optional checkpoint cursor.
+    /// Defaults to delegating to [`Self::next_row_batch`].
+    fn next_row_batch_v2(
+        &self,
+        handle: &mut Self::ObjectHandle,
+    ) -> SdkResult<Option<ConnectorRowBatchV2>> {
+        Ok(self
+            .next_row_batch(handle)?
+            .map(|rows| ConnectorRowBatchV2 { rows, cursor: None }))
+    }
+
+    /// v1.4: Atomically writes masked payload bytes back to the external source.
+    ///
+    /// **No-retry-after-mutation contract:** When `req.create_backup_copy` is `true`, the
+    /// implementation MUST validate `backup_uri.capacity()` (via `backup_uri.write_bytes(...)` or
+    /// `backup_uri.report_required_len(...)`) strictly BEFORE any remote mutation.
+    fn write_object(
+        &self,
+        _host: &HostContext<'_>,
+        _req: &ConnectorWriteRequest<'_>,
+        _reader: &mut ConnectorWriteReader<'_>,
+        _backup_uri: &mut MutableSlice<'_>,
+    ) -> SdkResult<ConnectorWriteResult> {
+        Err(SdkError::unsupported("write_object is not supported"))
+    }
+
+    /// v1.4: Resolves a canonical URI back to its connector `opaque_key` in `out_opaque_key`.
+    fn resolve_uri_to_key(
+        &self,
+        _uri: &str,
+        _out_opaque_key: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        Err(SdkError::unsupported("resolve_uri_to_key is not supported"))
+    }
 }
 
 // ---------------------------------------------------------------------------

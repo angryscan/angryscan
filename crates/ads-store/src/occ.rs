@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_sink::{FindingRecord, SinkError};
+use ads_types::Hmac256;
 use serde::{Deserialize, Serialize};
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
@@ -247,20 +248,22 @@ impl OccSegmentReader {
         Ok(Arc::clone(entry))
     }
 
-    /// Reads and decodes findings belonging to `object_id` across `refs`.
-    pub fn read_object_findings(
+    fn try_for_each_object_record<F>(
         &self,
         object_id: u64,
         refs: &[OccFrameRef],
-    ) -> Result<Vec<FindingRecord>, SinkError> {
+        mut on_record: F,
+    ) -> Result<(), SinkError>
+    where
+        F: FnMut(FindingRecord) -> Result<(), SinkError>,
+    {
         if refs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let mut decompressor = Decompressor::with_prepared_dictionary(&self.decoder_dict)
             .map_err(|err| SinkError::Io(err.to_string()))?;
         let mut seen = HashSet::with_capacity(refs.len());
-        let mut out = Vec::new();
         let mut compressed = Vec::new();
 
         for &frame_ref in refs {
@@ -294,10 +297,64 @@ impl OccSegmentReader {
                 .decompress(&compressed, MAX_OCC_FRAME_UNCOMPRESSED_BYTES)
                 .map_err(|err| SinkError::Io(err.to_string()))?;
 
-            decode_records_filtered(&decompressed, object_id, &mut out)?;
+            decode_records_try_for_each(&decompressed, object_id, &mut on_record)?;
         }
 
+        Ok(())
+    }
+
+    fn for_each_object_record<F>(
+        &self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+        mut on_record: F,
+    ) -> Result<(), SinkError>
+    where
+        F: FnMut(FindingRecord),
+    {
+        self.try_for_each_object_record(object_id, refs, |record| {
+            on_record(record);
+            Ok(())
+        })
+    }
+
+    /// Reads and decodes findings belonging to `object_id` across `refs`.
+    pub fn read_object_findings(
+        &self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+    ) -> Result<Vec<FindingRecord>, SinkError> {
+        let mut out = Vec::new();
+        self.for_each_object_record(object_id, refs, |record| out.push(record))?;
         Ok(out)
+    }
+
+    /// Streams `value_hmac` for each finding belonging to `object_id` across `refs`
+    /// without materializing the full findings list in memory.
+    pub fn for_each_object_hmac<F>(
+        &self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+        mut f: F,
+    ) -> Result<(), SinkError>
+    where
+        F: FnMut(Hmac256),
+    {
+        self.for_each_object_record(object_id, refs, |record| f(record.value_hmac))
+    }
+
+    /// Fallibly streams `value_hmac` for each finding belonging to `object_id` across `refs`,
+    /// short-circuiting on the first callback error.
+    pub fn try_for_each_object_hmac<F>(
+        &self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+        mut f: F,
+    ) -> Result<(), SinkError>
+    where
+        F: FnMut(Hmac256) -> Result<(), SinkError>,
+    {
+        self.try_for_each_object_record(object_id, refs, |record| f(record.value_hmac))
     }
 }
 
@@ -312,11 +369,14 @@ fn encode_record_framed(buf: &mut Vec<u8>, record: &FindingRecord) -> Result<(),
     Ok(())
 }
 
-fn decode_records_filtered(
+fn decode_records_try_for_each<F>(
     frame_bytes: &[u8],
     object_id: u64,
-    out: &mut Vec<FindingRecord>,
-) -> Result<(), SinkError> {
+    on_record: &mut F,
+) -> Result<(), SinkError>
+where
+    F: FnMut(FindingRecord) -> Result<(), SinkError>,
+{
     let mut cursor = frame_bytes;
     while !cursor.is_empty() {
         if cursor.len() < 4 {
@@ -332,7 +392,7 @@ fn decode_records_filtered(
         let record: FindingRecord =
             ciborium::from_reader(payload).map_err(|err| SinkError::Io(err.to_string()))?;
         if record.object_id == object_id {
-            out.push(record);
+            on_record(record)?;
         }
     }
     Ok(())
@@ -508,5 +568,57 @@ mod tests {
             .push(LocatorSegment::Utf8Span { start: 12, end: 34 });
         let with_span_bytes = estimate_record_uncompressed_bytes(&with_span);
         assert_eq!(with_span_bytes, without_span + 32 + 16);
+    }
+
+    #[test]
+    fn for_each_object_hmac_streams_filtered_hmacs_across_frames_and_dedups_refs() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let enc = build_encoder_dictionary();
+        let dec = build_decoder_dictionary();
+
+        let make_rec = |object_id: u64, tag: u8| FindingRecord {
+            object_id,
+            detector_id: DetectorId(0),
+            severity: Severity::High,
+            flags: FindingFlags::EMPTY,
+            value_hmac: Hmac256([tag; 32]),
+            masked_preview: MaskedPreview::new("***"),
+            locator: Locator::file_byte_range("file:///x.txt", 0, 4),
+            confidence_bp: 9000,
+            detector_key: String::from("pii.email"),
+            normalizer: Normalizer::Raw,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: None,
+            sanitized_context: None,
+        };
+
+        let mut w0 = OccSegmentWriter::new(tmp.path(), 0, 0, &enc).expect("w0");
+        let (ref0, _) = w0
+            .write_frame(&[make_rec(10, 0xAA), make_rec(99, 0xFF)])
+            .expect("write f0")
+            .expect("some f0");
+        w0.sync().expect("sync w0");
+
+        let mut w1 = OccSegmentWriter::new(tmp.path(), 1, 0, &enc).expect("w1");
+        let (ref1, _) = w1
+            .write_frame(&[make_rec(10, 0xBB), make_rec(10, 0xAA)])
+            .expect("write f1")
+            .expect("some f1");
+        w1.sync().expect("sync w1");
+
+        let reader = OccSegmentReader::with_dictionary(tmp.path(), dec);
+        let mut hmacs = Vec::new();
+        // Include duplicate ref0 to verify frame deduplication.
+        reader
+            .for_each_object_hmac(10, &[ref0, ref0, ref1], |h| hmacs.push(h))
+            .expect("for_each_object_hmac");
+        assert_eq!(
+            hmacs,
+            vec![
+                Hmac256([0xAA; 32]),
+                Hmac256([0xBB; 32]),
+                Hmac256([0xAA; 32])
+            ]
+        );
     }
 }

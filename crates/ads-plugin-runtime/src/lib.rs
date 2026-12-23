@@ -9,18 +9,21 @@ pub mod verify;
 pub mod wasm_sandbox;
 
 pub use adapters::{
-    AnalyzerLaunchMode, AnalyzerRuntimeBackend, AnalyzerSanitizationStats,
-    DEFAULT_MAX_CONCURRENT_INFERENCES, ExporterRuntimeBackend, ExporterRuntimeSession,
-    ExtractorRuntimeBackend, MAX_CONCURRENT_INFERENCES, MAX_EXTERNAL_LLR,
-    MIN_CONCURRENT_INFERENCES, MIN_EXTERNAL_LLR, PluginAnalyzerAdapter, PluginAnalyzerBackend,
-    PluginAnalyzerConfig, PluginEngineAdapter, PluginExporterAdapter, PluginExporterBackend,
-    PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate,
+    AnalyzerLaunchMode, AnalyzerRuntimeBackend, AnalyzerSanitizationStats, ConnectorCapabilities,
+    ConnectorDiscoverContext, ConnectorObjectMeta, ConnectorOpError, ConnectorOpenMode,
+    ConnectorOpenOptions, ConnectorRecordBatch, ConnectorRuntimeBackend, ConnectorRuntimeHandle,
+    ConnectorWriteRequest, ConnectorWriteResult, DEFAULT_MAX_CONCURRENT_INFERENCES,
+    ExporterRuntimeBackend, ExporterRuntimeSession, ExtractorRuntimeBackend,
+    MAX_CONCURRENT_INFERENCES, MAX_EXTERNAL_LLR, MIN_CONCURRENT_INFERENCES, MIN_EXTERNAL_LLR,
+    PluginAnalyzerAdapter, PluginAnalyzerBackend, PluginAnalyzerConfig, PluginConnectorAdapter,
+    PluginEngineAdapter, PluginExporterAdapter, PluginExporterBackend, PluginExtractorAdapter,
+    PluginExtractorBackend, PluginLocatorDelegate, RemoteObjectWriteBackend,
     parse_max_concurrent_inferences_from_json,
 };
 pub use native_in_process::{
-    INITIAL_ENGINE_MATCH_BUF_CAP, LoadedNativePlugin, NativeEngineCompileOutcome,
-    NativeEngineProgram, NativeEngineRuleStatus, NativeEngineScratch, NativeExportSession,
-    NativeInProcessRuntime,
+    INITIAL_ENGINE_MATCH_BUF_CAP, LoadedNativePlugin, NativeConnectorHandle,
+    NativeConnectorInstance, NativeEngineCompileOutcome, NativeEngineProgram,
+    NativeEngineRuleStatus, NativeEngineScratch, NativeExportSession, NativeInProcessRuntime,
 };
 pub use oop::{
     DEFAULT_MAX_OOP_WORKERS, MAX_OOP_BULK_CHUNK_BYTES, NativeOutOfProcessRuntime,

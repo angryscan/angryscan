@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ads_extract::{OwnedRecordField, ProbeInfo};
 use ads_sink::{ErrorKind, SkipReason};
-use ads_types::SourceFingerprint;
+use ads_types::{ReadPlan, SourceFingerprint};
 
 pub use ads_extract::RandomAccessSource;
 /// Alias for [`ads_extract::RandomAccessSource`] (`&self` `pread`/`seek_read` contract).
@@ -36,6 +36,50 @@ pub trait RecordBatchReader: Send {
     /// Default implementation wraps [`Self::next_batch`] as a single-row batch for 1-row connectors.
     fn next_row_batch(&mut self) -> Result<Option<Vec<Vec<OwnedRecordField>>>, DataSourceError> {
         self.next_batch().map(|opt| opt.map(|row| vec![row]))
+    }
+
+    /// Returns the most recent opaque checkpoint cursor emitted by this stream, if any.
+    ///
+    /// # Batch-Boundary Semantics
+    ///
+    /// A cursor returned by an underlying multi-row batch represents the position *after* all rows
+    /// in that batch have been yielded. When consuming row-by-row via [`Self::next_batch`],
+    /// implementations that buffer multi-row batches MUST NOT advance `checkpoint_cursor()` to the
+    /// batch's cursor until the last row of that buffered batch has been returned, so resuming from
+    /// the checkpoint never skips unconsumed rows. When consuming whole batches via
+    /// [`Self::next_row_batch`], the cursor advances as soon as the batch is returned.
+    fn checkpoint_cursor(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Options passed to [`DataSource::open_with_options`].
+pub struct OpenObjectOptions {
+    /// Optional opaque resume cursor captured from an earlier checkpointed scan.
+    pub resume_cursor: Option<String>,
+    /// Active read plan (`Full` or `FastScan`).
+    pub read_plan: ReadPlan,
+    /// Optional cooperative cancellation predicate.
+    pub cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl Default for OpenObjectOptions {
+    fn default() -> Self {
+        Self {
+            resume_cursor: None,
+            read_plan: ReadPlan::Full,
+            cancel: None,
+        }
+    }
+}
+
+impl fmt::Debug for OpenObjectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenObjectOptions")
+            .field("resume_cursor", &self.resume_cursor)
+            .field("read_plan", &self.read_plan)
+            .field("has_cancel", &self.cancel.is_some())
+            .finish()
     }
 }
 
@@ -146,6 +190,8 @@ pub enum DataSourceError {
     Io(String),
     /// Invalid configuration or malformed source structure.
     CorruptFormat(String),
+    /// Stored resume cursor is no longer valid and must be reset.
+    CursorInvalid(String),
     /// Cooperative cancellation was triggered.
     Cancelled,
 }
@@ -156,7 +202,7 @@ impl DataSourceError {
     pub const fn to_error_kind(&self) -> Option<ErrorKind> {
         match self {
             Self::PermissionDenied(_) => Some(ErrorKind::PermissionDenied),
-            Self::Io(_) => Some(ErrorKind::Io),
+            Self::Io(_) | Self::CursorInvalid(_) => Some(ErrorKind::Io),
             Self::CorruptFormat(_) => Some(ErrorKind::CorruptFormat),
             Self::Cancelled => None,
         }
@@ -169,6 +215,7 @@ impl fmt::Display for DataSourceError {
             Self::PermissionDenied(msg) => write!(f, "permission denied: {msg}"),
             Self::Io(msg) => write!(f, "data source I/O error: {msg}"),
             Self::CorruptFormat(msg) => write!(f, "corrupt format/config: {msg}"),
+            Self::CursorInvalid(msg) => write!(f, "cursor invalid: {msg}"),
             Self::Cancelled => f.write_str("data source operation cancelled"),
         }
     }
@@ -214,4 +261,87 @@ pub trait DataSource: Send + Sync {
 
     /// Opens a previously discovered object for reading.
     fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError>;
+
+    /// Opens a previously discovered object with optional resume cursor, read plan, and cancel hook.
+    fn open_with_options(
+        &self,
+        object: &DiscoveredObject,
+        _opts: &OpenObjectOptions,
+    ) -> Result<OpenedObject, DataSourceError> {
+        self.open(object)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyBatchReader;
+
+    impl RecordBatchReader for DummyBatchReader {
+        fn next_batch(&mut self) -> Result<Option<Vec<OwnedRecordField>>, DataSourceError> {
+            Ok(None)
+        }
+    }
+
+    struct DummySource;
+
+    impl DataSource for DummySource {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn source_id(&self) -> &str {
+            "dummy"
+        }
+
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            Ok(())
+        }
+
+        fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            Ok(OpenedObject::RecordStream(Box::new(DummyBatchReader)))
+        }
+    }
+
+    #[test]
+    fn cursor_invalid_maps_to_io_and_displays_prefix() {
+        let err = DataSourceError::CursorInvalid(String::from("expired token"));
+        assert_eq!(err.to_error_kind(), Some(ErrorKind::Io));
+        assert_eq!(err.to_string(), "cursor invalid: expired token");
+    }
+
+    #[test]
+    fn open_object_options_default_and_debug() {
+        let opts = OpenObjectOptions::default();
+        assert!(opts.resume_cursor.is_none());
+        assert!(matches!(opts.read_plan, ReadPlan::Full));
+        assert!(opts.cancel.is_none());
+        let dbg = format!("{opts:?}");
+        assert!(dbg.contains("OpenObjectOptions"));
+        assert!(dbg.contains("has_cancel: false"));
+    }
+
+    #[test]
+    fn default_open_with_options_and_checkpoint_cursor() {
+        let src = DummySource;
+        let obj = DiscoveredObject {
+            uri: String::from("dummy://1"),
+            source_id: String::from("dummy"),
+            file_name: None,
+            extension: None,
+            mime_hint: None,
+            total_bytes: 0,
+            source_fingerprint: None,
+            opaque_key: String::from("1"),
+        };
+        let opened = src
+            .open_with_options(&obj, &OpenObjectOptions::default())
+            .expect("default open_with_options delegates to open");
+        let OpenedObject::RecordStream(reader) = opened else {
+            panic!("expected RecordStream");
+        };
+        assert_eq!(reader.checkpoint_cursor(), None);
+    }
 }

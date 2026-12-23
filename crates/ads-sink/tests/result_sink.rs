@@ -1719,6 +1719,7 @@ fn discard_staged_object_rolls_back_queued_and_drained_data_and_closed_sink_reje
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn interrupted_trigger_source_checkpoint_and_resume_state_serde_contracts() {
     use serde::de::value::{Error as DeError, MapDeserializer};
     use serde::{Deserialize, Serialize};
@@ -1749,16 +1750,48 @@ fn interrupted_trigger_source_checkpoint_and_resume_state_serde_contracts() {
         assert_eq!(back, trigger);
     }
 
-    // 3. SourceCheckpoint serde roundtrip
+    // 3. SourceCheckpoint serde roundtrip (new partial counters + backward-compatible defaults)
     let cp = SourceCheckpoint {
         object_id: 77,
         source_uri: String::from("s3://bucket/prefix"),
         epoch: 2,
         cursor: String::from("token-abc-123"),
+        scanned_bytes: 12_345,
+        row_count: 500,
+        occurrence_count: 14,
+        detector_ids: vec![DetectorId(1), DetectorId(3)],
+        max_severity: Some(Severity::High),
     };
     let cp_val = cp.serialize(TestSer).expect("serialize SourceCheckpoint");
     let cp_back = SourceCheckpoint::deserialize(cp_val).expect("deserialize SourceCheckpoint");
     assert_eq!(cp_back, cp);
+
+    // 3b. Legacy SourceCheckpoint deserialization without new partial-counter fields
+    let legacy_cp_val = TestDeVal::Map(vec![
+        ("object_id", TestDeVal::U64(55)),
+        (
+            "source_uri",
+            TestDeVal::Str(String::from("pg://db/legacy_table")),
+        ),
+        ("epoch", TestDeVal::U32(1)),
+        ("cursor", TestDeVal::Str(String::from("pk:999"))),
+    ]);
+    let legacy_cp =
+        SourceCheckpoint::deserialize(legacy_cp_val).expect("deserialize legacy SourceCheckpoint");
+    assert_eq!(
+        legacy_cp,
+        SourceCheckpoint {
+            object_id: 55,
+            source_uri: String::from("pg://db/legacy_table"),
+            epoch: 1,
+            cursor: String::from("pk:999"),
+            scanned_bytes: 0,
+            row_count: 0,
+            occurrence_count: 0,
+            detector_ids: Vec::new(),
+            max_severity: None,
+        }
+    );
 
     // 4. ResumeState backward-compatible deserialization without `source_checkpoints`
     let legacy_resume_val = TestDeVal::Map(vec![

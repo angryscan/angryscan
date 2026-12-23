@@ -25,13 +25,15 @@ pub use fingerprint::{
     plan_options_for_sources, plan_options_from_profile,
 };
 pub use mask::{
-    MaskMode, MaskObjectDisposition, MaskObjectResult, MaskRequestOptions, MaskScanReport,
-    MaskService, plan_batch_output_paths, resolve_single_out_path,
+    DEFAULT_MAX_REMOTE_STAGE_BYTES, MaskMode, MaskObjectDisposition, MaskObjectResult,
+    MaskRequestOptions, MaskScanReport, MaskService, plan_batch_output_paths,
+    resolve_single_out_path,
 };
 pub use plugins::{
-    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, InstalledPluginInfo,
-    LoadedWorkspaceEngines, PluginLoadWarning, PluginService, PluginTrustSummary,
-    autoload_workspace_engines_keyless, map_compile_warning,
+    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, ConnectorFactory,
+    ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors, LoadedWorkspaceEngines,
+    OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
+    autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless, map_compile_warning,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use secrets::{

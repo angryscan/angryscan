@@ -2630,7 +2630,7 @@ fn format_locator_resolver_routes_non_file_uri_through_source_provider() {
         ResolveOutcome::UnsupportedLocator
     );
 
-    req.source_provider = Some(&PgMockProvider);
+    req.source_provider = Some(Arc::new(PgMockProvider));
     match resolver.resolve(&req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
             assert_eq!(span.status, SpanVerifyStatus::Verified);
@@ -3785,7 +3785,7 @@ fn non_eml_db_record_is_not_supported_without_delegate_and_falls_back_to_source_
         hmac,
     );
     req.source_uri = Some(sqlite_uri);
-    req.source_provider = Some(&provider);
+    req.source_provider = Some(Arc::new(provider));
 
     match resolver.resolve(&req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
@@ -5340,5 +5340,876 @@ fn gate5_f4_out_of_bounds_external_analyzer_returns_unverifiable_consistently() 
             assert_eq!(span.status, SpanVerifyStatus::Unverifiable);
         }
         other => panic!("expected Unverifiable for JSONL OOB EXTERNAL_ANALYZER, got {other:?}"),
+    }
+}
+
+#[test]
+fn source_byte_reader_lru_cache_short_reads_bounds_and_concurrent_reads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    use ads_extract::SourceByteReader;
+    use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
+
+    struct ShortReadProvider {
+        uri: String,
+        data: Vec<u8>,
+        max_chunk: usize,
+        calls: AtomicUsize,
+    }
+
+    impl SourceLocatorProvider for ShortReadProvider {
+        fn provider_name(&self) -> &'static str {
+            "short-read-test"
+        }
+
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == self.uri
+        }
+
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+
+        fn read_at(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(Some(Vec::new()));
+            };
+            if start >= self.data.len() || len == 0 {
+                return Ok(Some(Vec::new()));
+            }
+            let take = (self.data.len() - start).min(len).min(self.max_chunk);
+            Ok(Some(self.data[start..start + take].to_vec()))
+        }
+
+        fn content_len(&self, uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            if uri == self.uri {
+                Ok(Some(self.data.len() as u64))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    let total_len = 200 * 1024usize; // > 3 blocks of 64 KiB
+    let data: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+    let provider = Arc::new(ShortReadProvider {
+        uri: String::from("s3://bucket/blob.bin"),
+        data: data.clone(),
+        max_chunk: 11_000, // forces multiple short reads per 64 KiB block
+        calls: AtomicUsize::new(0),
+    });
+
+    let reader = Arc::new(SourceByteReader::new(
+        Arc::clone(&provider) as Arc<dyn SourceLocatorProvider>,
+        String::from("s3://bucket/blob.bin"),
+        data.len() as u64,
+    ));
+    assert_eq!(reader.len(), data.len() as u64);
+
+    // First read populates block 0 via short reads
+    let mut buf = vec![0u8; 4096];
+    let n = reader.read_at(123, &mut buf).unwrap();
+    assert_eq!(n, 4096);
+    assert_eq!(&buf[..], &data[123..123 + 4096]);
+    let calls_after_first = provider.calls.load(Ordering::SeqCst);
+    assert!(
+        calls_after_first >= 6,
+        "64 KiB block with 11_000 max_chunk requires >= 6 short reads"
+    );
+
+    // Second read in block 0 hits LRU cache (zero extra provider calls)
+    let mut buf2 = vec![0u8; 1024];
+    assert_eq!(reader.read_at(40_000, &mut buf2).unwrap(), 1024);
+    assert_eq!(&buf2[..], &data[40_000..41_024]);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), calls_after_first);
+
+    // Cross-block read spanning block 0 and block 1
+    let mut cross = vec![0u8; 8192];
+    reader.read_exact_at(65_536 - 4096, &mut cross).unwrap();
+    assert_eq!(&cross[..], &data[65_536 - 4096..65_536 + 4096]);
+
+    // EOF / out-of-bounds
+    let mut tail = vec![0u8; 64];
+    let tail_n = reader.read_at(data.len() as u64 - 10, &mut tail).unwrap();
+    assert_eq!(tail_n, 10);
+    assert_eq!(&tail[..10], &data[data.len() - 10..]);
+    assert_eq!(reader.read_at(data.len() as u64, &mut tail).unwrap(), 0);
+    assert_eq!(
+        reader.read_at(data.len() as u64 + 100, &mut tail).unwrap(),
+        0
+    );
+
+    // Concurrent &self reads across threads
+    let mut handles = Vec::new();
+    for t in 0..4usize {
+        let r = Arc::clone(&reader);
+        let expected = data.clone();
+        handles.push(thread::spawn(move || {
+            for step in 0..8usize {
+                let off = ((t * 17 + step * 31) * 512) % (expected.len() - 2048);
+                let mut local = vec![0u8; 2048];
+                r.read_exact_at(off as u64, &mut local).unwrap();
+                assert_eq!(&local[..], &expected[off..off + 2048]);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn format_locator_resolver_remote_random_access_sequential_staging_and_fallback() {
+    use std::io::Cursor;
+
+    use ads_reveal::{
+        ResolveLocatorRequest, RevealContextService, SourceLocatorProvider, SourceProviderError,
+        SourceSlice,
+    };
+
+    struct RemoteBytesProvider {
+        uri: String,
+        bytes: Vec<u8>,
+        allow_random_access: bool,
+        allow_sequential: bool,
+    }
+
+    impl SourceLocatorProvider for RemoteBytesProvider {
+        fn provider_name(&self) -> &'static str {
+            "remote-bytes-test"
+        }
+
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == self.uri
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if uri != self.uri {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            let Some((start, end)) = ads_reveal::extract_flat_file_range(locator) else {
+                return Err(SourceProviderError::UnsupportedLocator);
+            };
+            let s = usize::try_from(start.saturating_sub(context_bytes as u64)).unwrap_or(0);
+            let e = usize::try_from(end.saturating_add(context_bytes as u64))
+                .unwrap_or(self.bytes.len())
+                .min(self.bytes.len());
+            Ok(SourceSlice::from_bytes(self.bytes[s..e].to_vec())
+                .with_base_offset(s as u64)
+                .with_total_len(self.bytes.len() as u64))
+        }
+
+        fn read_at(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            if !self.allow_random_access || uri != self.uri {
+                return Ok(None);
+            }
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(Some(Vec::new()));
+            };
+            if start >= self.bytes.len() {
+                return Ok(Some(Vec::new()));
+            }
+            let end = start.saturating_add(len).min(self.bytes.len());
+            Ok(Some(self.bytes[start..end].to_vec()))
+        }
+
+        fn content_len(&self, uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            if !self.allow_random_access || uri != self.uri {
+                return Ok(None);
+            }
+            Ok(Some(self.bytes.len() as u64))
+        }
+
+        fn open_sequential(
+            &self,
+            uri: &str,
+        ) -> Result<Option<Box<dyn std::io::Read + Send>>, SourceProviderError> {
+            if !self.allow_sequential || uri != self.uri {
+                return Ok(None);
+            }
+            Ok(Some(Box::new(Cursor::new(self.bytes.clone()))))
+        }
+    }
+
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x71u8; 32]);
+    let resolver = FormatLocatorResolver::new();
+
+    // 1. supports_remote accepts remote [FileByteRange] without local file, while local supports() does not claim .txt
+    let txt_loc = Locator::file_byte_range("s3://bucket/note.txt", 0, 10);
+    assert!(resolver.supports_remote("s3://bucket/note.txt", Path::new("note.txt"), &txt_loc));
+    assert!(!resolver.supports(Path::new("/nonexistent/note.txt"), &txt_loc));
+
+    // 2. Remote CSV resolved via SourceByteReader (no local file on disk!)
+    let csv_bytes = b"id,email,note\n1,alice@example.com,ok\n".to_vec();
+    let csv_uri = "s3://bucket/exports/users.csv?versionId=42#top";
+    let csv_findings = scan_bytes_to_findings(&plan, &key, "users.csv", &csv_bytes);
+    let csv_email = csv_findings
+        .iter()
+        .find(|f| f.detector_key == "global.contact.email")
+        .expect("csv email finding");
+    let mut remote_csv_loc = csv_email.locator.clone();
+    remote_csv_loc.source_uri = String::from(csv_uri);
+
+    let csv_provider: Arc<dyn SourceLocatorProvider> = Arc::new(RemoteBytesProvider {
+        uri: String::from(csv_uri),
+        bytes: csv_bytes.clone(),
+        allow_random_access: true,
+        allow_sequential: false,
+    });
+    let mut csv_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &remote_csv_loc,
+        "global.contact.email",
+        *key.key_id(),
+        csv_email.value_hmac,
+    );
+    csv_req.source_uri = Some(csv_uri);
+    csv_req.source_provider = Some(Arc::clone(&csv_provider));
+
+    match resolver.resolve(&csv_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "alice@example.com");
+            assert_eq!(span.metadata.format.as_deref(), Some("csv"));
+        }
+        other => panic!("expected remote CSV Resolved via SourceByteReader, got {other:?}"),
+    }
+
+    // Also verify end-to-end via RevealContextService with supports_remote
+    let service = RevealContextService::new(Arc::clone(&plan))
+        .with_resolver(Box::new(FormatLocatorResolver::new()));
+    let mut ctx_req = ads_reveal::RevealContextRequest::new(
+        Path::new(""),
+        &remote_csv_loc,
+        "global.contact.email",
+        *key.key_id(),
+        csv_email.value_hmac,
+    );
+    ctx_req.source_uri = Some(csv_uri);
+    ctx_req.mode = ads_reveal::ContextDisplayMode::Raw;
+    match service.reveal_context_with_provider(&ctx_req, &key, Some(Arc::clone(&csv_provider))) {
+        ads_reveal::RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            metadata,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("alice@example.com")
+            );
+            assert_eq!(metadata.format.as_deref(), Some("csv"));
+        }
+        other => panic!("expected remote CSV Revealed via RevealContextService, got {other:?}"),
+    }
+
+    // 3. Remote disguised RTF (no .rtf extension!) resolved via SourceByteReader magic probe
+    let rtf_bytes = br"{\rtf1\ansi Contact alice@example.com now}".to_vec();
+    let rtf_uri = "https://files.example.com/download/blob_without_ext?token=1";
+    let rtf_findings = scan_bytes_to_findings(&plan, &key, "blob_without_ext", &rtf_bytes);
+    let rtf_email = rtf_findings
+        .iter()
+        .find(|f| f.detector_key == "global.contact.email")
+        .expect("rtf email finding");
+    let mut remote_rtf_loc = rtf_email.locator.clone();
+    remote_rtf_loc.source_uri = String::from(rtf_uri);
+    let rtf_provider: Arc<dyn SourceLocatorProvider> = Arc::new(RemoteBytesProvider {
+        uri: String::from(rtf_uri),
+        bytes: rtf_bytes,
+        allow_random_access: true,
+        allow_sequential: false,
+    });
+    let mut rtf_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &remote_rtf_loc,
+        "global.contact.email",
+        *key.key_id(),
+        rtf_email.value_hmac,
+    );
+    rtf_req.source_uri = Some(rtf_uri);
+    rtf_req.source_provider = Some(rtf_provider);
+    match resolver.resolve(&rtf_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "alice@example.com");
+            assert_eq!(span.metadata.format.as_deref(), Some("rtf"));
+        }
+        other => panic!("expected remote disguised RTF Resolved, got {other:?}"),
+    }
+
+    // 4. Sequential temp staging when read_at/content_len unavailable, plus limit rejection
+    let seq_provider: Arc<dyn SourceLocatorProvider> = Arc::new(RemoteBytesProvider {
+        uri: String::from(csv_uri),
+        bytes: csv_bytes.clone(),
+        allow_random_access: false,
+        allow_sequential: true,
+    });
+    let mut seq_req = csv_req.clone();
+    seq_req.source_provider = Some(Arc::clone(&seq_provider));
+    match resolver.resolve(&seq_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "alice@example.com");
+            assert_eq!(span.metadata.format.as_deref(), Some("csv"));
+        }
+        other => panic!("expected sequential staged CSV Resolved, got {other:?}"),
+    }
+
+    let tight_resolver = FormatLocatorResolver::new().with_max_reveal_stage_bytes(10);
+    match tight_resolver.resolve(&seq_req, &catalog, &key) {
+        ResolveOutcome::IoError(msg) => {
+            assert!(
+                msg.contains("limit") || msg.contains("exceeded"),
+                "expected stage limit error message, got: {msg}"
+            );
+        }
+        other => panic!("expected IoError when exceeding max_reveal_stage_bytes, got {other:?}"),
+    }
+
+    // 5. Non-format non-file:// URI (.txt without RTF magic) falls back to resolve_with_source_provider
+    let txt_bytes = b"hello alice@example.com world".to_vec();
+    let txt_uri = "s3://bucket/readme.txt";
+    let start = 6u64;
+    let end = start + "alice@example.com".len() as u64;
+    let txt_email_loc = Locator::file_byte_range(txt_uri, start, end);
+    let txt_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        b"alice@example.com",
+    );
+    let txt_provider: Arc<dyn SourceLocatorProvider> = Arc::new(RemoteBytesProvider {
+        uri: String::from(txt_uri),
+        bytes: txt_bytes,
+        allow_random_access: true,
+        allow_sequential: false,
+    });
+    let mut txt_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &txt_email_loc,
+        "global.contact.email",
+        *key.key_id(),
+        txt_hmac,
+    );
+    txt_req.source_uri = Some(txt_uri);
+    txt_req.source_provider = Some(txt_provider);
+    match resolver.resolve(&txt_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "alice@example.com");
+            assert_eq!(span.metadata.format, None);
+        }
+        other => panic!("expected non-format .txt fallback Resolved, got {other:?}"),
+    }
+}
+
+#[test]
+fn default_mask_dispatcher_can_handle_rejects_pdf_and_accepts_csv_without_disk_io() {
+    use ads_reveal::{MaskItem, MaskOptions};
+    use ads_types::Hmac256;
+
+    let dispatcher = ads_extract::default_mask_dispatcher();
+    let opts = MaskOptions::default();
+
+    let pdf_item = MaskItem::new(
+        Locator::file_byte_range("s3://bucket/nonexistent.pdf", 0, 10),
+        "global.contact.email",
+        [0u8; 32],
+        Hmac256([0u8; 32]),
+    );
+    assert!(!dispatcher.can_handle(
+        Path::new("nonexistent.pdf"),
+        std::slice::from_ref(&pdf_item),
+        &opts
+    ));
+
+    let csv_item = MaskItem::new(
+        Locator::file_byte_range("s3://bucket/nonexistent.csv", 0, 10),
+        "global.contact.email",
+        [0u8; 32],
+        Hmac256([0u8; 32]),
+    );
+    assert!(dispatcher.can_handle(
+        Path::new("nonexistent.csv"),
+        std::slice::from_ref(&csv_item),
+        &opts
+    ));
+}
+
+#[test]
+fn source_byte_reader_evicts_lru_blocks_beyond_4_mib_cap() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ads_extract::SourceByteReader;
+    use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
+
+    struct BlockCountingProvider {
+        total_len: u64,
+        calls: AtomicUsize,
+    }
+
+    impl SourceLocatorProvider for BlockCountingProvider {
+        fn provider_name(&self) -> &'static str {
+            "block-counting"
+        }
+        fn supports(&self, _uri: &str, _locator: &Locator) -> bool {
+            true
+        }
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+        fn read_at(
+            &self,
+            _uri: &str,
+            offset: u64,
+            len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let avail = usize::try_from(self.total_len.saturating_sub(offset)).unwrap_or(0);
+            let take = avail.min(len);
+            let block_tag = ((offset / 65_536) % 251) as u8;
+            Ok(Some(vec![block_tag; take]))
+        }
+        fn content_len(&self, _uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            Ok(Some(self.total_len))
+        }
+    }
+
+    // 66 blocks * 64 KiB > 64-block (4 MiB) LRU cap
+    let total_blocks = 66u64;
+    let provider = Arc::new(BlockCountingProvider {
+        total_len: total_blocks * 65_536,
+        calls: AtomicUsize::new(0),
+    });
+    let reader = SourceByteReader::new(
+        Arc::clone(&provider) as Arc<dyn SourceLocatorProvider>,
+        String::from("s3://bucket/large.bin"),
+        total_blocks * 65_536,
+    );
+
+    let mut byte = [0u8; 1];
+    for blk in 0..total_blocks {
+        reader.read_exact_at(blk * 65_536, &mut byte).unwrap();
+        assert_eq!(byte[0], (blk % 251) as u8);
+    }
+    let calls_after_fill = provider.calls.load(Ordering::SeqCst);
+    assert_eq!(calls_after_fill, total_blocks as usize);
+
+    // Most recently used block (65) is still cached -> 0 extra provider calls
+    reader.read_exact_at(65 * 65_536 + 100, &mut byte).unwrap();
+    assert_eq!(provider.calls.load(Ordering::SeqCst), calls_after_fill);
+
+    // Least recently used block (0) was evicted -> re-reading triggers a provider call
+    reader.read_exact_at(0, &mut byte).unwrap();
+    assert_eq!(byte[0], 0);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), calls_after_fill + 1);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn remote_resolver_short_read_rtf_sequential_txt_fallback_and_preflight_order() {
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ads_reveal::{
+        ResolveLocatorRequest, SourceLocatorProvider, SourceProviderError, SourceSlice,
+    };
+
+    struct InstrumentedProvider {
+        uri: String,
+        bytes: Vec<u8>,
+        max_read_at_chunk: usize,
+        allow_random_access: bool,
+        allow_sequential: bool,
+        io_calls: AtomicUsize,
+    }
+
+    impl SourceLocatorProvider for InstrumentedProvider {
+        fn provider_name(&self) -> &'static str {
+            "instrumented-remote"
+        }
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == self.uri
+        }
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            locator: &Locator,
+            context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if uri != self.uri {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            let Some((start, end)) = ads_reveal::extract_flat_file_range(locator) else {
+                return Err(SourceProviderError::UnsupportedLocator);
+            };
+            let s = usize::try_from(start.saturating_sub(context_bytes as u64)).unwrap_or(0);
+            let e = usize::try_from(end.saturating_add(context_bytes as u64))
+                .unwrap_or(self.bytes.len())
+                .min(self.bytes.len());
+            Ok(SourceSlice::from_bytes(self.bytes[s..e].to_vec())
+                .with_base_offset(s as u64)
+                .with_total_len(self.bytes.len() as u64))
+        }
+        fn read_at(
+            &self,
+            uri: &str,
+            offset: u64,
+            len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            self.io_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.allow_random_access || uri != self.uri {
+                return Ok(None);
+            }
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(Some(Vec::new()));
+            };
+            if start >= self.bytes.len() {
+                return Ok(Some(Vec::new()));
+            }
+            let take = (self.bytes.len() - start)
+                .min(len)
+                .min(self.max_read_at_chunk);
+            Ok(Some(self.bytes[start..start + take].to_vec()))
+        }
+        fn content_len(&self, uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            self.io_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.allow_random_access || uri != self.uri {
+                return Ok(None);
+            }
+            Ok(Some(self.bytes.len() as u64))
+        }
+        fn open_sequential(
+            &self,
+            uri: &str,
+        ) -> Result<Option<Box<dyn std::io::Read + Send>>, SourceProviderError> {
+            self.io_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.allow_sequential || uri != self.uri {
+                return Ok(None);
+            }
+            Ok(Some(Box::new(Cursor::new(self.bytes.clone()))))
+        }
+    }
+
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x72u8; 32]);
+
+    // F2: short-read provider returning only 3 bytes per read_at still detects RTF magic
+    let rtf_bytes = br"{\rtf1\ansi Contact alice@example.com now}".to_vec();
+    let rtf_uri = "https://files.example.com/no_ext_short_read";
+    let rtf_findings = scan_bytes_to_findings(&plan, &key, "no_ext_short_read", &rtf_bytes);
+    let rtf_email = rtf_findings
+        .iter()
+        .find(|f| f.detector_key == "global.contact.email")
+        .expect("rtf email");
+    let mut rtf_loc = rtf_email.locator.clone();
+    rtf_loc.source_uri = String::from(rtf_uri);
+    let short_rtf_prov = Arc::new(InstrumentedProvider {
+        uri: String::from(rtf_uri),
+        bytes: rtf_bytes.clone(),
+        max_read_at_chunk: 3, // shorter than "{\rtf" (5 bytes)!
+        allow_random_access: true,
+        allow_sequential: false,
+        io_calls: AtomicUsize::new(0),
+    });
+    let mut rtf_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &rtf_loc,
+        "global.contact.email",
+        *key.key_id(),
+        rtf_email.value_hmac,
+    );
+    rtf_req.source_uri = Some(rtf_uri);
+    rtf_req.source_provider = Some(Arc::clone(&short_rtf_prov) as Arc<dyn SourceLocatorProvider>);
+    match FormatLocatorResolver::new().resolve(&rtf_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "alice@example.com");
+            assert_eq!(span.metadata.format.as_deref(), Some("rtf"));
+        }
+        other => panic!("expected short-read RTF Resolved, got {other:?}"),
+    }
+
+    // F1: sequential-only .txt larger than max_reveal_stage_bytes falls back without staging
+    let txt_bytes = b"prefix padding hello alice@example.com trailing padding".to_vec();
+    let txt_uri = "https://files.example.com/large_note.txt";
+    let start = txt_bytes
+        .windows(b"alice@example.com".len())
+        .position(|w| w == b"alice@example.com")
+        .unwrap() as u64;
+    let end = start + b"alice@example.com".len() as u64;
+    let txt_loc = Locator::file_byte_range(txt_uri, start, end);
+    let txt_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        b"alice@example.com",
+    );
+    let seq_txt_prov = Arc::new(InstrumentedProvider {
+        uri: String::from(txt_uri),
+        bytes: txt_bytes,
+        max_read_at_chunk: 64,
+        allow_random_access: false,
+        allow_sequential: true,
+        io_calls: AtomicUsize::new(0),
+    });
+    let mut txt_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &txt_loc,
+        "global.contact.email",
+        *key.key_id(),
+        txt_hmac,
+    );
+    txt_req.source_uri = Some(txt_uri);
+    txt_req.source_provider = Some(Arc::clone(&seq_txt_prov) as Arc<dyn SourceLocatorProvider>);
+    // Tight limit (10 bytes) < txt_bytes.len() — must fall back to resolve_with_source_provider, NOT IoError!
+    let tight = FormatLocatorResolver::new().with_max_reveal_stage_bytes(10);
+    match tight.resolve(&txt_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "alice@example.com");
+        }
+        other => panic!("expected sequential .txt > stage limit to fall back, got {other:?}"),
+    }
+
+    // F1 (RTF chained prefix): sequential-only disguised RTF probes 64B and chains prefix into stage
+    let seq_rtf_prov = Arc::new(InstrumentedProvider {
+        uri: String::from(rtf_uri),
+        bytes: rtf_bytes,
+        max_read_at_chunk: 64,
+        allow_random_access: false,
+        allow_sequential: true,
+        io_calls: AtomicUsize::new(0),
+    });
+    let mut seq_rtf_req = rtf_req.clone();
+    seq_rtf_req.source_provider = Some(Arc::clone(&seq_rtf_prov) as Arc<dyn SourceLocatorProvider>);
+    match FormatLocatorResolver::new().resolve(&seq_rtf_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), "alice@example.com");
+            assert_eq!(span.metadata.format.as_deref(), Some("rtf"));
+        }
+        other => panic!("expected sequential chained RTF Resolved, got {other:?}"),
+    }
+
+    // F3: preflight fails fast on KeyUnavailable / DetectorNotFound with 0 remote I/O calls
+    let preflight_prov = Arc::new(InstrumentedProvider {
+        uri: String::from(txt_uri),
+        bytes: Vec::new(),
+        max_read_at_chunk: 64,
+        allow_random_access: true,
+        allow_sequential: true,
+        io_calls: AtomicUsize::new(0),
+    });
+    let mut bad_key_req = txt_req.clone();
+    bad_key_req.key_id = [0xFF; 32];
+    bad_key_req.source_provider =
+        Some(Arc::clone(&preflight_prov) as Arc<dyn SourceLocatorProvider>);
+    assert_eq!(
+        FormatLocatorResolver::new().resolve(&bad_key_req, &catalog, &key),
+        ResolveOutcome::KeyUnavailable
+    );
+    assert_eq!(
+        preflight_prov.io_calls.load(Ordering::SeqCst),
+        0,
+        "preflight must reject KeyUnavailable before any remote I/O"
+    );
+
+    let mut bad_det_req = txt_req;
+    bad_det_req.detector_key = "nonexistent.detector";
+    bad_det_req.source_provider =
+        Some(Arc::clone(&preflight_prov) as Arc<dyn SourceLocatorProvider>);
+    assert_eq!(
+        FormatLocatorResolver::new().resolve(&bad_det_req, &catalog, &key),
+        ResolveOutcome::DetectorNotFound
+    );
+    assert_eq!(
+        preflight_prov.io_calls.load(Ordering::SeqCst),
+        0,
+        "preflight must reject DetectorNotFound before any remote I/O"
+    );
+}
+
+#[test]
+fn remote_non_format_uri_rtf_probe_io_error_falls_back_to_source_provider() {
+    use ads_reveal::{
+        ResolveLocatorRequest, SourceLocatorProvider, SourceProviderError, SourceSlice,
+    };
+
+    #[derive(Clone, Copy)]
+    enum ProbeFault {
+        ContentLen,
+        ReadAt,
+        OpenSequential,
+        ReadSequentialHead,
+    }
+
+    struct FailingHeadReader;
+    impl std::io::Read for FailingHeadReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other(
+                "simulated sequential head read error",
+            ))
+        }
+    }
+
+    struct FailingProbeProvider {
+        uri: String,
+        bytes: Vec<u8>,
+        fault: ProbeFault,
+    }
+
+    impl SourceLocatorProvider for FailingProbeProvider {
+        fn provider_name(&self) -> &'static str {
+            "failing-probe-provider"
+        }
+
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == self.uri
+        }
+
+        fn read_locator_slice(
+            &self,
+            uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            if uri != self.uri {
+                return Err(SourceProviderError::UnsupportedLocator);
+            }
+            Ok(SourceSlice::from_bytes(self.bytes.clone())
+                .with_base_offset(0)
+                .with_total_len(self.bytes.len() as u64))
+        }
+
+        fn content_len(&self, uri: &str) -> Result<Option<u64>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            match self.fault {
+                ProbeFault::ContentLen => Err(SourceProviderError::Io(String::from(
+                    "simulated HEAD error",
+                ))),
+                ProbeFault::ReadAt => Ok(Some(self.bytes.len() as u64)),
+                ProbeFault::OpenSequential | ProbeFault::ReadSequentialHead => Ok(None),
+            }
+        }
+
+        fn read_at(
+            &self,
+            uri: &str,
+            _offset: u64,
+            _len: usize,
+        ) -> Result<Option<Vec<u8>>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            match self.fault {
+                ProbeFault::ReadAt => Err(SourceProviderError::Io(String::from(
+                    "simulated range GET error",
+                ))),
+                _ => Ok(None),
+            }
+        }
+
+        fn open_sequential(
+            &self,
+            uri: &str,
+        ) -> Result<Option<Box<dyn std::io::Read + Send>>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            match self.fault {
+                ProbeFault::OpenSequential => Err(SourceProviderError::Io(String::from(
+                    "simulated stream open error",
+                ))),
+                ProbeFault::ReadSequentialHead => Ok(Some(Box::new(FailingHeadReader))),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x55; 32]);
+
+    let txt_uri = "https://files.example.com/report.txt";
+    let txt_bytes = b"hello alice@example.com world".to_vec();
+    let start = txt_bytes
+        .windows(b"alice@example.com".len())
+        .position(|w| w == b"alice@example.com")
+        .unwrap() as u64;
+    let end = start + b"alice@example.com".len() as u64;
+    let loc = Locator::file_byte_range(txt_uri, start, end);
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        b"alice@example.com",
+    );
+
+    let resolver = FormatLocatorResolver::new();
+    for fault in [
+        ProbeFault::ContentLen,
+        ProbeFault::ReadAt,
+        ProbeFault::OpenSequential,
+        ProbeFault::ReadSequentialHead,
+    ] {
+        let provider: Arc<dyn SourceLocatorProvider> = Arc::new(FailingProbeProvider {
+            uri: String::from(txt_uri),
+            bytes: txt_bytes.clone(),
+            fault,
+        });
+        let mut req = ResolveLocatorRequest::new(
+            Path::new(""),
+            &loc,
+            "global.contact.email",
+            *key.key_id(),
+            hmac,
+        );
+        req.source_uri = Some(txt_uri);
+        req.source_provider = Some(provider);
+
+        match resolver.resolve(&req, &catalog, &key) {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), "alice@example.com");
+            }
+            other => panic!(
+                "expected fallback to resolve_with_source_provider on RTF probe I/O error, got {other:?}"
+            ),
+        }
     }
 }

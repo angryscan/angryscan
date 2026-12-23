@@ -11,6 +11,8 @@ pub mod vault;
 pub mod verify;
 #[cfg(windows)]
 mod windows_acl;
+#[cfg(windows)]
+pub use windows_acl::set_restricted_file_dacl;
 
 pub use ads_mask::MaskConfig;
 pub use context::{
@@ -38,6 +40,7 @@ pub use masker::{
 pub use resolver::{
     DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest,
     ResolveOutcome, ResolvedContextMeta, ResolvedLocatorSpan, resolve_with_source_provider,
+    uri_name_hint_path,
 };
 pub use reveal::{
     ObjectRevealOutcome, ObjectRevealRequest, OnDemandReveal, RevealOptions, RevealOutcome,

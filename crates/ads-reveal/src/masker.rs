@@ -145,10 +145,15 @@ impl TruncatedMaskTarget {
 /// Non-fatal warning emitted alongside [`MaskOutcome::Masked`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaskWarning {
-    /// `--backup-ext` created a backup file that still contains unmasked raw PII.
+    /// `--backup-ext` created a backup copy (local file or remote backup URI) that still contains unmasked raw PII.
     BackupContainsRawPii {
-        /// Path to the created backup file.
+        /// Local backup file path or remote backup URI (`backup_uri`).
         backup_path: PathBuf,
+    },
+    /// Remote `--in-place` masking fell back to writing the masked copy locally (`--fallback-out`).
+    FallbackWrittenLocally {
+        /// Local destination path where the masked output was written.
+        output_path: PathBuf,
     },
     /// In XLSX masking, the shared string slot remained referenced by other cells and was kept intact.
     SharedStringStillReferenced {
@@ -265,9 +270,11 @@ pub enum MaskOutcome {
     /// An `EXTERNAL_ANALYZER` target lacked an exact verifiable span (or `LOCATORS_TRUNCATED` /
     /// invalid UTF-8 offset); destructive masking aborted safely without modifying the file.
     AbortedUnverifiable,
-    /// Source file has `FILE_ATTRIBUTE_READONLY` set on Windows in `--in-place` mode.
+    /// Target is read-only or permission-denied in `--in-place` mode (e.g. local read-only file
+    /// or remote storage without `--fallback-out`).
     AbortedReadOnly,
-    /// Target file remained locked across all `persist()` retries on Windows.
+    /// Target remained locked or encountered a sharing violation during commit (local retries
+    /// exhausted or remote object locked).
     AbortedFileLocked,
     /// Masked text contains a character unrepresentable in the target single-byte encoding.
     AbortedEncodingUnmappable {
@@ -276,9 +283,10 @@ pub enum MaskOutcome {
         /// Unmappable mask character from [`MaskConfig`].
         mask_char: char,
     },
-    /// Backup path constructed via `--backup-ext` already exists; aborted without overwriting.
+    /// Backup target constructed via `--backup-ext` (local file path or remote `backup_uri`)
+    /// already exists; aborted without overwriting.
     AbortedBackupExists {
-        /// Existing backup file path.
+        /// Existing local backup file path or remote backup URI.
         backup_path: PathBuf,
     },
     /// Output path in `--out` mode already exists and `overwrite_output` is `false`.

@@ -33,6 +33,12 @@ pub enum PluginCommand {
         /// Installed plugin module identifier.
         #[arg(value_name = "ID")]
         id: String,
+        /// Display localized UI field descriptors from `config.schema.json` and `locales/*.ftl`.
+        #[arg(long)]
+        ui_fields: bool,
+        /// Override locale used when rendering `--ui-fields` (defaults to CLI `--lang` / workspace locale).
+        #[arg(long, value_name = "LOCALE", requires = "ui_fields")]
+        locale: Option<String>,
     },
     /// Verify an `.adsbundle` archive offline in O(1)-RAM streaming mode.
     Verify {
@@ -139,7 +145,11 @@ pub fn execute_plugin(global: &GlobalArgs, args: PluginArgs) -> CmdResult {
 
     match args.command {
         PluginCommand::List => cmd_list(svc, global, &localizer)?,
-        PluginCommand::Info { id } => cmd_info(svc, &id, global, &localizer)?,
+        PluginCommand::Info {
+            id,
+            ui_fields,
+            locale,
+        } => cmd_info(svc, &id, ui_fields, locale.as_deref(), global, &localizer)?,
         PluginCommand::Verify {
             bundle,
             pubkeys,
@@ -198,9 +208,44 @@ fn cmd_list(
 fn cmd_info(
     svc: PluginService<'_>,
     id: &str,
+    ui_fields: bool,
+    locale: Option<&str>,
     global: &GlobalArgs,
     localizer: &ads_app::Localizer,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if ui_fields {
+        let effective_locale = locale.unwrap_or_else(|| localizer.locale());
+        let fields = svc
+            .ui_fields(id, effective_locale)
+            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+        if global.json {
+            return print_json(&fields);
+        }
+        if fields.is_empty() {
+            println!("no UI fields declared for plugin '{id}'");
+            return Ok(());
+        }
+        println!(
+            "{:<24} {:<14} {:<10} {:<24} DESCRIPTION",
+            "KEY", "WIDGET", "REQUIRED", "LABEL"
+        );
+        for field in &fields {
+            let widget = serde_json::to_value(field.widget)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{:?}", field.widget));
+            println!(
+                "{:<24} {:<14} {:<10} {:<24} {}",
+                field.key,
+                widget,
+                if field.required { "yes" } else { "no" },
+                field.label,
+                field.description.as_deref().unwrap_or("-"),
+            );
+        }
+        return Ok(());
+    }
+
     let info = svc
         .info(id)
         .map_err(|err| localize_and_emit_app_hint(err, localizer))?;

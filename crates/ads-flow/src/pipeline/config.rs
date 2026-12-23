@@ -535,7 +535,7 @@ pub(crate) struct PipelineShared<'a> {
     pub(crate) object_telemetry: Option<Arc<ObjectTelemetryWriter>>,
     io_slab_inflight_bytes: Arc<AtomicU64>,
     next_object_id: AtomicU64,
-    fatal_abort: AtomicBool,
+    fatal_abort: Arc<AtomicBool>,
     first_fatal_error: Mutex<Option<PipelineError>>,
 }
 
@@ -570,13 +570,22 @@ impl<'a> PipelineShared<'a> {
             .as_ref()
             .map_or(config.epoch, |rs| config.epoch.max(rs.epoch));
         let initial_object_id = config.resume_state.as_ref().map_or(1, |rs| {
-            let max_cp = rs
+            let max_giant_cp = rs
                 .giant_checkpoints
                 .values()
                 .map(|cp| cp.object_id.saturating_add(1))
                 .max()
                 .unwrap_or(1);
-            rs.next_object_id.max(max_cp).max(1)
+            let max_source_cp = rs
+                .source_checkpoints
+                .values()
+                .map(|cp| cp.object_id.saturating_add(1))
+                .max()
+                .unwrap_or(1);
+            rs.next_object_id
+                .max(max_giant_cp)
+                .max(max_source_cp)
+                .max(1)
         });
         let extractor_cpu_threads = config.effective_extractor_cpu_threads();
         let cpu_thread_limiter = Arc::new(CpuThreadLimiter::new(extractor_cpu_threads));
@@ -598,7 +607,7 @@ impl<'a> PipelineShared<'a> {
             object_telemetry: None,
             io_slab_inflight_bytes: Arc::new(AtomicU64::new(0)),
             next_object_id: AtomicU64::new(initial_object_id),
-            fatal_abort: AtomicBool::new(false),
+            fatal_abort: Arc::new(AtomicBool::new(false)),
             first_fatal_error: Mutex::new(None),
         }
     }
@@ -683,6 +692,19 @@ impl<'a> PipelineShared<'a> {
 
     pub(crate) fn is_stopping(&self) -> bool {
         self.is_cancelling() || self.is_pausing()
+    }
+
+    pub(crate) fn make_stop_predicate(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let cancel = Arc::clone(&self.cancel);
+        let fatal_abort = Arc::clone(&self.fatal_abort);
+        let pause = self.config.pause_signal.clone();
+        Arc::new(move || {
+            cancel.load(Ordering::Relaxed)
+                || fatal_abort.load(Ordering::Acquire)
+                || pause
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+        })
     }
 
     pub(crate) fn make_object_watchdog(&self) -> Option<ObjectStallWatchdog> {

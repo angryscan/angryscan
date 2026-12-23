@@ -1,6 +1,6 @@
 //! Runtime cryptographic autoloading of enabled workspace plugins during `Workspace::open`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use ads_config::{ExtractorTierSetting, IsolationOverride, WorkspaceStore};
@@ -27,6 +27,9 @@ use ads_plugin_runtime::{
 
 use crate::error::AppError;
 
+use super::connectors::{
+    ConnectorFactory, ConnectorRegistry, ReadyConnectorEntry, companion_sha256_map,
+};
 use super::{
     PluginLoadWarning, build_registry_trust_store_from_config, host_core_version,
     load_module_config_value, load_verified_config_schema_from_companions,
@@ -192,6 +195,164 @@ pub fn autoload_workspace_engines_keyless(
     Ok(LoadedWorkspaceEngines { engines, warnings })
 }
 
+/// Result of keylessly indexing enabled workspace `PluginKind::Connector` plugins.
+#[derive(Debug)]
+pub struct LoadedWorkspaceConnectors {
+    /// Lazy [`ConnectorRegistry`] populated with verified connector metadata (zero `dlopen`).
+    pub registry: ConnectorRegistry,
+    /// Non-fatal load-time warnings (isolation, unknown IDs).
+    pub warnings: Vec<PluginLoadWarning>,
+}
+
+/// Keylessly indexes enabled workspace `PluginKind::Connector` plugins directly from
+/// [`WorkspaceStore`] without unlocking `LedgerMasterKey` or loading `.adspack` files.
+///
+/// Mirrors the exact trust, isolation, and SHA-256 verification rules used by
+/// [`crate::Workspace::open`]. Zero `dlopen` calls happen here; modules are verified and
+/// loaded lazily on [`ConnectorRegistry::open_connection`].
+#[allow(clippy::too_many_lines)]
+pub fn autoload_workspace_connectors_keyless(
+    store: &WorkspaceStore,
+) -> Result<LoadedWorkspaceConnectors, AppError> {
+    let trust_cfg = store.load_plugin_trust()?;
+    let state_cfg = store.load_plugin_state()?;
+    let ws_cfg = store.load_or_default_config()?;
+    let trust_store = Arc::new(build_registry_trust_store_from_config(&trust_cfg, &[])?);
+    let modules_dir = store.paths().plugins_modules_dir();
+    let core_version = host_core_version()?;
+    let governor = Arc::new(MemoryGovernor::from_system(
+        ws_cfg.memory_profile.to_memory_profile(),
+    ));
+
+    let mut registry = ConnectorRegistry::new(governor);
+    let mut warnings = Vec::new();
+    for id in state_cfg.isolation_overrides.keys() {
+        if !modules_dir.join(id).is_dir() {
+            warnings.push(PluginLoadWarning::UnknownIsolationOverride {
+                plugin_id: id.clone(),
+            });
+        }
+    }
+
+    let mut seen_enabled = BTreeSet::new();
+    for plugin_id in &state_cfg.enabled {
+        if !seen_enabled.insert(plugin_id.as_str()) {
+            continue;
+        }
+        let plugin_dir = modules_dir.join(plugin_id);
+        if !plugin_dir.is_dir() {
+            warnings.push(PluginLoadWarning::UnknownEnabledPlugin {
+                plugin_id: plugin_id.clone(),
+            });
+            continue;
+        }
+
+        let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
+        let lazy_verified = match verify_installed_module_auto_target_lazy(
+            &plugin_dir,
+            plugin_id,
+            &trust_store,
+        ) {
+            Ok(v) => v,
+            Err(BundleError::InvalidRegistrySignature)
+                if override_iso == Some(IsolationOverride::InProcess) =>
+            {
+                return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
+                    format!(
+                        "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
+                    ),
+                )));
+            }
+            Err(err) => return Err(AppError::Bundle(err)),
+        };
+
+        if lazy_verified.module().kind != PluginKind::Connector {
+            continue;
+        }
+
+        if !lazy_verified.module().requires_core.matches(&core_version) {
+            return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
+                required: lazy_verified.module().requires_core.to_string(),
+                host: core_version.to_string(),
+            }));
+        }
+
+        let manifest = load_verified_manifest_from_parts(
+            lazy_verified.module(),
+            lazy_verified.companion_paths(),
+        )?;
+        let config_schema = load_verified_config_schema_from_companions(
+            lazy_verified.companion_paths(),
+            manifest.as_ref(),
+        )?;
+        let manifest_iso = manifest
+            .as_ref()
+            .map_or(PluginIsolation::Auto, |m| m.isolation);
+        let policy =
+            ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
+        let mode = select_execution_mode_with_policy(
+            lazy_verified.module().abi,
+            lazy_verified.trust_origin(),
+            policy,
+        )?;
+
+        register_connector_from_lazy(
+            &mut registry,
+            plugin_id,
+            &lazy_verified,
+            manifest.as_ref(),
+            config_schema,
+            mode,
+            &trust_store,
+            &mut warnings,
+        );
+    }
+
+    Ok(LoadedWorkspaceConnectors { registry, warnings })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_connector_from_lazy(
+    connector_registry: &mut ConnectorRegistry,
+    plugin_id: &str,
+    lazy_verified: &LazyVerifiedInstalledModule,
+    manifest: Option<&PluginManifest>,
+    config_schema: Option<ads_plugin::ConfigSchema>,
+    mode: ExecutionMode,
+    trust_store: &Arc<ads_plugin::RegistryTrustStore>,
+    warnings: &mut Vec<PluginLoadWarning>,
+) {
+    if connector_registry.has_plugin(plugin_id) {
+        return;
+    }
+    if mode != ExecutionMode::NativeInProcess
+        || lazy_verified.trust_origin() == NativeTrustOrigin::Untrusted
+    {
+        let reason = format!(
+            "connector plugin '{plugin_id}' requires trusted native in-process execution (selected mode: {mode:?})"
+        );
+        connector_registry.register_blocked_isolation(plugin_id.to_owned(), reason);
+        warnings.push(PluginLoadWarning::UnsupportedConnectorIsolation {
+            plugin_id: plugin_id.to_owned(),
+        });
+        return;
+    }
+
+    let connector_dir = lazy_verified.module_dir().to_path_buf();
+    let library_path = connector_dir.join(&lazy_verified.module().filename);
+    connector_registry.register_ready(ReadyConnectorEntry {
+        plugin_id: plugin_id.to_owned(),
+        target_triple: lazy_verified.module().target_triple.clone(),
+        module_dir: connector_dir,
+        library_path,
+        expected_artifact_sha256: lazy_verified.module().sha256_hex.clone(),
+        expected_companion_sha256: companion_sha256_map(lazy_verified.module()),
+        trust_store: Arc::clone(trust_store),
+        connector_meta: manifest.and_then(|m| m.connector.clone()),
+        config_schema: config_schema.map(Arc::new),
+    });
+}
+
 /// Validates isolation, admission memory budget, ABI v1.3, and `probe_platform()` for a
 /// lazy-verified `PluginKind::Engine` module, returning `Ok(Some(adapter))` on success or
 /// `Ok(None)` after recording a typed [`PluginLoadWarning`] on non-fatal fallback conditions.
@@ -281,6 +442,7 @@ pub(crate) struct AutoloadedPlugins {
     pub(crate) attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     pub(crate) locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
     pub(crate) exporter_registry: Arc<ExporterRegistry>,
+    pub(crate) connector_registry: Arc<ConnectorRegistry>,
     pub(crate) warnings: Vec<PluginLoadWarning>,
 }
 
@@ -301,10 +463,11 @@ pub(crate) fn autoload_workspace_plugins(
     explicit_attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     explicit_locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
     explicit_exporter_registry: Option<Arc<ExporterRegistry>>,
+    connector_factories: BTreeMap<String, Arc<dyn ConnectorFactory>>,
 ) -> Result<AutoloadedPlugins, AppError> {
     let trust_cfg = store.load_plugin_trust()?;
     let state_cfg = store.load_plugin_state()?;
-    let trust_store = build_registry_trust_store_from_config(&trust_cfg, &[])?;
+    let trust_store = Arc::new(build_registry_trust_store_from_config(&trust_cfg, &[])?);
     let modules_dir = store.paths().plugins_modules_dir();
     let core_version = host_core_version()?;
 
@@ -329,6 +492,11 @@ pub(crate) fn autoload_workspace_plugins(
 
     let build_exporter_reg = explicit_exporter_registry.is_none();
     let mut exporter_reg = ExporterRegistry::with_builtin_exporters();
+
+    let mut connector_registry = ConnectorRegistry::new(Arc::clone(governor));
+    for (plugin_id, factory) in connector_factories {
+        connector_registry.register_factory(plugin_id, factory);
+    }
 
     let mut candidate_backends = if disable_engines {
         Vec::new()
@@ -399,19 +567,27 @@ pub(crate) fn autoload_workspace_plugins(
             lazy_verified.module(),
             lazy_verified.companion_paths(),
         )?;
-        let config_val = load_module_config_value(store, plugin_id)?;
-        if let Some(schema) = load_verified_config_schema_from_companions(
+        let config_schema = load_verified_config_schema_from_companions(
             lazy_verified.companion_paths(),
             manifest.as_ref(),
-        )? {
-            validate_plugin_config_against_schema(&config_val, &schema)?;
-        }
-        let cfg_json_str = serde_json::to_string(&config_val).map_err(|err| {
-            AppError::InvalidInput(format!(
-                "failed to serialize plugin '{plugin_id}' config: {err}"
-            ))
-        })?;
-        let cfg_json_bytes = cfg_json_str.as_bytes().to_vec();
+        )?;
+        let (cfg_json_str, cfg_json_bytes) = if lazy_verified.module().kind == PluginKind::Connector
+        {
+            // Connector connection parameters live in `connections/<id>.toml`, not `plugins/config/<id>.toml`.
+            (String::new(), Vec::new())
+        } else {
+            let config_val = load_module_config_value(store, plugin_id)?;
+            if let Some(ref schema) = config_schema {
+                validate_plugin_config_against_schema(&config_val, schema)?;
+            }
+            let json_str = serde_json::to_string(&config_val).map_err(|err| {
+                AppError::InvalidInput(format!(
+                    "failed to serialize plugin '{plugin_id}' config: {err}"
+                ))
+            })?;
+            let json_bytes = json_str.as_bytes().to_vec();
+            (json_str, json_bytes)
+        };
 
         let manifest_iso = manifest
             .as_ref()
@@ -577,7 +753,19 @@ pub(crate) fn autoload_workspace_plugins(
                 let adapter = PluginExporterAdapter::new(format_id, false, backend_dyn);
                 exporter_reg.register(Arc::new(adapter));
             }
-            other => {
+            PluginKind::Connector => {
+                register_connector_from_lazy(
+                    &mut connector_registry,
+                    plugin_id,
+                    &lazy_verified,
+                    manifest.as_ref(),
+                    config_schema,
+                    mode,
+                    &trust_store,
+                    &mut warnings,
+                );
+            }
+            other @ PluginKind::Validator => {
                 warnings.push(PluginLoadWarning::UnsupportedPluginKindSkipped {
                     plugin_id: plugin_id.clone(),
                     plugin_kind: other.as_str().to_owned(),
@@ -633,6 +821,7 @@ pub(crate) fn autoload_workspace_plugins(
         attempt_observer: final_attempt_observer,
         locator_delegates,
         exporter_registry: final_exporter_registry,
+        connector_registry: Arc::new(connector_registry),
         warnings,
     })
 }

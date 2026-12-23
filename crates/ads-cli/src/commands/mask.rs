@@ -80,6 +80,15 @@ pub struct MaskArgs {
     )]
     pub backup_ext: Option<String>,
 
+    /// Write masked copies locally into `<DIR>` if remote `--in-place` write-back is unsupported or denied (only valid with `--in-place`).
+    #[arg(
+        long,
+        requires = "in_place",
+        conflicts_with_all = ["dry_run", "out"],
+        value_name = "DIR"
+    )]
+    pub fallback_out: Option<PathBuf>,
+
     /// Allow overwriting existing files in `--out` mode (never implies `--allow-break-signatures`).
     #[arg(long)]
     pub force: bool,
@@ -151,6 +160,7 @@ pub fn execute_mask(global: &GlobalArgs, args: &MaskArgs) -> CmdResult {
         }
         MaskMode::InPlace {
             backup_ext: args.backup_ext.clone(),
+            fallback_out: args.fallback_out.clone(),
         }
     };
 
@@ -285,6 +295,10 @@ fn format_warning(warning: &MaskWarning) -> String {
         MaskWarning::BackupContainsRawPii { backup_path } => format!(
             "backup '{}' contains unmasked raw PII",
             backup_path.display()
+        ),
+        MaskWarning::FallbackWrittenLocally { output_path } => format!(
+            "remote write-back unavailable; masked copy written locally to '{}'",
+            output_path.display()
         ),
         MaskWarning::SharedStringStillReferenced {
             shared_string_index,
@@ -469,5 +483,99 @@ fn print_mask_text(report: &MaskScanReport) {
             "  object={} status={status} replaced={replaced_count} remediation={} {display_target}{out_str}{detail_str}",
             obj.object_id, obj.remediation_recorded,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use ads_app::{MaskObjectDisposition, MaskOutcome, MaskWarning};
+    use clap::Parser;
+
+    use crate::commands::{Cli, TopCommand};
+
+    use super::{format_warning, outcome_parts};
+
+    #[test]
+    fn fallback_out_requires_in_place_and_conflicts_with_dry_run_and_out() {
+        assert!(
+            Cli::try_parse_from([
+                "angryscan",
+                "mask",
+                "--scan",
+                "01TEST00000000000000000000",
+                "--dry-run",
+                "--fallback-out",
+                "/tmp/fallback",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "angryscan",
+                "mask",
+                "--scan",
+                "01TEST00000000000000000000",
+                "--out",
+                "/tmp/out",
+                "--fallback-out",
+                "/tmp/fallback",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "angryscan",
+                "mask",
+                "--scan",
+                "01TEST00000000000000000000",
+                "--fallback-out",
+                "/tmp/fallback",
+            ])
+            .is_err()
+        );
+
+        let parsed = Cli::try_parse_from([
+            "angryscan",
+            "mask",
+            "--scan",
+            "01TEST00000000000000000000",
+            "--in-place",
+            "--fallback-out",
+            "/tmp/fallback",
+        ])
+        .expect("mask --in-place --fallback-out must parse");
+        match parsed.command {
+            TopCommand::Mask(args) => {
+                assert!(args.in_place);
+                assert_eq!(args.fallback_out, Some(PathBuf::from("/tmp/fallback")));
+            }
+            other => panic!("expected Mask command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_warning_and_outcome_parts_render_fallback_written_locally() {
+        let out_path = PathBuf::from("/tmp/fallback/s3_bucket/secret.txt");
+        let warning = MaskWarning::FallbackWrittenLocally {
+            output_path: out_path.clone(),
+        };
+        let rendered = format_warning(&warning);
+        assert!(rendered.contains("masked copy written locally"));
+        assert!(rendered.contains("/tmp/fallback/s3_bucket/secret.txt"));
+
+        let (status, replaced, warnings, detail) =
+            outcome_parts(&MaskObjectDisposition::Processed(MaskOutcome::Masked {
+                resolved_path: out_path,
+                replaced_count: 2,
+                used_streaming_pass: false,
+                new_fingerprint: ads_types::SourceFingerprint::default(),
+                warnings: vec![warning],
+            }));
+        assert_eq!(status, "masked");
+        assert_eq!(replaced, 2);
+        assert_eq!(warnings, vec![rendered]);
+        assert!(detail.is_none());
     }
 }

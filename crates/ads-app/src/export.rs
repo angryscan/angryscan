@@ -12,7 +12,7 @@ use ads_export::{
     XLSX_MAX_ROWS_PER_SHEET,
 };
 use ads_mem::MemoryGovernor;
-use ads_reveal::DetectionPlanCatalog;
+use ads_reveal::{CompositeSourceLocatorProvider, DetectionPlanCatalog, SourceLocatorProvider};
 use ads_sink::TelemetryTracker;
 use ads_store::ScanStore;
 use ads_validate::CustomValidator;
@@ -194,7 +194,24 @@ impl<'a> ExportService<'a> {
                 .custom_validator()
                 .map(|v| &**v as &dyn CustomValidator)
         });
-        let source_provider = self.workspace.composite_source_provider();
+        let source_provider = if options.reveal_on_export {
+            let ws_provider = self.workspace.composite_source_provider();
+            let conn_provider = match self.workspace.store().try_load_scan_spec(scan_ulid)? {
+                Some(spec) => crate::reveal::open_scan_source_provider(self.workspace, &spec)?,
+                None => None,
+            };
+            match (ws_provider, conn_provider) {
+                (Some(ws_p), Some(conn_p)) => Some(Arc::new(
+                    CompositeSourceLocatorProvider::from_providers(vec![ws_p, conn_p]),
+                )
+                    as Arc<dyn SourceLocatorProvider>),
+                (Some(ws_p), None) => Some(ws_p),
+                (None, Some(conn_p)) => Some(conn_p),
+                (None, None) => None,
+            }
+        } else {
+            None
+        };
 
         let reveal_ctx = options.reveal_on_export.then(|| RevealOnExportContext {
             catalog: &catalog,

@@ -89,7 +89,7 @@ impl FromStr for ExportGroupBy {
 }
 
 /// On-demand reveal dependencies passed when `--reveal-on-export` is enabled.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct RevealOnExportContext<'a> {
     /// Active detector and user-signature catalog.
     pub catalog: &'a dyn DetectorCatalog,
@@ -100,7 +100,7 @@ pub struct RevealOnExportContext<'a> {
     /// Optional external plugin validator host.
     pub custom_validator: Option<&'a dyn CustomValidator>,
     /// Optional URI-agnostic source provider for non-`file://` URIs.
-    pub source_provider: Option<&'a dyn SourceLocatorProvider>,
+    pub source_provider: Option<Arc<dyn SourceLocatorProvider>>,
 }
 
 impl fmt::Debug for RevealOnExportContext<'_> {
@@ -608,6 +608,7 @@ pub(crate) fn resolve_finding_raw_value(
     let non_file_uri = is_non_file_uri(&finding.locator.source_uri);
     let provider_supports = ctx
         .source_provider
+        .as_deref()
         .is_some_and(|p| p.supports(&finding.locator.source_uri, &finding.locator));
     if parsed_path.is_none()
         && (!non_file_uri || ctx.source_provider.is_none())
@@ -626,7 +627,7 @@ pub(crate) fn resolve_finding_raw_value(
         finding.value_hmac,
     );
     req.source_uri = Some(finding.locator.source_uri.as_str());
-    req.source_provider = ctx.source_provider;
+    req.source_provider.clone_from(&ctx.source_provider);
     req.finding_flags = finding.flags;
     req.encoding = obj_encoding.map(str::to_owned);
     req.context_radius_chars = 0;

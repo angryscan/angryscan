@@ -4,7 +4,8 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use ads_types::{FindingFlags, Hmac256, Locator};
 use ads_validate::CustomValidator;
@@ -50,7 +51,7 @@ pub struct ResolveLocatorRequest<'a> {
     /// Optional external plugin validator host.
     pub custom_validator: Option<&'a dyn CustomValidator>,
     /// Optional URI-agnostic [`SourceLocatorProvider`] for non-`file://` sources.
-    pub source_provider: Option<&'a dyn SourceLocatorProvider>,
+    pub source_provider: Option<Arc<dyn SourceLocatorProvider>>,
     /// When `true`, format resolvers MUST NOT expand `context_window` beyond the leaf segment
     /// text (e.g. adjacent CSV columns or surrounding raw JSONL fields) so `leaf_window_byte_offset`
     /// remains aligned with leaf-scoped sibling ML findings.
@@ -183,6 +184,72 @@ pub enum ResolveOutcome {
     IoError(String),
 }
 
+/// Extracts a safe virtual filename/extension hint [`PathBuf`] from a URI for format detection.
+///
+/// Strips `?query` and `#fragment`, percent-decodes the final path segment, and rejects empty
+/// segments, `.`/`..`, NUL bytes, or embedded path separators (`/` or `\`).
+#[must_use]
+pub fn uri_name_hint_path(uri: &str) -> PathBuf {
+    let without_qf = uri.split(['?', '#']).next().unwrap_or("");
+    let path_part = if let Some((_, after_scheme)) = without_qf.split_once("://") {
+        after_scheme
+            .find('/')
+            .map_or("", |idx| &after_scheme[idx + 1..])
+    } else {
+        without_qf
+    };
+    let raw_seg = path_part.rsplit('/').next().unwrap_or("");
+    if raw_seg.is_empty() {
+        return PathBuf::new();
+    }
+    let decoded = percent_decode_segment(raw_seg);
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains(['/', '\\', '\0'])
+    {
+        return PathBuf::new();
+    }
+    let candidate = Path::new(&decoded);
+    let mut comps = candidate.components();
+    if matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        PathBuf::from(decoded)
+    } else {
+        PathBuf::new()
+    }
+}
+
+fn percent_decode_segment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Read-only format-aware locator resolution and verification contract.
 pub trait LocatorResolver: Send + Sync {
     /// Human-readable resolver name for diagnostics and registry inspection.
@@ -190,6 +257,12 @@ pub trait LocatorResolver: Send + Sync {
 
     /// Returns `true` if this resolver handles `(file_path, locator)`.
     fn supports(&self, file_path: &Path, locator: &Locator) -> bool;
+
+    /// Returns `true` if this resolver handles a non-`file://` `source_uri` with virtual
+    /// filename hint `name_hint` and `locator`.
+    fn supports_remote(&self, _source_uri: &str, name_hint: &Path, locator: &Locator) -> bool {
+        self.supports(name_hint, locator)
+    }
 
     /// Resolves, verifies, and extracts a UTF-8 context window around `req.locator`.
     fn resolve(
@@ -223,9 +296,16 @@ impl LocatorResolver for FlatFileLocatorResolver {
             && (is_non_file_uri(uri)
                 || req
                     .source_provider
+                    .as_deref()
                     .is_some_and(|p| p.supports(uri, req.locator)))
         {
-            return resolve_with_source_provider(req.source_provider, uri, req, catalog, keys);
+            return resolve_with_source_provider(
+                req.source_provider.as_deref(),
+                uri,
+                req,
+                catalog,
+                keys,
+            );
         }
 
         let Some((raw_start, raw_end)) = extract_flat_file_range(req.locator) else {

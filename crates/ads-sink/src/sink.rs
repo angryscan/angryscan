@@ -70,6 +70,21 @@ pub struct SourceCheckpoint {
     /// Opaque UTF-8 resume cursor supplied by the data source or connector.
     #[serde(default)]
     pub cursor: String,
+    /// Cumulative scanned bytes recorded up to `cursor`.
+    #[serde(default)]
+    pub scanned_bytes: u64,
+    /// Cumulative rows processed up to `cursor`.
+    #[serde(default)]
+    pub row_count: u64,
+    /// Cumulative findings count recorded up to `cursor`.
+    #[serde(default)]
+    pub occurrence_count: u64,
+    /// Distinct detector identifiers observed up to `cursor`.
+    #[serde(default)]
+    pub detector_ids: Vec<DetectorId>,
+    /// Highest finding severity observed up to `cursor`.
+    #[serde(default)]
+    pub max_severity: Option<Severity>,
 }
 
 /// Lifecycle state transitions persisted or emitted across a scan run.

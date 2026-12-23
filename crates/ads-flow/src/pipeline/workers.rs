@@ -11,13 +11,13 @@ use ads_mem::{
     BufferLease, MemoryGovernor, MemoryProfile, PoolError, PoolKind, SlabBuffer,
     apply_quiet_worker_thread_hint,
 };
-use ads_sink::{ErrorKind, GiantFileCheckpoint};
+use ads_sink::{ErrorKind, GiantFileCheckpoint, SourceCheckpoint};
 use ads_types::SourceFingerprint;
 use crossbeam_channel::{RecvTimeoutError, SendTimeoutError, TryRecvError};
 
 use crate::source::{
-    DataSource, DataSourceError, DiscoveredObject, OpenedObject, RecordBatchReader,
-    classify_io_error_kind,
+    DataSource, DataSourceError, DiscoveredObject, OpenObjectOptions, OpenedObject,
+    RecordBatchReader, classify_io_error_kind,
 };
 use crate::stdin::ReplaySequentialReader;
 
@@ -36,6 +36,7 @@ pub(crate) enum DiscoveredItem {
         object_id: u64,
         object: Box<DiscoveredObject>,
         resume_giant: Option<GiantFileCheckpoint>,
+        resume_source: Option<Box<SourceCheckpoint>>,
     },
     DiscoveryError {
         object_id: u64,
@@ -71,6 +72,8 @@ pub(crate) enum CpuTask {
         object_id: u64,
         object: DiscoveredObject,
         input: PreparedInput,
+        resume_source: Option<Box<SourceCheckpoint>>,
+        cursor_invalid_retried: bool,
     },
     Errored {
         object_id: u64,
@@ -212,11 +215,13 @@ fn io_worker_inner(
                 object_id,
                 object,
                 resume_giant,
+                resume_source,
             } => {
                 match prepare_object(
                     object_id,
                     *object,
                     resume_giant,
+                    resume_source.map(|cp| *cp),
                     source,
                     shared,
                     allow_striping,
@@ -267,6 +272,7 @@ fn io_worker_inner(
 pub(crate) fn cpu_worker_loop(
     tid: usize,
     rx: crossbeam_channel::Receiver<CpuTask>,
+    source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     cpu_threads: usize,
 ) -> (u64, u64, u64) {
@@ -275,7 +281,7 @@ pub(crate) fn cpu_worker_loop(
         let _ = apply_quiet_worker_thread_hint();
     }
 
-    let res = cpu_worker_inner(tid, &rx, shared, cpu_threads);
+    let res = cpu_worker_inner(tid, &rx, source, shared, cpu_threads);
     drop(rx);
     let counts = match res {
         Ok(counts) => counts,
@@ -290,6 +296,7 @@ pub(crate) fn cpu_worker_loop(
 
 fn run_cpu_task(
     task: CpuTask,
+    source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn ads_sink::WorkerResultWriter,
@@ -305,7 +312,7 @@ fn run_cpu_task(
             }
         }
         other => {
-            let (objs, sent_count) = process_cpu_task(other, shared, scratch, writer)?;
+            let (objs, sent_count) = process_cpu_task(other, source, shared, scratch, writer)?;
             *objects_processed = objects_processed.saturating_add(objs);
             *findings_emitted = findings_emitted.saturating_add(sent_count);
         }
@@ -316,6 +323,7 @@ fn run_cpu_task(
 fn cpu_worker_inner(
     tid: usize,
     rx: &crossbeam_channel::Receiver<CpuTask>,
+    source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     cpu_threads: usize,
 ) -> Result<(u64, u64, u64), PipelineError> {
@@ -339,6 +347,7 @@ fn cpu_worker_inner(
                     let was_non_stripe = !matches!(task, CpuTask::Stripe(_));
                     run_cpu_task(
                         task,
+                        source,
                         shared,
                         &mut scratch,
                         writer.as_mut(),
@@ -388,6 +397,7 @@ fn cpu_worker_inner(
                 Ok(task) => {
                     run_cpu_task(
                         task,
+                        source,
                         shared,
                         &mut scratch,
                         writer.as_mut(),
@@ -441,10 +451,12 @@ pub(crate) fn open_worker_scratch(
     Ok((scratch, lease))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_object(
     object_id: u64,
     object: DiscoveredObject,
     resume_giant: Option<GiantFileCheckpoint>,
+    mut resume_source: Option<SourceCheckpoint>,
     source: &dyn DataSource,
     shared: &PipelineShared<'_>,
     allow_striping: bool,
@@ -462,10 +474,32 @@ pub(crate) fn prepare_object(
         }
     };
 
-    let opened = match source.open(&object) {
+    let mut open_opts = OpenObjectOptions {
+        resume_cursor: resume_source.as_ref().map(|cp| cp.cursor.clone()),
+        read_plan: shared.config.read_plan,
+        cancel: Some(shared.make_stop_predicate()),
+    };
+
+    let mut opened_res = source.open_with_options(&object, &open_opts);
+    let mut cursor_invalid_retried = false;
+    if matches!(opened_res, Err(DataSourceError::CursorInvalid(_))) && resume_source.is_some() {
+        shared.sink.discard_staged_object(object_id)?;
+        resume_source = None;
+        cursor_invalid_retried = true;
+        open_opts.resume_cursor = None;
+        opened_res = source.open_with_options(&object, &open_opts);
+    }
+
+    let opened = match opened_res {
         Ok(opened) => opened,
+        Err(DataSourceError::Cancelled) if shared.is_pausing() && !shared.is_cancelling() => {
+            return Ok(None);
+        }
         Err(DataSourceError::Cancelled) => return Err(PipelineError::Cancelled),
         Err(err) => {
+            if resume_source.is_some() {
+                shared.sink.discard_staged_object(object_id)?;
+            }
             return Ok(Some(PreparedTaskBatch::Single(Box::new(
                 CpuTask::Errored {
                     object_id: effective_id(false),
@@ -481,22 +515,32 @@ pub(crate) fn prepare_object(
     };
 
     match opened {
-        OpenedObject::RandomAccess(ra) => prepare_random_access(
-            object_id,
-            object,
-            resume_giant,
-            ra,
-            shared,
-            allow_striping,
-            cpu_threads,
-        ),
+        OpenedObject::RandomAccess(ra) => {
+            if resume_source.is_some() {
+                shared.sink.discard_staged_object(object_id)?;
+            }
+            prepare_random_access(
+                object_id,
+                object,
+                resume_giant,
+                ra,
+                shared,
+                allow_striping,
+                cpu_threads,
+            )
+        }
         OpenedObject::Sequential(seq_reader) => {
+            if resume_source.is_some() {
+                shared.sink.discard_staged_object(object_id)?;
+            }
             let id = effective_id(false);
             match ReplaySequentialReader::probe(seq_reader, PROBE_HEAD_MAX_BYTES) {
                 Ok(replay) => Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
                     object_id: id,
                     object,
                     input: PreparedInput::Sequential { reader: replay },
+                    resume_source: None,
+                    cursor_invalid_retried: false,
                 })))),
                 Err(err) => Ok(Some(PreparedTaskBatch::Single(Box::new(
                     CpuTask::Errored {
@@ -516,6 +560,8 @@ pub(crate) fn prepare_object(
                 object_id: effective_id(false),
                 object,
                 input: PreparedInput::RecordStream { reader },
+                resume_source: resume_source.map(Box::new),
+                cursor_invalid_retried,
             }))))
         }
     }
@@ -612,6 +658,8 @@ fn try_buffer_small_slab(
                     len,
                     io_lease,
                 },
+                resume_source: None,
+                cursor_invalid_retried: false,
             }))
         }
         Err(PoolError::PoolExhausted { .. } | PoolError::ExceedsPoolCapacity { .. }) => {
@@ -762,6 +810,8 @@ fn prepare_random_access(
             head,
             tail,
         },
+        resume_source: None,
+        cursor_invalid_retried: false,
     }))))
 }
 

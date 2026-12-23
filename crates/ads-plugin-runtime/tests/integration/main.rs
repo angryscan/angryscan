@@ -1,6 +1,7 @@
 mod adapters;
 mod analyzer_adapter;
 mod c_fixtures;
+mod connector_adapter;
 mod engine_adapter;
 mod native_in_process;
 mod native_out_of_process;

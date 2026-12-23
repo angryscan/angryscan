@@ -1116,14 +1116,11 @@ fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider()
     );
 
     // With provider -> Revealed and masks neighboring card in MaskAllFindings
-    let provider = DbSliceProvider {
+    let provider: Arc<dyn SourceLocatorProvider> = Arc::new(DbSliceProvider {
         name: String::from("pg-mock"),
-    };
-    let service_with_provider = RevealContextService::new(Arc::clone(&plan)).with_source_provider(
-        Arc::new(DbSliceProvider {
-            name: String::from("pg-mock"),
-        }),
-    );
+    });
+    let service_with_provider =
+        RevealContextService::new(Arc::clone(&plan)).with_source_provider(Arc::clone(&provider));
     match service_with_provider.reveal_context(&req, &key) {
         RevealContextOutcome::Revealed {
             snippet,
@@ -1156,7 +1153,7 @@ fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider()
         hmac,
     );
     resolve_req.source_uri = Some(pg_uri);
-    resolve_req.source_provider = Some(&provider);
+    resolve_req.source_provider = Some(Arc::clone(&provider));
     let catalog = ads_reveal::DetectionPlanCatalog::new(plan);
     match FlatFileLocatorResolver.resolve(&resolve_req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
@@ -1177,7 +1174,7 @@ fn reveal_context_and_flat_resolver_route_non_file_uri_through_source_provider()
         hmac,
     );
     mem_resolve_req.source_uri = Some(mem_uri);
-    mem_resolve_req.source_provider = Some(&FileMemProvider);
+    mem_resolve_req.source_provider = Some(Arc::new(FileMemProvider));
     match FlatFileLocatorResolver.resolve(&mem_resolve_req, &catalog, &key) {
         ResolveOutcome::Resolved(span) => {
             assert_eq!(span.status, SpanVerifyStatus::Verified);
@@ -1745,4 +1742,221 @@ fn external_analyzer_custom_validator_and_db_source_provider_unverifiable() {
         }
         other => panic!("expected Verified for DbRecord + Utf8Span, got {other:?}"),
     }
+}
+
+#[test]
+fn uri_name_hint_path_handles_query_fragment_percent_decoding_and_traversal_safety() {
+    use std::path::PathBuf;
+
+    use ads_reveal::uri_name_hint_path;
+
+    assert_eq!(
+        uri_name_hint_path("s3://bucket/dir/report%202026.xlsx?versionId=abc#sheet1"),
+        PathBuf::from("report 2026.xlsx")
+    );
+    assert_eq!(
+        uri_name_hint_path("https://example.com/a/b/data.csv#frag?ignored=1"),
+        PathBuf::from("data.csv")
+    );
+    assert_eq!(
+        uri_name_hint_path("s3://bucket/dir/%D0%BE%D1%82%D1%87%D0%B5%D1%82.docx?sig=1"),
+        PathBuf::from("отчет.docx")
+    );
+    // Empty / directory / authority-only URIs -> empty PathBuf
+    assert_eq!(uri_name_hint_path(""), PathBuf::new());
+    assert_eq!(uri_name_hint_path("https://example.com"), PathBuf::new());
+    assert_eq!(uri_name_hint_path("https://example.com/"), PathBuf::new());
+    assert_eq!(uri_name_hint_path("s3://bucket/dir/"), PathBuf::new());
+    assert_eq!(uri_name_hint_path("s3://bucket/?q=1"), PathBuf::new());
+    // Traversal / separator / NUL safety
+    assert_eq!(uri_name_hint_path("s3://bucket/dir/.."), PathBuf::new());
+    assert_eq!(uri_name_hint_path("s3://bucket/dir/."), PathBuf::new());
+    assert_eq!(
+        uri_name_hint_path("s3://bucket/dir/..%2Fetc%2Fpasswd"),
+        PathBuf::new()
+    );
+    assert_eq!(
+        uri_name_hint_path("s3://bucket/dir/foo%5Cbar.csv"),
+        PathBuf::new()
+    );
+    assert_eq!(
+        uri_name_hint_path("s3://bucket/dir/evil%00.csv"),
+        PathBuf::new()
+    );
+    assert_eq!(uri_name_hint_path("s3://bucket/dir/%2e%2e"), PathBuf::new());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn reveal_context_routes_non_file_uri_via_supports_remote_and_virtual_name_hint() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use ads_reveal::{
+        DetectorCatalog, LocatorResolver, ResolveLocatorRequest, ResolveOutcome,
+        ResolvedContextMeta, ResolvedLocatorSpan, SourceLocatorProvider, SourceProviderError,
+        SourceSlice,
+    };
+    use ads_types::Hmac256;
+
+    struct RemoteOnlyResolver {
+        saw_remote_hint: Arc<AtomicBool>,
+    }
+
+    impl LocatorResolver for RemoteOnlyResolver {
+        fn resolver_name(&self) -> &'static str {
+            "remote-only-test"
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            false
+        }
+
+        fn supports_remote(&self, _source_uri: &str, name_hint: &Path, _locator: &Locator) -> bool {
+            let matched = name_hint.file_name().and_then(|n| n.to_str()) == Some("report 1.xlsx");
+            if matched {
+                self.saw_remote_hint.store(true, Ordering::SeqCst);
+            }
+            matched
+        }
+
+        fn resolve(
+            &self,
+            req: &ResolveLocatorRequest<'_>,
+            _catalog: &dyn DetectorCatalog,
+            _keys: &dyn KeyLookup,
+        ) -> ResolveOutcome {
+            assert!(req.source_provider.is_some());
+            ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                matched_value: Zeroizing::new(String::from("4276 3800 1234 5679")),
+                status: SpanVerifyStatus::Verified,
+                context_window: Zeroizing::new(String::from("cell 4276 3800 1234 5679 ok")),
+                match_range_in_window: 5..24,
+                leaf_window_byte_offset: 0,
+                leaf_coordinates_non_utf8: false,
+                metadata: ResolvedContextMeta {
+                    format: Some(String::from("xlsx")),
+                    ..ResolvedContextMeta::default()
+                },
+            })
+        }
+    }
+
+    struct DummyProvider;
+    impl SourceLocatorProvider for DummyProvider {
+        fn provider_name(&self) -> &'static str {
+            "dummy"
+        }
+        fn supports(&self, _uri: &str, _locator: &Locator) -> bool {
+            true
+        }
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+    }
+
+    let plan = build_test_plan();
+    let key = LedgerMasterKey::from_bytes([0x55; 32]);
+    let saw_hint = Arc::new(AtomicBool::new(false));
+    let service = RevealContextService::new(plan).with_resolver(Box::new(RemoteOnlyResolver {
+        saw_remote_hint: Arc::clone(&saw_hint),
+    }));
+
+    let uri = "s3://bucket/folder/report%201.xlsx?versionId=9#frag";
+    let loc = Locator::new(
+        uri,
+        vec![LocatorSegment::SpreadsheetCell {
+            sheet: String::from("Sheet1"),
+            row: 1,
+            col: 1,
+        }],
+    );
+    let mut req = RevealContextRequest::new(
+        Path::new(""),
+        &loc,
+        "global.payment.card",
+        *key.key_id(),
+        Hmac256([0u8; 32]),
+    );
+    req.source_uri = Some(uri);
+    req.mode = ContextDisplayMode::Raw;
+
+    let provider: Arc<dyn SourceLocatorProvider> = Arc::new(DummyProvider);
+    match service.reveal_context_with_provider(&req, &key, Some(provider)) {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            metadata,
+            ..
+        } => {
+            assert!(saw_hint.load(Ordering::SeqCst));
+            assert_eq!(
+                matched_value.as_deref().map(String::as_str),
+                Some("4276 3800 1234 5679")
+            );
+            assert_eq!(metadata.format.as_deref(), Some("xlsx"));
+        }
+        other => panic!("expected Revealed via supports_remote, got {other:?}"),
+    }
+}
+
+#[test]
+fn mask_dispatcher_can_handle_respects_rejection_guard_without_disk_io() {
+    use ads_reveal::{
+        DetectorCatalog, FormatRewriter, MaskDispatcher, MaskItem, MaskOptions, MaskOutcome,
+    };
+    use ads_types::Hmac256;
+
+    struct PdfRejectionGuard;
+    impl FormatRewriter for PdfRejectionGuard {
+        fn rewriter_name(&self) -> &'static str {
+            "pdf-guard"
+        }
+        fn is_rejection_guard(&self) -> bool {
+            true
+        }
+        fn supports(
+            &self,
+            file_path: &Path,
+            _items: &[MaskItem],
+            _options: &MaskOptions<'_>,
+        ) -> bool {
+            file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        }
+        fn mask_batch(
+            &self,
+            _file_path: &Path,
+            _items: &[MaskItem],
+            _catalog: &dyn DetectorCatalog,
+            _keys: &dyn KeyLookup,
+            _options: &MaskOptions<'_>,
+        ) -> MaskOutcome {
+            MaskOutcome::UnsupportedLocator
+        }
+    }
+
+    let dispatcher = MaskDispatcher::new().with_rewriter(Box::new(PdfRejectionGuard));
+    let item = MaskItem::new(
+        Locator::file_byte_range("s3://bucket/nonexistent.pdf", 0, 10),
+        "global.payment.card",
+        [0u8; 32],
+        Hmac256([0u8; 32]),
+    );
+    let opts = MaskOptions::default();
+    assert!(!dispatcher.can_handle(
+        Path::new("nonexistent.pdf"),
+        std::slice::from_ref(&item),
+        &opts
+    ));
+    assert!(dispatcher.can_handle(
+        Path::new("nonexistent.txt"),
+        std::slice::from_ref(&item),
+        &opts
+    ));
 }

@@ -1877,3 +1877,99 @@ fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
         Err(ConfigError::InvalidConfig { .. })
     ));
 }
+
+#[test]
+fn mask_stage_dir_lives_under_data_dir_and_cleanup_respects_lock_and_grace_window() {
+    use fs4::fs_std::FileExt;
+
+    // 1. Installed mode puts mask_stage_dir strictly under data_dir (not config_dir)
+    let installed_paths = WorkspacePaths::installed("/tmp/ads-cfg-only", "/tmp/ads-data-only");
+    assert_eq!(
+        installed_paths.mask_stage_dir(),
+        PathBuf::from("/tmp/ads-data-only")
+            .join("tmp")
+            .join("mask-stage")
+    );
+    assert!(
+        !installed_paths
+            .mask_stage_dir()
+            .starts_with("/tmp/ads-cfg-only")
+    );
+
+    // 2. Portable mode + cleanup_orphaned_temp_files behavior
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let stage_dir = store.paths().mask_stage_dir();
+    assert_eq!(stage_dir, temp.path().join("tmp").join("mask-stage"));
+
+    // NotFound when mask-stage has not been created yet is ignored
+    let initial = store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup with missing mask-stage");
+    assert_eq!(initial.removed_temp_files, 0);
+
+    fs::create_dir_all(&stage_dir).expect("create mask-stage");
+
+    // (a) Active run-* with exclusive .run.lock held must NOT be removed
+    let active_run = stage_dir.join("run-active-1");
+    fs::create_dir_all(&active_run).expect("create active run dir");
+    let active_lock_path = active_run.join(".run.lock");
+    let active_lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&active_lock_path)
+        .expect("open active lock");
+    assert!(
+        FileExt::try_lock_exclusive(&active_lock_file).expect("lock active"),
+        "expected exclusive lock on active run"
+    );
+    fs::write(active_run.join("staged.csv"), b"active").expect("write active file");
+
+    // (b) Fresh run-* without .run.lock (< 60s mtime) must NOT be removed (creation race guard)
+    let fresh_run = stage_dir.join("run-fresh-no-lock");
+    fs::create_dir_all(&fresh_run).expect("create fresh run dir");
+    fs::write(fresh_run.join("staged.csv"), b"fresh").expect("write fresh file");
+
+    // (c) Orphaned run-* with unlocked .run.lock MUST be removed
+    let orphan_run = stage_dir.join("run-orphan-1");
+    fs::create_dir_all(&orphan_run).expect("create orphan run dir");
+    fs::write(orphan_run.join(".run.lock"), b"").expect("write orphan lock");
+    fs::write(orphan_run.join("staged.csv"), b"orphan").expect("write orphan file");
+
+    // (d) Non-run-* directory inside mask-stage must NOT be touched
+    let unrelated_dir = stage_dir.join("keep-me");
+    fs::create_dir_all(&unrelated_dir).expect("create unrelated dir");
+
+    let report = store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup mask-stage");
+    assert_eq!(report.removed_temp_files, 1);
+
+    assert!(active_run.is_dir(), "locked active run-* must survive");
+    assert!(
+        fresh_run.is_dir(),
+        "fresh unlocked run-* without .run.lock must survive"
+    );
+    assert!(
+        !orphan_run.exists(),
+        "orphaned unlocked run-* must be removed"
+    );
+    assert!(unrelated_dir.is_dir(), "non-run-* directory must survive");
+
+    // Release active lock and re-run cleanup -> now active_run is orphaned and removed
+    let _ = FileExt::unlock(&active_lock_file);
+    drop(active_lock_file);
+
+    let report2 = store
+        .cleanup_orphaned_temp_files()
+        .expect("second cleanup mask-stage");
+    assert_eq!(report2.removed_temp_files, 1);
+    assert!(
+        !active_run.exists(),
+        "unlocked run-* must be removed on subsequent cleanup"
+    );
+}

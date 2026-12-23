@@ -16,6 +16,7 @@ doctest = false
 ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ads-export = { version = "0.1.0", path = "../ads-export" }
 ads-extract = { version = "0.1.0", path = "../ads-extract" }
+ads-flow = { version = "0.1.0", path = "../ads-flow" }
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
@@ -52,7 +53,6 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 ads-config = { version = "0.1.0", path = "../ads-config" }
-ads-flow = { version = "0.1.0", path = "../ads-flow" }
 ads-mask = { version = "0.1.0", path = "../ads-mask" }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 ruzstd = "0.9"

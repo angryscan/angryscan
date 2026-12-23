@@ -1,18 +1,23 @@
-//! `angryscan connection <list|show|create|delete>` command definitions and handlers.
+//! `angryscan connection <list|show|create|delete|test>` command definitions and handlers.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::ExitCode;
+use std::time::Instant;
 
-use ads_app::{AppError, ConnectionConfig, ConnectionService, SecretRef};
+use ads_app::{
+    AppError, ConnectionConfig, ConnectionService, SecretRef, SecretResolver, SecretVaultService,
+    autoload_workspace_connectors_keyless, open_workspace_key,
+};
 use ads_config::{CONFIG_SCHEMA_VERSION, ConfigError};
+use ads_types::{sanitize_connection_string, sanitize_uri};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::commands::common::{
     CmdResult, GlobalArgs, PackOverrideArgs, localize_and_emit_app_hint, open_workspace_store,
-    parse_cli_scalar, print_json, resolve_localizer,
+    parse_cli_scalar, passphrase_from_env, print_json, resolve_localizer,
 };
 
 /// `angryscan connection` command container.
@@ -65,6 +70,12 @@ pub enum ConnectionCommand {
         #[arg(value_name = "ID")]
         id: String,
     },
+    /// Test connectivity for a connection profile without loading `.adspack` files.
+    Test {
+        /// Connection ID or path to a `.toml` connection file.
+        #[arg(value_name = "ID_OR_PATH")]
+        id_or_path: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -78,6 +89,18 @@ struct ConnectionCreatedJson {
 struct ConnectionDeletedJson {
     id: String,
     deleted: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ConnectionTestJson {
+    connection_id: String,
+    plugin_id: String,
+    ok: bool,
+    latency_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 /// Executes `angryscan connection <subcommand>`.
@@ -108,6 +131,9 @@ pub fn execute_connection(global: &GlobalArgs, args: ConnectionArgs) -> CmdResul
             &secrets,
         )?,
         ConnectionCommand::Delete { id } => cmd_delete(svc, &id, global, &localizer)?,
+        ConnectionCommand::Test { id_or_path } => {
+            return cmd_test(svc, &id_or_path, global, &localizer);
+        }
     }
 
     Ok(ExitCode::SUCCESS)
@@ -250,6 +276,181 @@ fn cmd_delete(
     }
     println!("deleted connection '{id}'");
     Ok(())
+}
+
+fn cmd_test(
+    svc: ConnectionService<'_>,
+    id_or_path: &str,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+) -> CmdResult {
+    let conn = svc
+        .get(id_or_path)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+
+    let loaded = autoload_workspace_connectors_keyless(svc.store())
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    if !global.quiet {
+        for warning in &loaded.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+
+    if !loaded.registry.has_plugin(&conn.plugin_id) {
+        return Err(localize_and_emit_app_hint(
+            AppError::ConnectorNotInstalled {
+                connection_id: conn.id,
+                plugin_id: conn.plugin_id,
+            },
+            localizer,
+        ));
+    }
+
+    let needs_vault = !loaded.registry.is_blocked(&conn.plugin_id)
+        && conn
+            .secrets
+            .values()
+            .any(|secret_ref| matches!(secret_ref, SecretRef::Vault { .. }));
+    let secret_resolver = if needs_vault {
+        let passphrase = passphrase_from_env();
+        let key_handle =
+            open_workspace_key(svc.store(), passphrase.as_deref().map(String::as_str), None)
+                .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+        let vault = SecretVaultService::from_key_handle(svc.store(), &key_handle);
+        SecretResolver::new().with_vault(vault)
+    } else {
+        SecretResolver::new()
+    };
+
+    let opened = loaded
+        .registry
+        .open_loaded_connection(&svc, conn, &secret_resolver)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+
+    let started = Instant::now();
+    let test_res = opened.adapter.test_connection(None);
+    let latency_ms = started.elapsed().as_millis();
+
+    match test_res {
+        Ok(detail) => {
+            let sanitized_detail = sanitize_detail_text(&detail);
+            if global.json {
+                print_json(&ConnectionTestJson {
+                    connection_id: opened.connection_id,
+                    plugin_id: opened.plugin_id,
+                    ok: true,
+                    latency_ms,
+                    detail: Some(sanitized_detail),
+                    error: None,
+                })?;
+            } else if sanitized_detail.is_empty() {
+                println!(
+                    "connection '{}' ({}) ok ({latency_ms} ms)",
+                    opened.connection_id, opened.plugin_id
+                );
+            } else {
+                println!(
+                    "connection '{}' ({}) ok ({latency_ms} ms): {sanitized_detail}",
+                    opened.connection_id, opened.plugin_id
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            let sanitized_err = sanitize_detail_text(&err.to_string());
+            if global.json {
+                print_json(&ConnectionTestJson {
+                    connection_id: opened.connection_id,
+                    plugin_id: opened.plugin_id,
+                    ok: false,
+                    latency_ms,
+                    detail: None,
+                    error: Some(sanitized_err),
+                })?;
+            } else {
+                eprintln!(
+                    "connection '{}' ({}) failed ({latency_ms} ms): {sanitized_err}",
+                    opened.connection_id, opened.plugin_id
+                );
+            }
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+fn leading_uri_end(text: &str) -> Option<usize> {
+    let sep_pos = text.find("://")?;
+    let scheme = &text[..sep_pos];
+    let mut scheme_bytes = scheme.bytes();
+    let first = scheme_bytes.next()?;
+    if !first.is_ascii_alphabetic()
+        || !scheme_bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut uri_end = sep_pos + 3;
+    while uri_end < bytes.len() {
+        let b = bytes[uri_end];
+        if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'>' | b',') {
+            break;
+        }
+        uri_end += 1;
+    }
+    Some(uri_end)
+}
+
+fn append_sanitized_embedded_uris(text: &str, out: &mut String) {
+    if !text.contains("://") {
+        out.push_str(text);
+        return;
+    }
+
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel_pos) = text[cursor..].find("://") {
+        let sep_pos = cursor + rel_pos;
+        let mut scheme_start = sep_pos;
+        while scheme_start > cursor {
+            let b = bytes[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut uri_end = sep_pos + 3;
+        while uri_end < bytes.len() {
+            let b = bytes[uri_end];
+            if b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'>' | b',') {
+                break;
+            }
+            uri_end += 1;
+        }
+        out.push_str(&text[cursor..scheme_start]);
+        if scheme_start < sep_pos {
+            let candidate = &text[scheme_start..uri_end];
+            out.push_str(sanitize_uri(candidate).as_ref());
+        } else {
+            out.push_str(&text[scheme_start..uri_end]);
+        }
+        cursor = uri_end;
+    }
+    out.push_str(&text[cursor..]);
+}
+
+fn sanitize_detail_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(uri_end) = leading_uri_end(rest) {
+        out.push_str(sanitize_uri(&rest[..uri_end]).as_ref());
+        rest = &rest[uri_end..];
+    }
+    if !rest.is_empty() {
+        let pass1 = sanitize_connection_string(rest);
+        append_sanitized_embedded_uris(pass1.as_ref(), &mut out);
+    }
+    out
 }
 
 fn build_connection_config(
@@ -588,5 +789,66 @@ mod tests {
             ads_app::AppError::PlaintextSecretRejected { .. }
         ));
         assert!(!store.paths().connections_dir().join("pg-bad.toml").exists());
+    }
+
+    #[test]
+    fn sanitize_detail_text_redacts_dsn_secrets_after_leading_uri_and_embedded_uris() {
+        let cases = [
+            (
+                "postgres://db.internal:5432/app failed: password=my_secret",
+                "my_secret",
+            ),
+            ("postgres://db/app?x=1 password=secret", "secret"),
+            (
+                "https://api.example/v1 timeout api_key=sk_live_999",
+                "sk_live_999",
+            ),
+            (
+                "ok via postgres://svc:vault_secret@db.internal:5432/app password=dsn_secret",
+                "vault_secret",
+            ),
+        ];
+        for (input, leaked) in cases {
+            let sanitized = super::sanitize_detail_text(input);
+            assert!(
+                !sanitized.contains(leaked),
+                "sanitize_detail_text leaked '{leaked}' in '{sanitized}' (input: '{input}')"
+            );
+            assert!(
+                sanitized.contains("[REDACTED]") || input.contains("svc:vault_secret@"),
+                "expected redaction in '{sanitized}'"
+            );
+        }
+        let combo = super::sanitize_detail_text(
+            "ok via postgres://svc:vault_secret@db.internal:5432/app password=dsn_secret",
+        );
+        assert!(!combo.contains("vault_secret"));
+        assert!(!combo.contains("dsn_secret"));
+        assert!(combo.contains("postgres://db.internal:5432/app"));
+        assert!(combo.contains("password=[REDACTED]"));
+
+        // Sensitive DSN key=value whose value itself is a URI must redact the entire URI value.
+        assert_eq!(
+            super::sanitize_detail_text("token=https://hooks.slack.com/services/T000/B000/XXXX"),
+            "token=[REDACTED]"
+        );
+        assert_eq!(
+            super::sanitize_detail_text("password=custom://s3cr3t_t0k3n"),
+            "password=[REDACTED]"
+        );
+        assert_eq!(
+            super::sanitize_detail_text("password=file:///tmp/my_secret_path"),
+            "password=[REDACTED]"
+        );
+        assert_eq!(
+            super::sanitize_detail_text("password='postgres://u:p@host/db'"),
+            "password='[REDACTED]'"
+        );
+        assert_eq!(
+            super::sanitize_detail_text(
+                "https://api.example/v1 timeout token=https://hooks.slack.com/services/T000/B000/XXXX"
+            ),
+            "https://api.example/v1 timeout token=[REDACTED]"
+        );
     }
 }

@@ -56,6 +56,14 @@ pub struct ScanArgs {
     #[arg(long, value_name = "ID_OR_PATH", conflicts_with = "resume")]
     pub job: Option<String>,
 
+    /// Scan a configured connector profile by `<id>` or `.toml` file path (`ScanSource::Connector`).
+    #[arg(
+        long,
+        value_name = "ID_OR_PATH",
+        conflicts_with_all = ["paths", "stdin", "resume", "job"]
+    )]
+    pub connection: Option<String>,
+
     /// Load scan profile by `<id>` or `.toml` file path.
     #[arg(long, value_name = "ID_OR_PATH")]
     pub profile: Option<String>,
@@ -195,7 +203,9 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
         None => None,
     };
 
-    if let Some(conn_sel) = job.as_ref().and_then(|j| j.connection_id.as_deref()) {
+    if let Some(conn_sel) = args.connection.as_deref() {
+        check_connection_pre_open(&store, conn_sel, &pre_localizer)?;
+    } else if let Some(conn_sel) = job.as_ref().and_then(|j| j.connection_id.as_deref()) {
         check_job_connection_pre_open(&store, args, conn_sel, &pre_localizer)?;
     }
 
@@ -414,6 +424,31 @@ fn parse_stream_format(
     Ok(Some(stream_fmt))
 }
 
+fn check_connection_pre_open(
+    store: &WorkspaceStore,
+    conn_sel: &str,
+    localizer: &Localizer,
+) -> Result<(), Box<dyn Error>> {
+    let conn = ConnectionService::new(store)
+        .get(conn_sel)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    let state = store
+        .load_plugin_state()
+        .map_err(|err| localize_config_error(err, localizer))?;
+    let module_dir = store.paths().plugins_modules_dir().join(&conn.plugin_id);
+    let enabled = state.enabled.iter().any(|id| id == &conn.plugin_id);
+    if !enabled || !module_dir.is_dir() {
+        return Err(localize_and_emit_app_hint(
+            AppError::ConnectorNotInstalled {
+                connection_id: conn.id,
+                plugin_id: conn.plugin_id,
+            },
+            localizer,
+        ));
+    }
+    Ok(())
+}
+
 fn check_job_connection_pre_open(
     store: &WorkspaceStore,
     args: &ScanArgs,
@@ -425,16 +460,7 @@ fn check_job_connection_pre_open(
             "cannot combine a connection-based --job with filesystem path arguments or --stdin",
         ))));
     }
-    let conn = ConnectionService::new(store)
-        .get(conn_sel)
-        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
-    Err(localize_and_emit_app_hint(
-        AppError::ConnectorNotInstalled {
-            connection_id: conn.id,
-            plugin_id: conn.plugin_id,
-        },
-        localizer,
-    ))
+    check_connection_pre_open(store, conn_sel, localizer)
 }
 
 fn run_resume(
@@ -551,6 +577,22 @@ fn build_scan_source(
     args: &ScanArgs,
     job: Option<&JobConfig>,
 ) -> Result<ScanSource, Box<dyn Error>> {
+    if let Some(conn_sel) = &args.connection {
+        if !args.paths.is_empty() || args.stdin {
+            return Err(Box::new(SimpleError(String::from(
+                "cannot combine --connection with filesystem path arguments or --stdin",
+            ))));
+        }
+        return Ok(ScanSource::Connector {
+            connection_id: conn_sel.clone(),
+        });
+    }
+    if let Some(conn_sel) = job.and_then(|j| j.connection_id.as_deref()) {
+        return Ok(ScanSource::Connector {
+            connection_id: conn_sel.to_owned(),
+        });
+    }
+
     let dash_present = args.paths.iter().any(|p| p == Path::new("-"));
     if args.stdin {
         if !args.paths.is_empty() {
@@ -579,7 +621,7 @@ fn build_scan_source(
 
     if roots.is_empty() {
         return Err(Box::new(SimpleError(String::from(
-            "no scan targets specified; pass PATHS, --stdin, '-', or --job with targets",
+            "no scan targets specified; pass PATHS, --stdin, '-', --connection, or --job with targets",
         ))));
     }
 

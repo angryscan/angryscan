@@ -1,6 +1,7 @@
 //! Keyless `PluginService` managing `plugins/trust.toml`, `plugins/state.toml`,
 //! `plugins/modules/`, and `plugins/config/<id>.toml` directly over `WorkspaceStore`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -10,8 +11,9 @@ use ads_config::{
 use ads_pack::{builtin_pubkeys, parse_pubkey_hex};
 use ads_plugin::{
     BundleError, BundleStreamLimits, ExecutionPolicy, NativeTrustOrigin, PluginAbi, PluginError,
-    PluginIsolation, RegistryTrustStore, install_adsbundle_to_modules_dir,
-    select_execution_mode_with_policy, verify_adsbundle_file_streaming,
+    PluginIsolation, PluginLocales, RegistryTrustStore, UiFieldDescriptor,
+    install_adsbundle_to_modules_dir, select_execution_mode_with_policy,
+    verify_adsbundle_file_streaming,
 };
 use serde_json::{Map, Value};
 use tempfile::TempDir;
@@ -19,12 +21,15 @@ use tempfile::TempDir;
 use crate::error::AppError;
 
 use super::{
-    BundleInstallReport, BundleVerificationReport, InstalledPluginInfo, PluginTrustSummary,
-    build_registry_trust_store_from_config, execution_mode_label, host_core_version,
-    load_module_config_value, load_optional_config_schema_in_dir, load_optional_manifest_in_dir,
-    load_verified_config_schema, load_verified_manifest, map_isolation_override, parse_pubkey_arg,
-    summarize_registry_module, trust_origin_label, validate_plugin_config_against_schema,
-    verify_installed_module_auto_target,
+    BundleInstallReport, BundleVerificationReport, InstalledPluginInfo, MAX_PLUGIN_META_BYTES,
+    PluginTrustSummary, build_registry_trust_store_from_config, execution_mode_label,
+    host_core_version, load_module_config_value, load_optional_config_schema_in_dir,
+    load_optional_manifest_in_dir, load_verified_config_schema,
+    load_verified_config_schema_from_companions, load_verified_manifest,
+    load_verified_manifest_from_parts, map_isolation_override, parse_pubkey_arg,
+    read_bounded_regular_text, summarize_registry_module, trust_origin_label,
+    validate_plugin_config_against_schema, verify_installed_module_auto_target,
+    verify_installed_module_auto_target_lazy,
 };
 
 /// Service for managing workspace plugins (`plugins/trust.toml`, `plugins/state.toml`,
@@ -319,6 +324,54 @@ impl<'a> PluginService<'a> {
             .insert(id.to_owned(), override_mode);
         self.store.save_plugin_state(&state)?;
         Ok(())
+    }
+
+    /// Returns localized UI field descriptors from `config.schema.json` and `locales/*.ftl`
+    /// using lazy module verification (without hashing large `> 4 MiB` companions).
+    pub fn ui_fields(&self, id: &str, locale: &str) -> Result<Vec<UiFieldDescriptor>, AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        if !module_dir.is_dir() {
+            return Err(AppError::PluginNotFound { id: id.to_owned() });
+        }
+        let trust_store = self.build_registry_trust_store(&[])?;
+        let lazy = verify_installed_module_auto_target_lazy(&module_dir, id, &trust_store)?;
+        let manifest = load_verified_manifest_from_parts(lazy.module(), lazy.companion_paths())?;
+        let Some(schema) =
+            load_verified_config_schema_from_companions(lazy.companion_paths(), manifest.as_ref())?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut ftl_entries = BTreeMap::new();
+        for (relpath, full_path) in lazy.companion_paths() {
+            let Some(file_name) = relpath.strip_prefix("locales/") else {
+                continue;
+            };
+            if file_name.contains('/') {
+                continue;
+            }
+            let file_path = Path::new(file_name);
+            let is_ftl = file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ftl"));
+            if !is_ftl {
+                continue;
+            }
+            let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let content = read_bounded_regular_text(full_path, MAX_PLUGIN_META_BYTES)?;
+            ftl_entries.insert(stem.to_owned(), content);
+        }
+
+        let locales = if ftl_entries.is_empty() {
+            None
+        } else {
+            Some(PluginLocales::from_ftl_map(ftl_entries)?)
+        };
+        Ok(schema.ui_descriptors(locales.as_ref(), locale)?)
     }
 
     /// Reads `plugins/config/<id>.toml` as a JSON object (returning `{}` when absent).

@@ -1,20 +1,55 @@
 //! `ScanSpec` construction, source resolution, and resume option restoration helpers.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ads_config::{
     SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanProfileConfig, ScanSpec, ScanSpecSource,
     ScanTrigger,
 };
-use ads_flow::{DataSource, FsDataSource, FsDiscoveryConfig, STDIN_SOURCE_URI, StdinDataSource};
+use ads_flow::{
+    DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, FsDataSource, FsDiscoveryConfig,
+    OpenObjectOptions, OpenedObject, STDIN_SOURCE_URI, StdinDataSource,
+};
+use ads_plugin_runtime::PluginConnectorAdapter;
 use ads_types::ReadPlan;
 
 use crate::error::AppError;
+use crate::reveal::open_scan_connector;
+use crate::secrets::SecretResolver;
 use crate::uri::parse_file_uri_to_path;
 use crate::workspace::{LoadedPlanState, Workspace};
 
 use super::types::{ResumeScanOptions, ScanSource, StallTimeoutOverride, StartScanOptions};
+
+struct SharedConnectorDataSource(Arc<PluginConnectorAdapter>);
+
+impl DataSource for SharedConnectorDataSource {
+    fn source_id(&self) -> &str {
+        self.0.source_id()
+    }
+
+    fn discover(
+        &self,
+        cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        self.0.discover(cancel, emit)
+    }
+
+    fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        self.0.open(object)
+    }
+
+    fn open_with_options(
+        &self,
+        object: &DiscoveredObject,
+        opts: &OpenObjectOptions,
+    ) -> Result<OpenedObject, DataSourceError> {
+        self.0.open_with_options(object, opts)
+    }
+}
 
 pub(super) struct StartScanSpecArgs<'a> {
     pub(super) spec_source: ScanSpecSource,
@@ -51,6 +86,9 @@ pub(super) fn spec_source_from_scan_source(source: &ScanSource) -> ScanSpecSourc
                 .map(|t| ads_types::sanitize_uri(t).into_owned())
                 .collect(),
         },
+        ScanSource::Connector { .. } => {
+            unreachable!("connector spec_source is resolved in resolve_scan_source_with_spec")
+        }
     }
 }
 
@@ -66,27 +104,86 @@ pub(super) fn canonical_target_labels(roots: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn resolve_scan_source(
+pub(super) struct ResolvedScanSource {
+    pub(super) source: Box<dyn DataSource + Send>,
+    pub(super) target_labels: Vec<String>,
+    pub(super) spec_source: ScanSpecSource,
+}
+
+pub(super) fn resolve_scan_source_with_spec(
+    workspace: &Workspace,
     source: ScanSource,
-) -> Result<(Box<dyn DataSource + Send>, Vec<String>), AppError> {
-    match source {
+    has_store: bool,
+) -> Result<ResolvedScanSource, AppError> {
+    if let ScanSource::Connector { connection_id } = source {
+        let connections = workspace.connections();
+        let conn = connections.get(&connection_id)?;
+        if has_store {
+            let expected_ws_path = workspace
+                .store()
+                .paths()
+                .connections_dir()
+                .join(format!("{}.toml", conn.id));
+            let is_external_path = connection_id != conn.id
+                && (!expected_ws_path.is_file()
+                    || std::fs::canonicalize(&connection_id).ok()
+                        != std::fs::canonicalize(&expected_ws_path).ok());
+            if is_external_path {
+                return Err(AppError::InvalidInput(format!(
+                    "connection '{}' was loaded from external path '{}' outside workspace connections/; register it with `angryscan connection create` or pass `--no-store`",
+                    conn.id, connection_id
+                )));
+            }
+        }
+        let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
+        let opened = workspace.connector_registry().open_loaded_connection(
+            &connections,
+            conn,
+            &secret_resolver,
+        )?;
+        let label = format!("{}://{}", opened.plugin_id, opened.connection_id);
+        let spec_source = ScanSpecSource::Connector {
+            plugin_id: opened.plugin_id,
+            connection_id: opened.connection_id,
+            config_redacted: opened.config_redacted,
+        };
+        let boxed: Box<dyn DataSource + Send> = Box::new(SharedConnectorDataSource(opened.adapter));
+        return Ok(ResolvedScanSource {
+            source: boxed,
+            target_labels: vec![label],
+            spec_source,
+        });
+    }
+
+    let spec_source = spec_source_from_scan_source(&source);
+    let (boxed, labels) = match source {
         ScanSource::Fs(fs_cfg) => {
             let labels = canonical_target_labels(&fs_cfg.roots);
-            Ok((Box::new(FsDataSource::new(fs_cfg)?), labels))
+            (
+                Box::new(FsDataSource::new(fs_cfg)?) as Box<dyn DataSource + Send>,
+                labels,
+            )
         }
-        ScanSource::Stdin => Ok((
-            Box::new(StdinDataSource::from_stdin()),
+        ScanSource::Stdin => (
+            Box::new(StdinDataSource::from_stdin()) as Box<dyn DataSource + Send>,
             vec![String::from(STDIN_SOURCE_URI)],
-        )),
-        ScanSource::Reader(reader) => Ok((
-            Box::new(StdinDataSource::from_boxed_reader(reader)),
+        ),
+        ScanSource::Reader(reader) => (
+            Box::new(StdinDataSource::from_boxed_reader(reader)) as Box<dyn DataSource + Send>,
             vec![String::from(STDIN_SOURCE_URI)],
-        )),
-        ScanSource::Custom { source, targets } => Ok((source, targets)),
-    }
+        ),
+        ScanSource::Custom { source, targets } => (source, targets),
+        ScanSource::Connector { .. } => unreachable!("handled above"),
+    };
+    Ok(ResolvedScanSource {
+        source: boxed,
+        target_labels: labels,
+        spec_source,
+    })
 }
 
 pub(super) fn resolve_resume_source(
+    workspace: &Workspace,
     scan_ulid: &str,
     options: &mut ResumeScanOptions,
     scan_spec: Option<&ScanSpec>,
@@ -115,7 +212,7 @@ pub(super) fn resolve_resume_source(
     }
 
     if let Some(spec) = scan_spec {
-        return resolve_resume_source_from_spec(scan_ulid, spec, fallback_labels);
+        return resolve_resume_source_from_spec(workspace, scan_ulid, spec, fallback_labels);
     }
 
     if fallback_labels.is_empty() {
@@ -159,6 +256,7 @@ fn fs_config_with_spec_filters(roots: Vec<PathBuf>, spec: Option<&ScanSpec>) -> 
 }
 
 fn resolve_resume_source_from_spec(
+    workspace: &Workspace,
     scan_ulid: &str,
     spec: &ScanSpec,
     fallback_labels: Vec<String>,
@@ -181,9 +279,19 @@ fn resolve_resume_source_from_spec(
             plugin_id,
             connection_id,
             ..
-        } => Err(AppError::InvalidInput(format!(
-            "scan '{scan_ulid}' originated from connector '{plugin_id}' (connection '{connection_id}') whose secrets are redacted in scan_spec.json; supply custom_source to resume"
-        ))),
+        } => {
+            let opened = open_scan_connector(workspace, spec)?.ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "scan '{scan_ulid}' connector '{plugin_id}' (connection '{connection_id}') could not be opened"
+                ))
+            })?;
+            let labels = if fallback_labels.is_empty() {
+                vec![format!("{plugin_id}://{connection_id}")]
+            } else {
+                fallback_labels
+            };
+            Ok((Box::new(SharedConnectorDataSource(opened.adapter)), labels))
+        }
         ScanSpecSource::Custom { targets } => {
             if targets.iter().any(|t| t == STDIN_SOURCE_URI) {
                 return Err(AppError::InvalidInput(format!(

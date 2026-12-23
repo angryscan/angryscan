@@ -1152,6 +1152,7 @@ fn open_for_resume_fsm_matrix_enforces_allowed_and_terminal_states() {
                 source_uri: String::from("s3://bucket/feed"),
                 epoch: 0,
                 cursor: String::from("cursor-e0"),
+                ..SourceCheckpoint::default()
             })
             .expect("record source checkpoint");
         store
@@ -1215,6 +1216,7 @@ fn open_for_resume_fsm_matrix_enforces_allowed_and_terminal_states() {
                     source_uri: String::from("s3://bucket/feed"),
                     epoch: 1,
                     cursor: String::from("cursor-e1"),
+                    ..SourceCheckpoint::default()
                 })
                 .expect("update source checkpoint in e1");
                 ep1.record_giant_file_checkpoint(&GiantFileCheckpoint {
