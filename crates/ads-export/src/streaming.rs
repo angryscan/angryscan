@@ -79,10 +79,12 @@ impl DetectorMetaTable {
         let pack_detectors = plan.detectors();
         let user_sigs = plan.user_signatures();
         let user_regexes = plan.user_regexes();
+        let user_dicts = plan.user_dictionaries();
         let total = pack_detectors
             .len()
             .saturating_add(user_sigs.len())
-            .saturating_add(user_regexes.len());
+            .saturating_add(user_regexes.len())
+            .saturating_add(user_dicts.len());
         let mut by_id = Vec::with_capacity(total);
         let mut by_key = HashMap::with_capacity(total);
 
@@ -143,6 +145,19 @@ impl DetectorMetaTable {
                 name: compiled.rule.key.clone(),
                 description: None,
                 category: String::from("user_regex"),
+                jurisdiction: None,
+                severity: compiled.rule.severity,
+            });
+        }
+
+        for compiled in user_dicts {
+            let idx = by_id.len();
+            by_key.insert(compiled.rule.key.clone(), idx);
+            by_id.push(DetectorMeta {
+                key: compiled.rule.key.clone(),
+                name: compiled.rule.key.clone(),
+                description: None,
+                category: String::from("user_dictionary"),
                 jurisdiction: None,
                 severity: compiled.rule.severity,
             });

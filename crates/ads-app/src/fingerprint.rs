@@ -2,12 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 
-use ads_config::{ScanProfileConfig, UserRegexConfig, UserSignatureConfig};
+use ads_config::{
+    ScanProfileConfig, UserRegexConfig, UserSignatureConfig, resolve_user_dictionary_rule,
+};
 use ads_detect::{
-    AnalyzerBackend, AnalyzerFingerprintMeta, CompiledUserRegex, DetectionPlan, PlanOptions,
-    ScanProfile, UserRegexRule, UserSigBoundary, UserSignature,
+    AnalyzerBackend, AnalyzerFingerprintMeta, CompiledUserDictionary, CompiledUserRegex,
+    DetectionPlan, PlanOptions, ScanProfile, UserDictionaryRule, UserRegexRule, UserSigBoundary,
+    UserSignature,
 };
 use ads_pack::{MaskConfig, OverlayResolver, Pack, PackSourceKind, ResolvedDetector};
 use ads_store::DetectorManifestEntry;
@@ -18,14 +22,10 @@ use crate::error::AppError;
 
 const PLAN_FINGERPRINT_DOMAIN: &[u8] = b"ads.v1.plan_fingerprint\0";
 
-/// Converts a [`ScanProfileConfig`] into [`PlanOptions`] for [`DetectionPlan`] compilation,
-/// filtering `user_signatures` by `disabled_categories` (`"user_signature"`) and `min_severity`,
-/// and `user_regexes` by `disabled_categories` (`"user_regex"`) and `min_severity`.
-///
-/// Note: pack detector exclusions for `disabled_categories` and `min_severity` require inspecting
-/// the loaded packs via [`plan_options_for_sources`].
-#[must_use]
-pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
+fn build_plan_options_base(
+    profile: &ScanProfileConfig,
+    user_dictionaries: Vec<UserDictionaryRule>,
+) -> PlanOptions {
     let user_sigs_disabled = profile
         .disabled_categories
         .iter()
@@ -61,18 +61,74 @@ pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
         include_jurisdictions: profile.enabled_jurisdictions.clone(),
         user_signatures,
         user_regexes,
-        user_dictionaries: Vec::new(),
+        user_dictionaries,
     }
 }
 
+/// Converts a [`ScanProfileConfig`] into [`PlanOptions`] for [`DetectionPlan`] compilation,
+/// filtering `user_signatures` by `disabled_categories` (`"user_signature"`) and `min_severity`,
+/// `user_regexes` by `disabled_categories` (`"user_regex"`) and `min_severity`, and inline
+/// `user_dictionaries` by `disabled_categories` (`"user_dictionary"`) and `min_severity`.
+///
+/// Note: pack detector exclusions for `disabled_categories` and `min_severity`, as well as
+/// path-backed `user_dictionaries`, require [`plan_options_for_sources_in_dir`].
+#[must_use]
+pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
+    let user_dicts_disabled = profile
+        .disabled_categories
+        .iter()
+        .any(|c| c == "user_dictionary");
+    let user_dictionaries = if user_dicts_disabled {
+        Vec::new()
+    } else {
+        profile
+            .user_dictionaries
+            .iter()
+            .filter(|dict| {
+                dict.path.is_none() && profile.min_severity.is_none_or(|min| dict.severity >= min)
+            })
+            .filter_map(|dict| {
+                dict.entries.as_ref().map(|entries| UserDictionaryRule {
+                    key: dict.key.clone(),
+                    entries: entries.clone(),
+                    severity: dict.severity,
+                    boundary_mode: dict.boundary_mode.into(),
+                    case_insensitive: dict.case_insensitive,
+                    mask_default: dict.mask_default,
+                })
+            })
+            .collect()
+    };
+    build_plan_options_base(profile, user_dictionaries)
+}
+
 /// Resolves [`PlanOptions`] from `profile` against `sources`, expanding `profile.disabled_categories`
-/// and `profile.min_severity` into `PlanOptions.exclude_keys` for winning pack detectors.
-pub fn plan_options_for_sources(
+/// and `profile.min_severity` into `PlanOptions.exclude_keys` for winning pack detectors and
+/// loading any active file-backed `user_dictionaries` relative to `config_dir`.
+///
+/// Dictionaries excluded by `disabled_categories = ["user_dictionary"]` or `min_severity` are
+/// skipped before touching the filesystem.
+pub fn plan_options_for_sources_in_dir(
     profile: &ScanProfileConfig,
+    config_dir: Option<&Path>,
     sources: &[(PackSourceKind, Arc<Pack>)],
     host_capabilities: &BTreeSet<String>,
 ) -> Result<PlanOptions, AppError> {
-    let mut options = plan_options_from_profile(profile);
+    let user_dicts_disabled = profile
+        .disabled_categories
+        .iter()
+        .any(|c| c == "user_dictionary");
+    let mut resolved_dicts = Vec::new();
+    if !user_dicts_disabled {
+        for dict in &profile.user_dictionaries {
+            if profile.min_severity.is_some_and(|min| dict.severity < min) {
+                continue;
+            }
+            resolved_dicts.push(resolve_user_dictionary_rule(dict, config_dir)?);
+        }
+    }
+    let mut options = build_plan_options_base(profile, resolved_dicts);
+
     if profile.disabled_categories.is_empty() && profile.min_severity.is_none() {
         return Ok(options);
     }
@@ -96,11 +152,26 @@ pub fn plan_options_for_sources(
     Ok(options)
 }
 
+/// Resolves [`PlanOptions`] from `profile` against `sources` without a workspace `config_dir`.
+///
+/// Relative `user_dictionaries[].path` entries fail with a configuration error; prefer
+/// [`plan_options_for_sources_in_dir`] when a workspace `config_dir` is available.
+pub fn plan_options_for_sources(
+    profile: &ScanProfileConfig,
+    sources: &[(PackSourceKind, Arc<Pack>)],
+    host_capabilities: &BTreeSet<String>,
+) -> Result<PlanOptions, AppError> {
+    plan_options_for_sources_in_dir(profile, None, sources, host_capabilities)
+}
+
 /// Builds the [`DetectorManifestEntry`] snapshot persisted in `ScanMeta` for a compiled [`DetectionPlan`].
 #[must_use]
 pub fn detector_manifest_from_plan(plan: &DetectionPlan) -> Vec<DetectorManifestEntry> {
     let mut entries = Vec::with_capacity(
-        plan.detectors().len() + plan.user_signatures().len() + plan.user_regexes().len(),
+        plan.detectors().len()
+            + plan.user_signatures().len()
+            + plan.user_regexes().len()
+            + plan.user_dictionaries().len(),
     );
 
     for resolved in plan.detectors() {
@@ -147,6 +218,26 @@ pub fn detector_manifest_from_plan(plan: &DetectionPlan) -> Vec<DetectorManifest
             severity: compiled.rule.severity,
             jurisdiction: None,
             normalizer: compiled.normalizer(),
+            normalizer_version: NORMALIZER_VERSION_V1,
+        });
+    }
+
+    for compiled in plan.user_dictionaries() {
+        let Some(detector_id) = plan.find_detector(&compiled.rule.key) else {
+            continue;
+        };
+        let normalizer = if compiled.rule.case_insensitive {
+            Normalizer::UnicodeLowerCollapseWs
+        } else {
+            Normalizer::Raw
+        };
+        entries.push(DetectorManifestEntry {
+            detector_id,
+            key: compiled.rule.key.clone(),
+            category: String::from("user_dictionary"),
+            severity: compiled.rule.severity,
+            jurisdiction: None,
+            normalizer,
             normalizer_version: NORMALIZER_VERSION_V1,
         });
     }
@@ -346,6 +437,16 @@ fn compute_plan_fingerprint_internal(
         hash_active_analyzers(&mut hasher, &detectors, active_analyzers);
     }
 
+    // 8. Canonical sorted user dictionaries (hashed STRICTLY when non-empty so profiles without
+    //    `user_dictionaries` remain bit-for-bit identical to `m2-5a`..`m3c-1`).
+    if !plan.user_dictionaries().is_empty() || !options.user_dictionaries.is_empty() {
+        hash_user_dictionaries(
+            &mut hasher,
+            plan.user_dictionaries(),
+            &options.user_dictionaries,
+        );
+    }
+
     hasher.finalize().into()
 }
 
@@ -498,6 +599,43 @@ fn hash_user_regex_rule(hasher: &mut Sha256, rule: &UserRegexRule) {
     );
     hash_bool(hasher, rule.case_insensitive);
     hash_mask_config(hasher, &rule.mask_default);
+}
+
+fn hash_user_dictionaries(
+    hasher: &mut Sha256,
+    plan_user_dicts: &[CompiledUserDictionary],
+    opt_user_dicts: &[UserDictionaryRule],
+) {
+    hasher.update(b"ads.v1.user_dictionaries\0");
+    let mut plan_dicts: Vec<&CompiledUserDictionary> = plan_user_dicts.iter().collect();
+    plan_dicts.sort_by(|a, b| a.rule.key.cmp(&b.rule.key));
+    hash_usize(hasher, plan_dicts.len());
+    for compiled in plan_dicts {
+        hash_user_dictionary_rule(hasher, &compiled.rule);
+    }
+
+    let mut opt_dicts: Vec<&UserDictionaryRule> = opt_user_dicts.iter().collect();
+    opt_dicts.sort_by(|a, b| a.key.cmp(&b.key));
+    hash_usize(hasher, opt_dicts.len());
+    for rule in opt_dicts {
+        hash_user_dictionary_rule(hasher, rule);
+    }
+}
+
+fn hash_user_dictionary_rule(hasher: &mut Sha256, rule: &UserDictionaryRule) {
+    hash_str(hasher, &rule.key);
+    hash_u16(hasher, rule.severity.as_u16());
+    hash_u8(
+        hasher,
+        match rule.boundary_mode {
+            UserSigBoundary::Substring => 0,
+            UserSigBoundary::WordPrefix => 1,
+            UserSigBoundary::WholeWord => 2,
+        },
+    );
+    hash_bool(hasher, rule.case_insensitive);
+    hash_mask_config(hasher, &rule.mask_default);
+    hash_sorted_strings(hasher, &rule.entries);
 }
 
 fn hash_mask_config(hasher: &mut Sha256, mask: &MaskConfig) {

@@ -25,9 +25,11 @@ pub use index::{
 pub use l10n::{EN_FTL, FluentArgs, Localizer, RU_FTL, resolve_locale};
 pub use model::{
     CONFIG_SCHEMA_VERSION, ConnectionConfig, DEFAULT_SCAN_PROFILE_ID, JobConfig,
-    KeyProviderSetting, MemoryProfileSetting, ReadPlanSetting, ScanProfileConfig,
-    ScanProfileSetting, TrustConfig, UserRegexConfig, UserSigBoundarySetting, UserSignatureConfig,
-    WorkspaceConfig, validate_config, validate_connection_config, validate_trust_config,
+    KeyProviderSetting, MAX_USER_DICTIONARY_FILE_BYTES, MemoryProfileSetting, ReadPlanSetting,
+    ScanProfileConfig, ScanProfileSetting, TrustConfig, UserDictionaryConfig, UserRegexConfig,
+    UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig, load_user_dictionary_entries,
+    resolve_user_dictionary_rule, validate_config, validate_connection_config,
+    validate_trust_config,
 };
 pub use packs::{
     LoadedPacks, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, build_trust_store,
@@ -38,8 +40,9 @@ pub use paths::{
     expand_tilde, expand_tilde_with, validate_safe_id,
 };
 pub use plugins::{
-    ExtractorTierSetting, IsolationOverride, PluginStateConfig, PluginTrustConfig,
-    validate_plugin_state_config, validate_plugin_trust_config,
+    ExtractorTierSetting, IsolationOverride, PluginRegistryConfig, PluginStateConfig,
+    PluginTrustConfig, validate_plugin_registry_config, validate_plugin_state_config,
+    validate_plugin_trust_config,
 };
 pub use scan_spec::{
     SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanPackSnapshot, ScanSpec, ScanSpecSource,

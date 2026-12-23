@@ -171,6 +171,8 @@ fn mask_config_and_key_for_detector(
             Cow::Borrowed(&regex.rule.mask_default),
             regex.rule.key.as_str(),
         )
+    } else if let Some(dict) = plan.user_dictionary(detector_id) {
+        (Cow::Borrowed(&dict.mask_default), dict.key.as_str())
     } else {
         (Cow::Owned(MaskConfig::default()), "")
     }

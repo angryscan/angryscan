@@ -289,10 +289,10 @@ impl<'a> MaskService<'a> {
             MaskMode::DryRun | MaskMode::InPlace { .. } => None,
             MaskMode::Out { path, .. } => Some(resolve_single_out_path(file_path, path)?),
         };
-        let plan = self.workspace.plan();
+        let plan_state = self.workspace.plan_state();
         execute_mask_batch(
             self.workspace,
-            &plan,
+            plan_state.catalog(),
             file_path,
             items,
             object_flags,
@@ -326,11 +326,11 @@ impl<'a> MaskService<'a> {
         if is_non_file_uri(&summary.uri) {
             let mut lazy_conn = LazyScanConnector::new(self.workspace, scan_ulid);
             let findings = store.read_object_findings(object_id)?;
-            let plan = self.workspace.plan();
-            let items = build_mask_items(&findings, &meta, &plan, options);
+            let plan_state = self.workspace.plan_state();
+            let items = build_mask_items(&findings, &meta, &plan_state.plan, options);
             return self.process_remote_object(
                 &scan_dir,
-                &plan,
+                plan_state.catalog(),
                 &summary,
                 &items,
                 None,
@@ -340,9 +340,9 @@ impl<'a> MaskService<'a> {
         }
         let source_path = parse_file_uri_to_path(&summary.uri)?;
         let findings = store.read_object_findings(object_id)?;
-        let plan = self.workspace.plan();
+        let plan_state = self.workspace.plan_state();
 
-        let items = build_mask_items(&findings, &meta, &plan, options);
+        let items = build_mask_items(&findings, &meta, &plan_state.plan, options);
         let output_path = match &options.mode {
             MaskMode::DryRun | MaskMode::InPlace { .. } => None,
             MaskMode::Out { path, .. } => Some(resolve_single_out_path(&source_path, path)?),
@@ -362,7 +362,7 @@ impl<'a> MaskService<'a> {
         let (outcome, remediation_recorded) = mask_and_maybe_record_remediation(
             self.workspace,
             &scan_dir,
-            &plan,
+            plan_state.catalog(),
             object_id,
             &summary.uri,
             &source_path,
@@ -398,7 +398,7 @@ impl<'a> MaskService<'a> {
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let meta = store.meta();
-        let plan = self.workspace.plan();
+        let plan_state = self.workspace.plan_state();
 
         let affected_ids = collect_affected_object_ids(&store, options);
         let detector_key_filter: Option<HashSet<&str>> = (!options.detector_keys.is_empty())
@@ -412,7 +412,7 @@ impl<'a> MaskService<'a> {
                 scan_ulid,
                 &store,
                 &meta,
-                &plan,
+                &plan_state.plan,
                 &affected_ids,
                 path,
                 true,
@@ -428,7 +428,7 @@ impl<'a> MaskService<'a> {
                 scan_ulid,
                 &store,
                 &meta,
-                &plan,
+                &plan_state.plan,
                 &affected_ids,
                 dir,
                 false,
@@ -457,7 +457,7 @@ impl<'a> MaskService<'a> {
                 &scan_dir,
                 &store,
                 &meta,
-                &plan,
+                plan_state.catalog(),
                 object_id,
                 planned_out_map.get(&object_id).cloned(),
                 options,
@@ -509,7 +509,7 @@ impl<'a> MaskService<'a> {
         scan_dir: &Path,
         store: &ScanStore,
         meta: &ScanMeta,
-        plan: &std::sync::Arc<ads_detect::DetectionPlan>,
+        catalog: &DetectionPlanCatalog,
         object_id: u64,
         output_path: Option<PathBuf>,
         options: &MaskRequestOptions<'_>,
@@ -517,6 +517,7 @@ impl<'a> MaskService<'a> {
         severity_filter: Option<&HashSet<Severity>>,
         lazy_conn: &mut LazyScanConnector<'_>,
     ) -> Result<MaskObjectResult, AppError> {
+        let plan = catalog.plan();
         let summary = store
             .object_summary(object_id)
             .ok_or_else(|| AppError::ObjectNotFound {
@@ -537,7 +538,7 @@ impl<'a> MaskService<'a> {
             drop(findings);
             return self.process_remote_object(
                 scan_dir,
-                plan,
+                catalog,
                 &summary,
                 &items,
                 output_path,
@@ -572,7 +573,7 @@ impl<'a> MaskService<'a> {
         let (outcome, remediation_recorded) = mask_and_maybe_record_remediation(
             self.workspace,
             scan_dir,
-            plan,
+            catalog,
             summary.object_id,
             &summary.uri,
             &source_path,
@@ -598,7 +599,7 @@ impl<'a> MaskService<'a> {
     fn process_remote_object(
         self,
         scan_dir: &Path,
-        plan: &Arc<ads_detect::DetectionPlan>,
+        catalog: &DetectionPlanCatalog,
         summary: &ObjectScanSummary,
         items: &[MaskItem],
         planned_out_path: Option<PathBuf>,
@@ -684,7 +685,7 @@ impl<'a> MaskService<'a> {
 
         self.execute_remote_mode(
             scan_dir,
-            plan,
+            catalog,
             opened,
             summary,
             items,
@@ -767,7 +768,7 @@ impl<'a> MaskService<'a> {
     fn execute_remote_mode(
         self,
         scan_dir: &Path,
-        plan: &Arc<ads_detect::DetectionPlan>,
+        catalog: &DetectionPlanCatalog,
         opened: &OpenedConnection,
         summary: &ObjectScanSummary,
         items: &[MaskItem],
@@ -781,7 +782,7 @@ impl<'a> MaskService<'a> {
             MaskMode::DryRun => {
                 let outcome = execute_mask_batch(
                     self.workspace,
-                    plan,
+                    catalog,
                     &staged.staged_path,
                     items,
                     summary.object_flags,
@@ -800,7 +801,7 @@ impl<'a> MaskService<'a> {
                 })?;
                 let outcome = execute_mask_batch(
                     self.workspace,
-                    plan,
+                    catalog,
                     &staged.staged_path,
                     items,
                     summary.object_flags,
@@ -827,7 +828,7 @@ impl<'a> MaskService<'a> {
             } => {
                 if !supports_write_back {
                     return self.execute_remote_fallback_only(
-                        plan,
+                        catalog,
                         summary,
                         items,
                         &staged.staged_path,
@@ -837,7 +838,7 @@ impl<'a> MaskService<'a> {
                 }
                 self.execute_remote_write_back(
                     scan_dir,
-                    plan,
+                    catalog,
                     opened,
                     summary,
                     items,
@@ -855,7 +856,7 @@ impl<'a> MaskService<'a> {
     #[allow(clippy::too_many_arguments)]
     fn execute_remote_fallback_only(
         self,
-        plan: &Arc<ads_detect::DetectionPlan>,
+        catalog: &DetectionPlanCatalog,
         summary: &ObjectScanSummary,
         items: &[MaskItem],
         staged_path: &Path,
@@ -869,7 +870,7 @@ impl<'a> MaskService<'a> {
         })?;
         let mut outcome = execute_mask_batch(
             self.workspace,
-            plan,
+            catalog,
             staged_path,
             items,
             summary.object_flags,
@@ -903,7 +904,7 @@ impl<'a> MaskService<'a> {
     fn execute_remote_write_back(
         self,
         scan_dir: &Path,
-        plan: &Arc<ads_detect::DetectionPlan>,
+        catalog: &DetectionPlanCatalog,
         opened: &OpenedConnection,
         summary: &ObjectScanSummary,
         items: &[MaskItem],
@@ -917,7 +918,7 @@ impl<'a> MaskService<'a> {
         let masked_path = staged.guard.reserve_staged_path("masked", virtual_path)?;
         let local_outcome = execute_mask_batch(
             self.workspace,
-            plan,
+            catalog,
             &staged.staged_path,
             items,
             summary.object_flags,
@@ -1150,7 +1151,7 @@ impl<'a> MaskService<'a> {
 fn mask_and_maybe_record_remediation(
     workspace: &Workspace,
     scan_dir: &Path,
-    plan: &std::sync::Arc<ads_detect::DetectionPlan>,
+    catalog: &DetectionPlanCatalog,
     object_id: u64,
     source_uri: &str,
     source_path: &Path,
@@ -1163,7 +1164,7 @@ fn mask_and_maybe_record_remediation(
 ) -> Result<(MaskOutcome, bool), AppError> {
     let outcome = execute_mask_batch(
         workspace,
-        plan,
+        catalog,
         source_path,
         items,
         object_flags,
@@ -1199,7 +1200,7 @@ fn mask_and_maybe_record_remediation(
 #[allow(clippy::too_many_arguments)]
 fn execute_mask_batch(
     workspace: &Workspace,
-    plan: &std::sync::Arc<ads_detect::DetectionPlan>,
+    catalog: &DetectionPlanCatalog,
     file_path: &Path,
     items: &[MaskItem],
     object_flags: ObjectFlags,
@@ -1209,7 +1210,6 @@ fn execute_mask_batch(
     options: &MaskRequestOptions<'_>,
 ) -> Result<MaskOutcome, AppError> {
     let dispatcher = default_mask_dispatcher_with_governor(Arc::clone(workspace.governor()));
-    let catalog = DetectionPlanCatalog::new(std::sync::Arc::clone(plan));
     let keys = workspace.key_registry();
 
     let source_mtime = if options.preserve_timestamps {
@@ -1257,7 +1257,7 @@ fn execute_mask_batch(
         dry_run,
     };
 
-    let mut outcome = dispatcher.mask_batch(file_path, items, &catalog, keys, &mask_opts);
+    let mut outcome = dispatcher.mask_batch(file_path, items, catalog, keys, &mask_opts);
 
     if let Some(mtime) = source_mtime
         && !dry_run
@@ -1432,6 +1432,7 @@ fn resolve_effective_mask_config(
                         .map(|d| d.detector.mask_default)
                         .or_else(|| plan.user_signature(det_id).map(|s| s.mask_default))
                         .or_else(|| plan.user_regex(det_id).map(|r| r.rule.mask_default))
+                        .or_else(|| plan.user_dictionary(det_id).map(|d| d.mask_default))
                 })
                 .unwrap_or_default();
             cfg.mask_char = ch;

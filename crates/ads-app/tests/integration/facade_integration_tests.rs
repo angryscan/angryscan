@@ -5706,6 +5706,16 @@ fn object_telemetry_and_skipped_by_reason_work_without_stream_out() {
     }));
 }
 
+struct PauseUnblockGuard(Option<crossbeam_channel::Sender<()>>);
+
+impl Drop for PauseUnblockGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[test]
 fn object_telemetry_preserves_epoch0_entries_on_pause_and_resume() {
     let tmp = TempDir::new().expect("tempdir");
@@ -5755,7 +5765,7 @@ fn object_telemetry_preserves_epoch0_entries_on_pause_and_resume() {
         files: files.clone(),
         delay_per_file: Duration::from_millis(20),
         pausing_after_n: Some((
-            2,
+            1,
             Arc::new(move || {
                 let _ = pause_req_tx.send(());
                 let _ = pause_done_rx.recv();
@@ -5779,7 +5789,10 @@ fn object_telemetry_preserves_epoch0_entries_on_pause_and_resume() {
         },
     )
     .expect("start pausing scan");
-    pause_req_rx.recv().expect("wait for second file hook");
+
+    let mut pause_done_guard = PauseUnblockGuard(Some(pause_done_tx));
+
+    pause_req_rx.recv().expect("wait for first file hook");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while session_p.progress_snapshot().stats.completed_scanned.count == 0
         && std::time::Instant::now() < deadline
@@ -5791,7 +5804,10 @@ fn object_telemetry_preserves_epoch0_entries_on_pause_and_resume() {
         1
     );
     session_p.pause();
-    pause_done_tx
+    pause_done_guard
+        .0
+        .take()
+        .expect("pause_done_tx")
         .send(())
         .expect("allow discovery to see pause");
     let paused_out = session_p.wait().expect("wait paused");

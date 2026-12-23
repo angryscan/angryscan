@@ -5,14 +5,14 @@ use std::ops::Range;
 
 use ads_engine_rust::{
     DEFAULT_SCRATCH_MAX_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext,
-    UserSignatureInput, eq_folded_ascii_cyrillic, fold_ascii_cyrillic_str,
+    UserDictionaryInput, UserSignatureInput, eq_folded_ascii_cyrillic, fold_ascii_cyrillic_str,
 };
 use ads_pack::Detector;
 use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_reveal::{
     DetectorCatalog, EXTERNAL_ANALYZER_MAX_SPAN_BYTES, KeyLookup, LedgerMasterKey,
     ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta, ResolvedLocatorSpan,
-    SpanVerifyStatus, UserRegexSpec, UserSigBoundary, UserSignatureSpec,
+    SpanVerifyStatus, UserDictionarySpec, UserRegexSpec, UserSigBoundary, UserSignatureSpec,
     is_external_analyzer_locator, verify_live_span_with_flags,
 };
 use ads_types::{FindingFlags, Hmac256, NORMALIZER_VERSION_V1};
@@ -37,6 +37,7 @@ pub(crate) enum CatalogRule<'a> {
     },
     UserSignature(&'a UserSignatureSpec),
     UserRegex(&'a UserRegexSpec),
+    UserDictionary(&'a UserDictionarySpec),
 }
 
 impl<'a> CatalogRule<'a> {
@@ -65,6 +66,7 @@ impl<'a> CatalogRule<'a> {
                 }
             }
             Self::UserRegex(regex) => regex.pattern.max_match_bytes(),
+            Self::UserDictionary(dict) => dict.max_entry_bytes(),
         }
     }
 
@@ -73,6 +75,7 @@ impl<'a> CatalogRule<'a> {
             Self::Detector { detector, .. } => detector.mask_default,
             Self::UserSignature(sig) => sig.mask_default,
             Self::UserRegex(regex) => regex.mask_default,
+            Self::UserDictionary(dict) => dict.mask_default,
         }
     }
 
@@ -81,6 +84,7 @@ impl<'a> CatalogRule<'a> {
             Self::Detector { detector, .. } => detector.key.as_str(),
             Self::UserSignature(sig) => sig.key.as_str(),
             Self::UserRegex(regex) => regex.key.as_str(),
+            Self::UserDictionary(dict) => dict.key.as_str(),
         }
     }
 }
@@ -103,6 +107,9 @@ pub(crate) fn lookup_rule<'a>(
     }
     if let Some(regex) = catalog.get_user_regex(detector_key) {
         return Ok(CatalogRule::UserRegex(regex));
+    }
+    if let Some(dict) = catalog.get_user_dictionary(detector_key) {
+        return Ok(CatalogRule::UserDictionary(dict));
     }
     Err(Box::new(ResolveOutcome::DetectorNotFound))
 }
@@ -216,6 +223,27 @@ fn verify_user_regex_span(
     }
 }
 
+fn verify_user_dictionary_span(
+    text: &str,
+    span: Range<usize>,
+    is_at_start: bool,
+    is_at_end: bool,
+    dict: &UserDictionarySpec,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> SpanVerifyStatus {
+    let starts_at_bof = is_at_start && span.start == 0;
+    let ends_at_eof = is_at_end && span.end == text.len();
+    dict.verify_span_in_text(
+        text,
+        span,
+        starts_at_bof,
+        ends_at_eof,
+        master_key,
+        expected_value_hmac,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_utf8_span_window(
     text: &str,
@@ -306,6 +334,15 @@ pub(crate) fn verify_utf8_span_window(
             master_key,
             expected_value_hmac,
         )),
+        CatalogRule::UserDictionary(dict) => Ok(verify_user_dictionary_span(
+            text,
+            span,
+            is_at_start,
+            is_at_end,
+            dict,
+            master_key,
+            expected_value_hmac,
+        )),
     }
 }
 
@@ -342,6 +379,15 @@ fn compile_catalog_rule_program(
                 dictionaries: &empty_dicts,
             }],
             &[],
+        ),
+        CatalogRule::UserDictionary(dict) => EngineProgram::compile_with_dictionaries(
+            &[],
+            &[],
+            &[UserDictionaryInput {
+                entries: dict.entries(),
+                boundary_mode: dict.boundary_mode,
+                case_insensitive: dict.case_insensitive,
+            }],
         ),
     }
     .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))

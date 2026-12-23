@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ads_app::{
     DetectionPlan, DetectionPlanDiagnostics, PackDiscoveryOptions, PluginLoadWarning,
     ScanProfileConfig, ScratchBudget, autoload_workspace_engines_keyless, map_compile_warning,
-    plan_options_for_sources,
+    plan_options_for_sources_in_dir,
 };
 use ads_config::{ReadPlanSetting, ScanProfileSetting};
 use ads_pack::{Pack, PackSourceKind};
@@ -274,8 +274,13 @@ fn execute_profile_show_diagnose(
     let mut plugin_warnings = loaded_engines.warnings;
 
     let host_caps = BTreeSet::new();
-    let plan_options = plan_options_for_sources(&profile, &sources, &host_caps)
-        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    let plan_options = plan_options_for_sources_in_dir(
+        &profile,
+        Some(store.paths().config_dir()),
+        &sources,
+        &host_caps,
+    )
+    .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
     let plan = DetectionPlan::from_sources_with_backends(
         sources,
         &host_caps,

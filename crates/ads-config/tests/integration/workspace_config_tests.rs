@@ -326,6 +326,7 @@ fn load_job_and_profile_by_id_and_external_path() {
             mask_default: MaskConfig::keep_first(3, '*'),
         }],
         user_regexes: vec![],
+        user_dictionaries: vec![],
     };
     store
         .save_profile(&strict_profile)

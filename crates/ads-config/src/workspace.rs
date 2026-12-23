@@ -23,8 +23,8 @@ use crate::packs::{
 };
 use crate::paths::{WorkspaceMode, WorkspacePaths, resolve_id_or_path, validate_safe_id};
 use crate::plugins::{
-    PluginStateConfig, PluginTrustConfig, validate_plugin_state_config,
-    validate_plugin_trust_config,
+    PluginRegistryConfig, PluginStateConfig, PluginTrustConfig, validate_plugin_registry_config,
+    validate_plugin_state_config, validate_plugin_trust_config,
 };
 use crate::scan_spec::ScanSpec;
 
@@ -322,6 +322,33 @@ impl WorkspaceStore {
     pub fn save_plugin_state(&self, state: &PluginStateConfig) -> Result<(), ConfigError> {
         validate_plugin_state_config(state)?;
         write_toml_atomic(&self.paths.plugins_state_path(), state)
+    }
+
+    /// Loads `plugins/registry.toml` or returns [`PluginRegistryConfig::default`] when absent.
+    pub fn load_plugin_registry_config(&self) -> Result<PluginRegistryConfig, ConfigError> {
+        let path = self.paths.plugins_registry_config_path();
+        match read_toml_file::<PluginRegistryConfig>(&path) {
+            Ok(cfg) => {
+                validate_plugin_registry_config(&cfg).map_err(|err| err.with_path(&path))?;
+                Ok(cfg)
+            }
+            Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Ok(PluginRegistryConfig::default())
+            }
+            Err(ConfigError::TomlParse { message, .. }) => Err(ConfigError::InvalidConfig {
+                reason: format!("invalid {}: {message}", path.display()),
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Validates and atomically persists `plugins/registry.toml`.
+    pub fn save_plugin_registry_config(
+        &self,
+        cfg: &PluginRegistryConfig,
+    ) -> Result<(), ConfigError> {
+        validate_plugin_registry_config(cfg)?;
+        write_toml_atomic(&self.paths.plugins_registry_config_path(), cfg)
     }
 
     /// Loads raw TOML text for `plugins/config/<id>.toml`, returning `Ok(None)` when absent.

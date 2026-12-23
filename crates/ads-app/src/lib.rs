@@ -22,7 +22,7 @@ pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{
     compute_plan_fingerprint, compute_profile_plan_fingerprint,
     compute_profile_plan_fingerprint_with_analyzers, detector_manifest_from_plan,
-    plan_options_for_sources, plan_options_from_profile,
+    plan_options_for_sources, plan_options_for_sources_in_dir, plan_options_from_profile,
 };
 pub use mask::{
     DEFAULT_MAX_REMOTE_STAGE_BYTES, MaskMode, MaskObjectDisposition, MaskObjectResult,
@@ -51,18 +51,19 @@ pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceO
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
     ConfigError, ConnectionConfig, ExtractorTierSetting, IsolationOverride, JobConfig, Localizer,
-    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, PluginStateConfig,
-    PluginTrustConfig, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry,
-    ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
-    UserRegexConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
-    validate_connection_config,
+    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, PluginRegistryConfig,
+    PluginStateConfig, PluginTrustConfig, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION,
+    ScanIndexEntry, ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef,
+    TrustConfig, UserDictionaryConfig, UserRegexConfig, WorkspaceConfig, WorkspaceMode,
+    WorkspacePaths, WorkspaceStore, validate_connection_config,
 };
 pub use ads_detect::{
     AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, BackendDiagnostics,
     BackendEngineMeta, CandidateBackend, CandidateCompileWarning, CandidateProgram, CandidateRule,
-    CandidateScratch, CompiledUserRegex, DEFAULT_SCRATCH_MAX_BYTES, DenseDfaStatus, DetectionPlan,
-    DetectionPlanDiagnostics, EngineTier, ExternalSpanSignal, PlanOptions, RuleEnginePlacement,
-    ScanProfile, ScratchBudget, UserRegexRule, UserRuleDiagnostic, UserSignature,
+    CandidateScratch, CompiledUserDictionary, CompiledUserRegex, DEFAULT_SCRATCH_MAX_BYTES,
+    DenseDfaStatus, DetectionPlan, DetectionPlanDiagnostics, EngineTier, ExternalSpanSignal,
+    PlanOptions, RuleEnginePlacement, ScanProfile, ScratchBudget, UserDictionaryRule,
+    UserRegexRule, UserRuleDiagnostic, UserSignature,
 };
 pub use ads_export::{
     ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry,

@@ -12,7 +12,7 @@ use ads_export::{
     XLSX_MAX_ROWS_PER_SHEET,
 };
 use ads_mem::MemoryGovernor;
-use ads_reveal::{CompositeSourceLocatorProvider, DetectionPlanCatalog, SourceLocatorProvider};
+use ads_reveal::{CompositeSourceLocatorProvider, SourceLocatorProvider};
 use ads_sink::TelemetryTracker;
 use ads_store::ScanStore;
 use ads_validate::CustomValidator;
@@ -187,7 +187,6 @@ impl<'a> ExportService<'a> {
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let plan_state = self.workspace.plan_state();
-        let catalog = DetectionPlanCatalog::new(Arc::clone(&plan_state.plan));
         let resolver = self.workspace.build_format_resolver();
         let custom_validator = options.custom_validator.or_else(|| {
             self.workspace
@@ -214,7 +213,7 @@ impl<'a> ExportService<'a> {
         };
 
         let reveal_ctx = options.reveal_on_export.then(|| RevealOnExportContext {
-            catalog: &catalog,
+            catalog: plan_state.catalog(),
             keys: self.workspace.key_registry(),
             resolver: &resolver,
             custom_validator,

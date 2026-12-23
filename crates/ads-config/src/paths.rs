@@ -308,6 +308,12 @@ impl WorkspacePaths {
         self.config_dir().join("connections")
     }
 
+    /// Path to `dictionaries/`.
+    #[must_use]
+    pub fn dictionaries_dir(&self) -> PathBuf {
+        self.config_dir().join("dictionaries")
+    }
+
     /// Path to `plugins/` configuration directory (`<root>/plugins/` or `<config_dir>/plugins/`).
     #[must_use]
     pub fn plugins_config_dir(&self) -> PathBuf {
@@ -318,6 +324,18 @@ impl WorkspacePaths {
     #[must_use]
     pub fn plugins_modules_dir(&self) -> PathBuf {
         self.data_dir().join("plugins").join("modules")
+    }
+
+    /// Path to `plugins/registry/` TUF metadata and cache directory (`<data_dir>/plugins/registry/`, created lazily).
+    #[must_use]
+    pub fn plugins_registry_dir(&self) -> PathBuf {
+        self.data_dir().join("plugins").join("registry")
+    }
+
+    /// Path to `plugins/registry.toml`.
+    #[must_use]
+    pub fn plugins_registry_config_path(&self) -> PathBuf {
+        self.plugins_config_dir().join("registry.toml")
     }
 
     /// Path to `plugins/trust.toml`.
@@ -424,6 +442,7 @@ impl WorkspacePaths {
             self.profiles_dir(),
             self.jobs_dir(),
             self.connections_dir(),
+            self.dictionaries_dir(),
             self.plugins_config_dir(),
             self.plugins_module_config_dir(),
             self.plugins_modules_dir(),

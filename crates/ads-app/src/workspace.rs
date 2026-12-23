@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ads_config::{
@@ -22,8 +22,8 @@ use ads_extract::{
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
-    CompositeSourceLocatorProvider, KeyLookup, KeyProviderWarning, KeySource, KeyStore,
-    LedgerMasterKey, OsKeystoreBackend, SourceLocatorProvider,
+    CompositeSourceLocatorProvider, DetectionPlanCatalog, KeyLookup, KeyProviderWarning, KeySource,
+    KeyStore, LedgerMasterKey, OsKeystoreBackend, SourceLocatorProvider,
 };
 use ads_validate::CustomValidator;
 use arc_swap::ArcSwap;
@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 use crate::error::AppError;
 use crate::fingerprint::{
     collect_active_analyzer_fingerprint_meta, compute_pack_snapshot_digest_hex,
-    compute_profile_plan_fingerprint_with_analyzers, plan_options_for_sources,
+    compute_profile_plan_fingerprint_with_analyzers, plan_options_for_sources_in_dir,
 };
 use crate::plugins::{
     ConnectorFactory, ConnectorRegistry, PluginLoadWarning, PluginService,
@@ -258,6 +258,17 @@ pub struct LoadedPlanState {
     pub scan_profile: ScanProfile,
     /// Deterministic 32-byte SHA-256 fingerprint of the active plan, options, and profile.
     pub plan_fingerprint: [u8; 32],
+    /// Lazily-initialized [`DetectionPlanCatalog`] sharing `OnceLock` user-dictionary caches across
+    /// Reveal, Mask, and Export calls for this plan.
+    catalog: DetectionPlanCatalog,
+}
+
+impl LoadedPlanState {
+    /// Returns the shared [`DetectionPlanCatalog`] bound to `self.plan`.
+    #[must_use]
+    pub const fn catalog(&self) -> &DetectionPlanCatalog {
+        &self.catalog
+    }
 }
 
 /// Central L2 workspace facade holding configuration, localization, keys, and a hot-reloadable
@@ -580,6 +591,13 @@ impl Workspace {
         Arc::clone(&self.state_swap.load().plan)
     }
 
+    /// Returns a cheap clone of the currently active [`DetectionPlanCatalog`], sharing lazily
+    /// initialized `UserDictionarySpec` caches across calls for the active plan.
+    #[must_use]
+    pub fn plan_catalog(&self) -> DetectionPlanCatalog {
+        self.state_swap.load().catalog.clone()
+    }
+
     /// Returns an `Arc` clone of the currently active [`LoadedPlanState`].
     #[must_use]
     pub fn plan_state(&self) -> Arc<LoadedPlanState> {
@@ -706,6 +724,7 @@ impl Workspace {
         let active_analyzer_meta =
             collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
         let state = build_plan_from_shared_packs(
+            Some(self.store.paths().config_dir()),
             Arc::clone(&current.packs),
             current.source_paths.clone(),
             current.origin,
@@ -856,6 +875,7 @@ fn compile_plan_and_state(
     let shared_packs: Arc<Vec<Arc<Pack>>> = Arc::new(packs.into_iter().map(Arc::new).collect());
 
     build_plan_from_shared_packs(
+        Some(store.paths().config_dir()),
         shared_packs,
         source_paths,
         origin,
@@ -871,6 +891,7 @@ fn compile_plan_and_state(
 
 #[allow(clippy::too_many_arguments)]
 fn build_plan_from_shared_packs(
+    config_dir: Option<&Path>,
     shared_packs: Arc<Vec<Arc<Pack>>>,
     source_paths: Vec<PathBuf>,
     origin: PackDiscoveryOrigin,
@@ -887,7 +908,8 @@ fn build_plan_from_shared_packs(
         .map(|pack| (PackSourceKind::External, Arc::clone(pack)))
         .collect();
 
-    let plan_options = plan_options_for_sources(&profile, &sources, host_capabilities)?;
+    let plan_options =
+        plan_options_for_sources_in_dir(&profile, config_dir, &sources, host_capabilities)?;
     let scan_profile: ScanProfile = profile.scan_profile.into();
     let plan = Arc::new(DetectionPlan::from_sources_with_backends(
         sources,
@@ -902,6 +924,7 @@ fn build_plan_from_shared_packs(
         active_analyzers,
     );
     let packs_snapshot = build_packs_snapshot(&shared_packs, &source_paths);
+    let catalog = DetectionPlanCatalog::new(Arc::clone(&plan));
 
     Ok(LoadedPlanState {
         plan,
@@ -916,6 +939,7 @@ fn build_plan_from_shared_packs(
         plan_options,
         scan_profile,
         plan_fingerprint,
+        catalog,
     })
 }
 
