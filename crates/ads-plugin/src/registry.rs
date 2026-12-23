@@ -102,6 +102,16 @@ impl RegistryTrustStore {
         }
         None
     }
+
+    /// Returns `true` if `pubkey` matches the 32-byte Ed25519 verifying key bytes of any
+    /// trusted official or administrator key in this store.
+    #[must_use]
+    pub fn contains_verifying_key_bytes(&self, pubkey: &[u8; 32]) -> bool {
+        self.official_keys
+            .iter()
+            .chain(self.admin_keys.iter())
+            .any(|vk| vk.as_bytes() == pubkey)
+    }
 }
 
 /// Parsed, schema-validated `index.json` inside an `.adsbundle` archive.
@@ -276,6 +286,27 @@ pub fn verify_adsbundle_file_streaming(
     extract_and_verify_pass2(&mut file, dest_dir.as_ref(), pass1, limits, false)
 }
 
+/// Verifies pass 1 (`index.sig`, `index.json` schema, and tar header structure), runs
+/// `check_index` against the verified [`RegistryIndex`], and atomically installs the `.adsbundle`
+/// into `modules_dir` using the same open file handle (eliminating duplicate pass-1 scans and
+/// TOCTOU windows).
+pub(crate) fn install_adsbundle_to_modules_dir_with_index_check<E, F>(
+    path: impl AsRef<Path>,
+    modules_dir: impl AsRef<Path>,
+    trust_store: &RegistryTrustStore,
+    limits: &BundleStreamLimits,
+    check_index: F,
+) -> Result<InstalledBundle, E>
+where
+    E: From<BundleError>,
+    F: FnOnce(&RegistryIndex) -> Result<(), E>,
+{
+    let mut file = File::open(path.as_ref()).map_err(BundleError::from)?;
+    let pass1 = verify_bundle_pass1(&mut file, trust_store, limits)?;
+    check_index(&pass1.index)?;
+    extract_and_verify_pass2(&mut file, modules_dir.as_ref(), pass1, limits, true).map_err(E::from)
+}
+
 /// Verifies an uncompressed POSIX `tar` `.adsbundle` and atomically installs each module into
 /// `<modules_dir>/<module_id>/` along with its `companions` (by `install_relpath` or `filename`)
 /// and signed `bundle-index.json` / `bundle-index.sig`.
@@ -401,7 +432,7 @@ fn register_module_target<'a>(
     Ok(())
 }
 
-fn is_safe_single_segment(name: &str) -> bool {
+pub(crate) fn is_safe_single_segment(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0', ':'])
 }
 
@@ -444,7 +475,7 @@ fn validate_index_entries(
                 return Err(BundleError::UnsafeBundlePath(comp.filename.clone()));
             }
             let target = comp.effective_install_relpath();
-            if !is_safe_tar_path(target) || is_reserved_module_filename(target) {
+            if !is_safe_relative_path(target) || is_reserved_module_filename(target) {
                 return Err(BundleError::UnsafeBundlePath(target.to_owned()));
             }
             if expected_by_filename
@@ -513,7 +544,7 @@ fn verify_bundle_artifacts(
     Ok(artifacts_by_filename)
 }
 
-fn is_safe_tar_path(path: &str) -> bool {
+pub(crate) fn is_safe_relative_path(path: &str) -> bool {
     if path.is_empty()
         || path.starts_with('/')
         || path.starts_with('\\')
@@ -695,7 +726,7 @@ fn validate_tar_entry_header<R: Read>(
             "non-regular tar entry '{raw_path}' ({entry_type:?})"
         )));
     }
-    if !is_safe_tar_path(&raw_path) {
+    if !is_safe_relative_path(&raw_path) {
         return Err(BundleError::UnsafeBundlePath(raw_path));
     }
     if !seen_paths.insert(raw_path.clone()) {

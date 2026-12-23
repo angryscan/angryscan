@@ -7,6 +7,7 @@ pub mod manifest;
 pub mod native_abi;
 pub mod registry;
 pub mod supervisor;
+pub mod tuf;
 
 pub use error::{BundleError, IpcFault, PluginError};
 pub use ipc::{
