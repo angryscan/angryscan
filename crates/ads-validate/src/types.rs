@@ -669,6 +669,11 @@ impl Serialize for ValidatorSpec {
 
 /// Host-provided contract for external plugin validators.
 pub trait CustomValidator {
+    /// Returns `true` when this validator handles `plugin_id` (default: `true`).
+    fn handles_plugin(&self, _plugin_id: &str) -> bool {
+        true
+    }
+
     /// Validates a batch of candidate slices for `(plugin_id, detector_key)` into `out_verdicts`.
     fn validate_batch(
         &self,
@@ -692,6 +697,10 @@ pub trait CustomValidator {
 }
 
 impl<T: CustomValidator + ?Sized> CustomValidator for &T {
+    fn handles_plugin(&self, plugin_id: &str) -> bool {
+        (**self).handles_plugin(plugin_id)
+    }
+
     fn validate_batch(
         &self,
         plugin_id: &str,
@@ -712,6 +721,10 @@ impl<T: CustomValidator + ?Sized> CustomValidator for &T {
 pub struct NoopCustomValidator;
 
 impl CustomValidator for NoopCustomValidator {
+    fn handles_plugin(&self, _plugin_id: &str) -> bool {
+        false
+    }
+
     fn validate_batch(
         &self,
         _plugin_id: &str,

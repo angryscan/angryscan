@@ -20,9 +20,10 @@ pub use connections::{ConnectionService, ResolvedPluginConfig, zeroize_json_valu
 pub use error::AppError;
 pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{
-    compute_plan_fingerprint, compute_profile_plan_fingerprint,
-    compute_profile_plan_fingerprint_with_analyzers, detector_manifest_from_plan,
-    plan_options_for_sources, plan_options_for_sources_in_dir, plan_options_from_profile,
+    ActiveValidatorFingerprintMeta, compute_plan_fingerprint, compute_profile_plan_fingerprint,
+    compute_profile_plan_fingerprint_with_analyzers, compute_profile_plan_fingerprint_with_plugins,
+    detector_manifest_from_plan, plan_options_for_sources, plan_options_for_sources_in_dir,
+    plan_options_from_profile,
 };
 pub use mask::{
     DEFAULT_MAX_REMOTE_STAGE_BYTES, MaskMode, MaskObjectDisposition, MaskObjectResult,
@@ -30,9 +31,9 @@ pub use mask::{
     resolve_single_out_path,
 };
 pub use plugins::{
-    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, ConnectorFactory,
-    ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors, LoadedWorkspaceEngines,
-    OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
+    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, CompositeCustomValidator,
+    ConnectorFactory, ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors,
+    LoadedWorkspaceEngines, OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
     autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless, map_compile_warning,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};

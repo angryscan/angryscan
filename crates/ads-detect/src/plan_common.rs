@@ -638,6 +638,10 @@ impl<'a> FaultTracker<'a> {
 }
 
 impl CustomValidator for FaultTracker<'_> {
+    fn handles_plugin(&self, plugin_id: &str) -> bool {
+        self.inner.is_some_and(|cv| cv.handles_plugin(plugin_id))
+    }
+
     fn validate_batch(
         &self,
         plugin_id: &str,

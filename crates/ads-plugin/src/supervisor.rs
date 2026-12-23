@@ -344,6 +344,14 @@ impl<F> CustomValidator for SupervisedCustomValidator<F>
 where
     F: Fn(&str, &str, &[&[u8]], &BufferLease) -> Result<Vec<Verdict>, SupervisorCallError>,
 {
+    fn handles_plugin(&self, plugin_id: &str) -> bool {
+        let guard = self
+            .supervisor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        plugin_id == guard.plugin_id()
+    }
+
     fn validate_batch(
         &self,
         plugin_id: &str,
@@ -483,6 +491,24 @@ impl PluginValidatorDispatcher {
         );
     }
 
+    /// Returns `true` when `plugin_id` is registered in this dispatcher.
+    #[must_use]
+    pub fn contains(&self, plugin_id: &str) -> bool {
+        self.plugins.contains_key(plugin_id)
+    }
+
+    /// Returns the number of registered validator plugins.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.plugins.len()
+    }
+
+    /// Returns `true` when no validator plugins are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty()
+    }
+
     /// Returns deterministic fault snapshots for all registered plugins sorted by `plugin_id`.
     #[must_use]
     pub fn fault_summaries(&self) -> Vec<PluginFaultSummary> {
@@ -515,6 +541,10 @@ impl PluginValidatorDispatcher {
 }
 
 impl CustomValidator for PluginValidatorDispatcher {
+    fn handles_plugin(&self, plugin_id: &str) -> bool {
+        self.contains(plugin_id)
+    }
+
     fn validate_batch(
         &self,
         plugin_id: &str,
@@ -555,5 +585,55 @@ impl CustomValidator for PluginValidatorDispatcher {
         let entry = self.plugins.get(plugin_id)?;
         let guard = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
         Some(guard.supervisor.fault_summary())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_mem::MemoryProfile;
+    use ads_validate::NoopCustomValidator;
+
+    use super::*;
+
+    #[test]
+    fn dispatcher_membership_and_handles_plugin_contract() {
+        let gov = Arc::new(MemoryGovernor::from_system(MemoryProfile::Quiet));
+        let mut dispatcher = PluginValidatorDispatcher::new();
+        assert!(dispatcher.is_empty());
+        assert_eq!(dispatcher.len(), 0);
+        assert!(!dispatcher.contains("val.a"));
+        assert!(!dispatcher.handles_plugin("val.a"));
+
+        let sup_a = PluginSupervisor::with_default_threshold(
+            "val.a",
+            PluginKind::Validator,
+            Arc::clone(&gov),
+        );
+        dispatcher.register_plugin(sup_a, 0, |_pid, _key, cands, _lease| {
+            Ok(vec![Verdict::Pass; cands.len()])
+        });
+
+        assert!(!dispatcher.is_empty());
+        assert_eq!(dispatcher.len(), 1);
+        assert!(dispatcher.contains("val.a"));
+        assert!(dispatcher.handles_plugin("val.a"));
+        assert!(!dispatcher.contains("val.b"));
+        assert!(!dispatcher.handles_plugin("val.b"));
+
+        let sup_b = PluginSupervisor::with_default_threshold("val.b", PluginKind::Validator, gov);
+        let supervised = SupervisedCustomValidator::new(
+            sup_b,
+            0,
+            |_pid: &str, _key: &str, cands: &[&[u8]], _lease: &BufferLease| {
+                Ok(vec![Verdict::Pass; cands.len()])
+            },
+        );
+        assert!(supervised.handles_plugin("val.b"));
+        assert!(!supervised.handles_plugin("val.a"));
+
+        let noop = NoopCustomValidator;
+        assert!(!noop.handles_plugin("val.a"));
+        let noop_ref: &dyn CustomValidator = &noop;
+        assert!(!noop_ref.handles_plugin("val.a"));
     }
 }

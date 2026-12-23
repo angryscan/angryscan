@@ -15,17 +15,22 @@ use ads_plugin::{
     ADS_ERR_UNSUPPORTED, AnalyzerManifestMetadata, BundleError, DEFAULT_ENGINE_ESTIMATED_DB_MIB,
     DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode, ExecutionPolicy, NativeTrustOrigin, PluginAbi,
     PluginError, PluginIsolation, PluginKind, PluginManifest, PluginSupervisor,
-    select_execution_mode_with_policy,
+    PluginValidatorDispatcher, select_execution_mode_with_policy,
 };
 use ads_plugin_runtime::{
     AnalyzerLaunchMode, ExporterRuntimeBackend, ExtractorRuntimeBackend,
     LazyVerifiedInstalledModule, NativeInProcessRuntime, OutOfProcessPool, OutOfProcessPoolConfig,
     PluginAnalyzerAdapter, PluginAnalyzerConfig, PluginEngineAdapter, PluginExporterAdapter,
     PluginExporterBackend, PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate,
-    VerifiedInstalledModule, WasmSandbox, WasmSandboxConfig,
+    PluginValidatorBackend, ValidatorRuntimeBackend, VerifiedInstalledModule, WasmSandbox,
+    WasmSandboxConfig,
 };
+use ads_types::PluginFaultSummary;
+use ads_validate::{CustomValidator, Verdict};
+use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
+use crate::fingerprint::ActiveValidatorFingerprintMeta;
 
 use super::connectors::{
     ConnectorFactory, ConnectorRegistry, ReadyConnectorEntry, companion_sha256_map,
@@ -35,7 +40,66 @@ use super::{
     load_module_config_value, load_verified_config_schema_from_companions,
     load_verified_manifest_from_parts, map_isolation_override,
     validate_plugin_config_against_schema, verify_installed_module_auto_target_lazy,
+    verify_installed_module_auto_target_lazy_unsigned_for_test,
 };
+
+/// Composite [`CustomValidator`] combining an explicit host validator with autoloaded workspace
+/// validator plugins using canonical priority `explicit > autoloaded`.
+pub struct CompositeCustomValidator {
+    explicit: Arc<dyn CustomValidator + Send + Sync>,
+    autoloaded: Arc<dyn CustomValidator + Send + Sync>,
+}
+
+impl std::fmt::Debug for CompositeCustomValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompositeCustomValidator")
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompositeCustomValidator {
+    /// Creates a composite validator where `explicit` takes precedence over `autoloaded`.
+    #[must_use]
+    pub fn new(
+        explicit: Arc<dyn CustomValidator + Send + Sync>,
+        autoloaded: Arc<dyn CustomValidator + Send + Sync>,
+    ) -> Self {
+        Self {
+            explicit,
+            autoloaded,
+        }
+    }
+}
+
+impl CustomValidator for CompositeCustomValidator {
+    fn handles_plugin(&self, plugin_id: &str) -> bool {
+        self.explicit.handles_plugin(plugin_id) || self.autoloaded.handles_plugin(plugin_id)
+    }
+
+    fn validate_batch(
+        &self,
+        plugin_id: &str,
+        detector_key: &str,
+        candidates: &[&[u8]],
+        out_verdicts: &mut [Verdict],
+    ) {
+        if self.explicit.handles_plugin(plugin_id) {
+            self.explicit
+                .validate_batch(plugin_id, detector_key, candidates, out_verdicts);
+        } else {
+            self.autoloaded
+                .validate_batch(plugin_id, detector_key, candidates, out_verdicts);
+        }
+    }
+
+    fn fault_summary(&self, plugin_id: &str) -> Option<PluginFaultSummary> {
+        if self.explicit.handles_plugin(plugin_id) {
+            self.explicit.fault_summary(plugin_id)
+        } else {
+            self.autoloaded.fault_summary(plugin_id)
+        }
+    }
+}
 
 /// Default estimated RSS footprint (MiB) when `[analyzer].estimated_rss_mib` is omitted.
 const DEFAULT_ANALYZER_ESTIMATED_RSS_MIB: u32 = 256;
@@ -438,6 +502,8 @@ pub fn load_verified_engine_from_lazy(
 pub(crate) struct AutoloadedPlugins {
     pub(crate) candidate_backends: Vec<Arc<dyn CandidateBackend>>,
     pub(crate) analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    pub(crate) custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    pub(crate) active_validators: Vec<ActiveValidatorFingerprintMeta>,
     pub(crate) extractor_registry: Option<Arc<ExtractorRegistry>>,
     pub(crate) attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     pub(crate) locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
@@ -446,25 +512,49 @@ pub(crate) struct AutoloadedPlugins {
     pub(crate) warnings: Vec<PluginLoadWarning>,
 }
 
+/// Options controlling plugin autoloading during [`crate::Workspace::open`].
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct AutoloadOptions {
+    pub(crate) memory_profile: MemoryProfile,
+    pub(crate) disable_engines: bool,
+    pub(crate) explicit_candidate_backends: Vec<Arc<dyn CandidateBackend>>,
+    pub(crate) disable_analyzers: bool,
+    pub(crate) explicit_analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
+    pub(crate) disable_validators: bool,
+    pub(crate) allow_unsigned_plugins_for_test: bool,
+    pub(crate) explicit_custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    pub(crate) explicit_extractor_registry: Option<Arc<ExtractorRegistry>>,
+    pub(crate) explicit_attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
+    pub(crate) explicit_locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
+    pub(crate) explicit_exporter_registry: Option<Arc<ExporterRegistry>>,
+    pub(crate) connector_factories: BTreeMap<String, Arc<dyn ConnectorFactory>>,
+}
+
 /// Cryptographically verifies and loads enabled workspace plugins into `CandidateBackend`s,
-/// `AnalyzerBackend`s, `ExtractorRegistry`, `FormatLocatorResolver` delegates, `ExporterRegistry`,
-/// and `SharedSupervisorAttemptObserver`, while strictly preserving priority of explicit
-/// `WorkspaceOpenOptions` overrides.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// `AnalyzerBackend`s, `PluginValidatorDispatcher`, `ExtractorRegistry`, `FormatLocatorResolver`
+/// delegates, `ExporterRegistry`, and `SharedSupervisorAttemptObserver`, while strictly preserving
+/// priority of explicit `WorkspaceOpenOptions` overrides.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn autoload_workspace_plugins(
     store: &WorkspaceStore,
     governor: &Arc<MemoryGovernor>,
-    memory_profile: MemoryProfile,
-    disable_engines: bool,
-    explicit_candidate_backends: Vec<Arc<dyn CandidateBackend>>,
-    disable_analyzers: bool,
-    explicit_analyzer_backends: Vec<Arc<dyn AnalyzerBackend>>,
-    explicit_extractor_registry: Option<Arc<ExtractorRegistry>>,
-    explicit_attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
-    explicit_locator_delegates: Vec<Arc<dyn LocatorResolverDelegate>>,
-    explicit_exporter_registry: Option<Arc<ExporterRegistry>>,
-    connector_factories: BTreeMap<String, Arc<dyn ConnectorFactory>>,
+    opts: AutoloadOptions,
 ) -> Result<AutoloadedPlugins, AppError> {
+    let AutoloadOptions {
+        memory_profile,
+        disable_engines,
+        explicit_candidate_backends,
+        disable_analyzers,
+        explicit_analyzer_backends,
+        disable_validators,
+        allow_unsigned_plugins_for_test,
+        explicit_custom_validator,
+        explicit_extractor_registry,
+        explicit_attempt_observer,
+        explicit_locator_delegates,
+        explicit_exporter_registry,
+        connector_factories,
+    } = opts;
     let trust_cfg = store.load_plugin_trust()?;
     let state_cfg = store.load_plugin_state()?;
     let trust_store = Arc::new(build_registry_trust_store_from_config(&trust_cfg, &[])?);
@@ -515,6 +605,9 @@ pub(crate) fn autoload_workspace_plugins(
     let analyzer_budget_mib = (governor.plan().total_budget_bytes / (1024 * 1024)) / 2;
     let mut used_analyzer_rss_mib: u64 = 0;
 
+    let mut validator_dispatcher = PluginValidatorDispatcher::new();
+    let mut autoloaded_validator_metas: Vec<ActiveValidatorFingerprintMeta> = Vec::new();
+
     let mut seen_enabled = BTreeSet::new();
     for plugin_id in &state_cfg.enabled {
         if !seen_enabled.insert(plugin_id.as_str()) {
@@ -529,29 +622,48 @@ pub(crate) fn autoload_workspace_plugins(
         }
 
         let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
-        let lazy_verified = match verify_installed_module_auto_target_lazy(
-            &plugin_dir,
-            plugin_id,
-            &trust_store,
-        ) {
-            Ok(v) => v,
-            Err(BundleError::InvalidRegistrySignature)
-                if override_iso == Some(IsolationOverride::InProcess) =>
-            {
-                return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
-                    format!(
-                        "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
-                    ),
-                )));
-            }
-            Err(err) => return Err(AppError::Bundle(err)),
-        };
+        let (lazy_verified, bypassed_unsigned_for_test) =
+            match verify_installed_module_auto_target_lazy(&plugin_dir, plugin_id, &trust_store) {
+                Ok(v) => (v, false),
+                Err(BundleError::InvalidRegistrySignature)
+                    if override_iso == Some(IsolationOverride::InProcess) =>
+                {
+                    return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
+                        format!(
+                            "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
+                        ),
+                    )));
+                }
+                Err(BundleError::InvalidRegistrySignature) if allow_unsigned_plugins_for_test => {
+                    let v = verify_installed_module_auto_target_lazy_unsigned_for_test(
+                        &plugin_dir,
+                        plugin_id,
+                    )?;
+                    if v.module().kind != PluginKind::Validator
+                        || v.module().abi != PluginAbi::NativeCAbi
+                    {
+                        return Err(AppError::Bundle(BundleError::InvalidRegistrySignature));
+                    }
+                    (v, true)
+                }
+                Err(err) => return Err(AppError::Bundle(err)),
+            };
 
         if lazy_verified.module().kind == PluginKind::Analyzer && disable_analyzers {
             continue;
         }
         if lazy_verified.module().kind == PluginKind::Engine && disable_engines {
             continue;
+        }
+        if lazy_verified.module().kind == PluginKind::Validator && disable_validators {
+            continue;
+        }
+        if bypassed_unsigned_for_test {
+            warnings.push(
+                PluginLoadWarning::UnsignedPluginSignatureCheckBypassedForTest {
+                    plugin_id: plugin_id.clone(),
+                },
+            );
         }
 
         if !lazy_verified.module().requires_core.matches(&core_version) {
@@ -765,10 +877,42 @@ pub(crate) fn autoload_workspace_plugins(
                     &mut warnings,
                 );
             }
-            other @ PluginKind::Validator => {
-                warnings.push(PluginLoadWarning::UnsupportedPluginKindSkipped {
+            PluginKind::Validator => {
+                if explicit_custom_validator
+                    .as_ref()
+                    .is_some_and(|e| e.handles_plugin(plugin_id))
+                {
+                    warnings.push(PluginLoadWarning::ValidatorShadowedByExplicit {
+                        plugin_id: plugin_id.clone(),
+                    });
+                    continue;
+                }
+                let (verified, _) = lazy_verified.verify_deferred_files()?;
+                let config_sha256 = hex::encode(Sha256::digest(&cfg_json_bytes));
+                let backend = load_validator_backend(
+                    verified,
+                    mode,
+                    &cfg_json_str,
+                    cfg_json_bytes,
+                    governor,
+                    memory_profile,
+                )?;
+                let runtime_backend = ValidatorRuntimeBackend::new(
+                    plugin_id.clone(),
+                    verified.module.version.to_string(),
+                    config_sha256.clone(),
+                    backend,
+                );
+                let supervisor = PluginSupervisor::with_default_threshold(
+                    plugin_id.clone(),
+                    PluginKind::Validator,
+                    Arc::clone(governor),
+                );
+                runtime_backend.register_into(&mut validator_dispatcher, supervisor);
+                autoloaded_validator_metas.push(ActiveValidatorFingerprintMeta {
                     plugin_id: plugin_id.clone(),
-                    plugin_kind: other.as_str().to_owned(),
+                    version: verified.module.version.to_string(),
+                    config_sha256,
                 });
             }
         }
@@ -814,9 +958,26 @@ pub(crate) fn autoload_workspace_plugins(
     let final_exporter_registry =
         explicit_exporter_registry.unwrap_or_else(|| Arc::new(exporter_reg));
 
+    let (final_custom_validator, active_validators): (
+        Option<Arc<dyn CustomValidator + Send + Sync>>,
+        Vec<ActiveValidatorFingerprintMeta>,
+    ) = if validator_dispatcher.is_empty() {
+        (explicit_custom_validator, Vec::new())
+    } else {
+        let autoloaded_arc: Arc<dyn CustomValidator + Send + Sync> = Arc::new(validator_dispatcher);
+        let combined = match explicit_custom_validator {
+            Some(explicit) => Arc::new(CompositeCustomValidator::new(explicit, autoloaded_arc))
+                as Arc<dyn CustomValidator + Send + Sync>,
+            None => autoloaded_arc,
+        };
+        (Some(combined), autoloaded_validator_metas)
+    };
+
     Ok(AutoloadedPlugins {
         candidate_backends,
         analyzer_backends,
+        custom_validator: final_custom_validator,
+        active_validators,
         extractor_registry: final_extractor_registry,
         attempt_observer: final_attempt_observer,
         locator_delegates,
@@ -824,6 +985,50 @@ pub(crate) fn autoload_workspace_plugins(
         connector_registry: Arc::new(connector_registry),
         warnings,
     })
+}
+
+fn load_validator_backend(
+    verified: &VerifiedInstalledModule,
+    mode: ExecutionMode,
+    cfg_json_str: &str,
+    cfg_json_bytes: Vec<u8>,
+    governor: &Arc<MemoryGovernor>,
+    memory_profile: MemoryProfile,
+) -> Result<PluginValidatorBackend, AppError> {
+    match mode {
+        ExecutionMode::NativeInProcess => {
+            let loaded = NativeInProcessRuntime::load_verified(
+                verified,
+                &cfg_json_bytes,
+                Arc::clone(governor),
+            )?;
+            Ok(PluginValidatorBackend::NativeInProcess(Arc::new(loaded)))
+        }
+        ExecutionMode::NativeOutOfProcess => {
+            let oop_cfg = OutOfProcessPoolConfig {
+                effective_cpu_threads: governor.plan().cpu_threads,
+                memory_profile,
+                ..OutOfProcessPoolConfig::default()
+            }
+            .for_kind(PluginKind::Validator);
+            let pool = OutOfProcessPool::from_verified(
+                verified,
+                cfg_json_bytes,
+                Arc::clone(governor),
+                oop_cfg,
+            )?;
+            Ok(PluginValidatorBackend::OutOfProcess(Arc::new(pool)))
+        }
+        ExecutionMode::WasmSandbox => {
+            let sandbox = WasmSandbox::from_verified(
+                verified,
+                Arc::clone(governor),
+                WasmSandboxConfig::default(),
+            )?;
+            sandbox.set_config_json(cfg_json_str);
+            Ok(PluginValidatorBackend::Wasm(Arc::new(sandbox)))
+        }
+    }
 }
 
 fn load_extractor_backend(

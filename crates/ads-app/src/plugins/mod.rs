@@ -22,6 +22,7 @@ use ads_plugin::{
 use ads_plugin_runtime::{
     LazyVerifiedInstalledModule, VerifiedInstalledModule, current_native_target_triple,
     verify_installed_module_dir, verify_installed_module_dir_lazy,
+    verify_installed_module_dir_lazy_unsigned_for_test,
 };
 use semver::Version;
 use serde::Serialize;
@@ -30,10 +31,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
 
-pub(crate) use autoload::autoload_workspace_plugins;
+pub(crate) use autoload::{AutoloadOptions, autoload_workspace_plugins};
 pub use autoload::{
-    LoadedWorkspaceConnectors, LoadedWorkspaceEngines, autoload_workspace_connectors_keyless,
-    autoload_workspace_engines_keyless, load_verified_engine_from_lazy,
+    CompositeCustomValidator, LoadedWorkspaceConnectors, LoadedWorkspaceEngines,
+    autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless,
+    load_verified_engine_from_lazy,
 };
 pub use connectors::{ConnectorFactory, ConnectorRegistry, OpenedConnection};
 pub use service::PluginService;
@@ -118,6 +120,17 @@ pub enum PluginLoadWarning {
         /// Diagnostic reason from `probe_platform()`.
         reason: String,
     },
+    /// An autoloaded `Validator` plugin was shadowed by an explicit `WorkspaceOpenOptions::custom_validator`.
+    ValidatorShadowedByExplicit {
+        /// Plugin module ID shadowed by the explicit host validator.
+        plugin_id: String,
+    },
+    /// Test-only opt-in bypassed Ed25519 signature verification for an unsigned `Validator` plugin
+    /// (enforcing strict `OutOfProcessPool` isolation).
+    UnsignedPluginSignatureCheckBypassedForTest {
+        /// Plugin module ID loaded without signature verification.
+        plugin_id: String,
+    },
 }
 
 impl fmt::Display for PluginLoadWarning {
@@ -198,6 +211,18 @@ impl fmt::Display for PluginLoadWarning {
                 write!(
                     f,
                     "skipped engine plugin '{plugin_id}': platform unsupported ({reason})"
+                )
+            }
+            Self::ValidatorShadowedByExplicit { plugin_id } => {
+                write!(
+                    f,
+                    "autoloaded validator plugin '{plugin_id}' is shadowed by an explicit host custom_validator"
+                )
+            }
+            Self::UnsignedPluginSignatureCheckBypassedForTest { plugin_id } => {
+                write!(
+                    f,
+                    "test opt-in bypassed Ed25519 signature verification for unsigned validator plugin '{plugin_id}' (enforcing out-of-process isolation)"
                 )
             }
         }
@@ -342,6 +367,29 @@ pub fn verify_installed_module_auto_target_lazy(
             if msg.contains("not found in bundle-index.json") =>
         {
             verify_installed_module_dir_lazy(module_dir, module_id, WASM_TARGET_TRIPLE, trust_store)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Test-only helper counterpart of [`verify_installed_module_auto_target_lazy`] that validates
+/// `bundle-index.json` schema and artifact/companion SHA-256 digests without verifying
+/// `bundle-index.sig`, returning [`NativeTrustOrigin::Untrusted`].
+pub(crate) fn verify_installed_module_auto_target_lazy_unsigned_for_test(
+    module_dir: &Path,
+    module_id: &str,
+) -> Result<LazyVerifiedInstalledModule, BundleError> {
+    let native_target = current_native_target_triple();
+    match verify_installed_module_dir_lazy_unsigned_for_test(module_dir, module_id, native_target) {
+        Ok(v) => Ok(v),
+        Err(BundleError::InvalidRegistryIndex(msg))
+            if msg.contains("not found in bundle-index.json") =>
+        {
+            verify_installed_module_dir_lazy_unsigned_for_test(
+                module_dir,
+                module_id,
+                WASM_TARGET_TRIPLE,
+            )
         }
         Err(err) => Err(err),
     }

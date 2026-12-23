@@ -551,6 +551,25 @@ pub fn verify_signed_registry_index(
     Ok((index, trust_origin))
 }
 
+/// Test-only helper that parses and schema-validates an unsigned `bundle-index.json`
+/// (including module and companion path safety checks) without verifying an Ed25519 signature.
+///
+/// Must NEVER be used in production paths; callers must assign [`NativeTrustOrigin::Untrusted`]
+/// and enforce out-of-process isolation.
+pub fn parse_unsigned_registry_index_for_test(
+    index_bytes: &[u8],
+) -> Result<RegistryIndex, BundleError> {
+    if index_bytes.len() > MAX_REGISTRY_INDEX_BYTES {
+        return Err(BundleError::InvalidRegistryIndex(format!(
+            "index.json size {} exceeds limit of {MAX_REGISTRY_INDEX_BYTES} bytes",
+            index_bytes.len()
+        )));
+    }
+    let index = parse_and_validate_index(index_bytes)?;
+    let _ = validate_index_entries(&index)?;
+    Ok(index)
+}
+
 fn parse_and_validate_index(index_bytes: &[u8]) -> Result<RegistryIndex, BundleError> {
     let json_val: Value = serde_json::from_slice(index_bytes)
         .map_err(|e| BundleError::InvalidRegistryIndex(format!("JSON parse error: {e}")))?;

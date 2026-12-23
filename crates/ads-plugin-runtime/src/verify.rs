@@ -9,7 +9,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 
 use ads_plugin::{
     BUNDLE_STREAM_CHUNK_BYTES, BundleError, MAX_REGISTRY_INDEX_BYTES, NativeTrustOrigin,
-    RegistryModuleEntry, RegistryTrustStore, verify_signed_registry_index,
+    RegistryIndex, RegistryModuleEntry, RegistryTrustStore, parse_unsigned_registry_index_for_test,
+    verify_signed_registry_index,
 };
 use sha2::{Digest, Sha256};
 
@@ -267,15 +268,7 @@ pub fn verify_installed_module_dir_with_threshold(
     trust_store: &RegistryTrustStore,
     lazy_threshold_bytes: u64,
 ) -> Result<LazyVerifiedInstalledModule, BundleError> {
-    let dir_ref = module_dir.as_ref();
-    let dir_meta = fs::symlink_metadata(dir_ref)?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err(BundleError::UnsafeBundlePath(format!(
-            "module directory '{}' must be a real directory",
-            dir_ref.display()
-        )));
-    }
-    let canonical_dir = fs::canonicalize(dir_ref)?;
+    let canonical_dir = canonicalize_real_module_dir(module_dir.as_ref())?;
 
     let index_bytes = read_bounded_regular_file(
         &canonical_dir,
@@ -284,13 +277,94 @@ pub fn verify_installed_module_dir_with_threshold(
         BundleError::InvalidRegistryIndex,
     )?;
     let sig_bytes =
-        read_bounded_regular_file(&canonical_dir, "bundle-index.sig", ED25519_SIG_LEN, |_| {
+        match read_bounded_regular_file(&canonical_dir, "bundle-index.sig", ED25519_SIG_LEN, |_| {
             BundleError::InvalidRegistrySignature
-        })?;
+        }) {
+            Ok(bytes) => bytes,
+            Err(BundleError::MissingBundleArtifact(_)) => {
+                return Err(BundleError::InvalidRegistrySignature);
+            }
+            Err(err) => return Err(err),
+        };
 
     let (index, trust_origin) =
         verify_signed_registry_index(&index_bytes, &sig_bytes, trust_store)?;
 
+    verify_module_files_from_index(
+        canonical_dir,
+        index,
+        trust_origin,
+        module_id,
+        target_triple,
+        lazy_threshold_bytes,
+    )
+}
+
+/// Test-only helper that validates `bundle-index.json` schema and streams exact `size_bytes` +
+/// `SHA-256` verification of the main artifact and companions without verifying `bundle-index.sig`,
+/// marking the result with [`NativeTrustOrigin::Untrusted`].
+///
+/// Must NEVER be used in production paths without explicit test opt-in and forced out-of-process
+/// isolation.
+pub fn verify_installed_module_dir_lazy_unsigned_for_test(
+    module_dir: impl AsRef<Path>,
+    module_id: &str,
+    target_triple: &str,
+) -> Result<LazyVerifiedInstalledModule, BundleError> {
+    verify_installed_module_dir_with_threshold_unsigned_for_test(
+        module_dir,
+        module_id,
+        target_triple,
+        LAZY_COMPANION_THRESHOLD_BYTES,
+    )
+}
+
+/// Test-only counterpart of [`verify_installed_module_dir_with_threshold`] without Ed25519
+/// signature verification, returning [`NativeTrustOrigin::Untrusted`].
+pub fn verify_installed_module_dir_with_threshold_unsigned_for_test(
+    module_dir: impl AsRef<Path>,
+    module_id: &str,
+    target_triple: &str,
+    lazy_threshold_bytes: u64,
+) -> Result<LazyVerifiedInstalledModule, BundleError> {
+    let canonical_dir = canonicalize_real_module_dir(module_dir.as_ref())?;
+    let index_bytes = read_bounded_regular_file(
+        &canonical_dir,
+        "bundle-index.json",
+        MAX_REGISTRY_INDEX_BYTES,
+        BundleError::InvalidRegistryIndex,
+    )?;
+    let index = parse_unsigned_registry_index_for_test(&index_bytes)?;
+
+    verify_module_files_from_index(
+        canonical_dir,
+        index,
+        NativeTrustOrigin::Untrusted,
+        module_id,
+        target_triple,
+        lazy_threshold_bytes,
+    )
+}
+
+fn canonicalize_real_module_dir(dir_ref: &Path) -> Result<PathBuf, BundleError> {
+    let dir_meta = fs::symlink_metadata(dir_ref)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(BundleError::UnsafeBundlePath(format!(
+            "module directory '{}' must be a real directory",
+            dir_ref.display()
+        )));
+    }
+    Ok(fs::canonicalize(dir_ref)?)
+}
+
+fn verify_module_files_from_index(
+    canonical_dir: PathBuf,
+    index: RegistryIndex,
+    trust_origin: NativeTrustOrigin,
+    module_id: &str,
+    target_triple: &str,
+    lazy_threshold_bytes: u64,
+) -> Result<LazyVerifiedInstalledModule, BundleError> {
     let mut matching = index
         .modules
         .into_iter()

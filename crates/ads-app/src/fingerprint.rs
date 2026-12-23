@@ -22,6 +22,17 @@ use crate::error::AppError;
 
 const PLAN_FINGERPRINT_DOMAIN: &[u8] = b"ads.v1.plan_fingerprint\0";
 
+/// Deterministic metadata identifying an active external validator plugin for `plan_fingerprint`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ActiveValidatorFingerprintMeta {
+    /// Plugin module identifier.
+    pub plugin_id: String,
+    /// Semantic version string of the verified validator module.
+    pub version: String,
+    /// Hex-encoded SHA-256 digest of the canonical JSON plugin configuration.
+    pub config_sha256: String,
+}
+
 fn build_plan_options_base(
     profile: &ScanProfileConfig,
     user_dictionaries: Vec<UserDictionaryRule>,
@@ -262,7 +273,7 @@ pub fn compute_plan_fingerprint(
     options: &PlanOptions,
     scan_profile: ScanProfile,
 ) -> [u8; 32] {
-    compute_plan_fingerprint_internal(plan, options, scan_profile, &[], None, &[])
+    compute_plan_fingerprint_internal(plan, options, scan_profile, &[], None, &[], &[])
 }
 
 /// Computes a deterministic 32-byte SHA-256 fingerprint incorporating `profile.disabled_categories`
@@ -295,6 +306,22 @@ pub fn compute_profile_plan_fingerprint_with_analyzers(
     profile: &ScanProfileConfig,
     active_analyzers: &[AnalyzerFingerprintMeta],
 ) -> [u8; 32] {
+    compute_profile_plan_fingerprint_with_plugins(plan, options, profile, active_analyzers, &[])
+}
+
+/// Computes a deterministic 32-byte SHA-256 fingerprint incorporating `profile.disabled_categories`,
+/// `profile.min_severity`, active external analyzers, and active external validators.
+///
+/// When `active_validators` is empty, zero bytes are appended to the fingerprint preimage,
+/// preserving exact bit-for-bit compatibility with earlier plans.
+#[must_use]
+pub fn compute_profile_plan_fingerprint_with_plugins(
+    plan: &DetectionPlan,
+    options: &PlanOptions,
+    profile: &ScanProfileConfig,
+    active_analyzers: &[AnalyzerFingerprintMeta],
+    active_validators: &[ActiveValidatorFingerprintMeta],
+) -> [u8; 32] {
     compute_plan_fingerprint_internal(
         plan,
         options,
@@ -302,6 +329,7 @@ pub fn compute_profile_plan_fingerprint_with_analyzers(
         &profile.disabled_categories,
         profile.min_severity,
         active_analyzers,
+        active_validators,
     )
 }
 
@@ -332,6 +360,7 @@ fn compute_plan_fingerprint_internal(
     disabled_categories: &[String],
     min_severity: Option<ads_types::Severity>,
     active_analyzers: &[AnalyzerFingerprintMeta],
+    active_validators: &[ActiveValidatorFingerprintMeta],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(PLAN_FINGERPRINT_DOMAIN);
@@ -447,7 +476,34 @@ fn compute_plan_fingerprint_internal(
         );
     }
 
+    // 9. Active external validators (hashed STRICTLY when `!active_validators.is_empty()`
+    //    so plans without active autoloaded validators preserve exact preimage parity).
+    if !active_validators.is_empty() {
+        hash_active_validators(&mut hasher, active_validators);
+    }
+
     hasher.finalize().into()
+}
+
+fn hash_active_validators(
+    hasher: &mut Sha256,
+    active_validators: &[ActiveValidatorFingerprintMeta],
+) {
+    hasher.update(b"ads.v1.active_validators\0");
+    let mut sorted: Vec<&ActiveValidatorFingerprintMeta> = active_validators.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.plugin_id
+            .cmp(&b.plugin_id)
+            .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.config_sha256.cmp(&b.config_sha256))
+    });
+    sorted.dedup();
+    hash_usize(hasher, sorted.len());
+    for meta in sorted {
+        hash_str(hasher, &meta.plugin_id);
+        hash_str(hasher, &meta.version);
+        hash_str(hasher, &meta.config_sha256);
+    }
 }
 
 fn hash_active_analyzers(

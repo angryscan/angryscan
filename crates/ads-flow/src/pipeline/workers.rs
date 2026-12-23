@@ -327,8 +327,12 @@ fn cpu_worker_inner(
     shared: &PipelineShared<'_>,
     cpu_threads: usize,
 ) -> Result<(u64, u64, u64), PipelineError> {
-    let (mut scratch, _scratch_lease) =
-        open_worker_scratch(&shared.plan, &shared.governor, cpu_threads)?;
+    let (mut scratch, _scratch_lease) = open_worker_scratch(
+        &shared.plan,
+        &shared.governor,
+        cpu_threads,
+        shared.config.custom_validator.is_some(),
+    )?;
     let mut writer = shared.sink.open_worker_writer(tid)?;
 
     let mut objects_processed = 0u64;
@@ -430,19 +434,27 @@ pub(crate) fn open_worker_scratch(
     plan: &DetectionPlan,
     governor: &MemoryGovernor,
     worker_count: usize,
+    has_custom_validator: bool,
 ) -> Result<(DetectionScratch, BufferLease), PipelineError> {
     let cap = governor.pool_stats(PoolKind::ComputeScratch).capacity_bytes;
     let workers = u64::try_from(worker_count.max(1)).unwrap_or(u64::MAX);
-    let per_worker = cap / workers;
+    let raw_per_worker = cap / workers;
     let max_budget = u64::try_from(DEFAULT_SCRATCH_MAX_BYTES).unwrap_or(u64::MAX);
     let min_budget = u64::try_from(ADS_SCRATCH_MIN_BYTES).unwrap_or(4096);
 
-    if per_worker < min_budget {
+    if raw_per_worker < min_budget {
         return Err(PipelineError::Detect(DetectError::ScratchLimitExceeded {
             used_or_requested: ADS_SCRATCH_MIN_BYTES,
-            limit: usize::try_from(per_worker).unwrap_or(0),
+            limit: usize::try_from(raw_per_worker).unwrap_or(0),
         }));
     }
+
+    let per_worker = if has_custom_validator {
+        let effective_cap = cap.saturating_mul(3) / 4;
+        (effective_cap / workers).max(min_budget)
+    } else {
+        raw_per_worker
+    };
 
     let lease_bytes = per_worker.min(max_budget);
     let budget_bytes = usize::try_from(lease_bytes).unwrap_or(DEFAULT_SCRATCH_MAX_BYTES);
@@ -817,8 +829,13 @@ fn prepare_random_access(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_giant_resume_checkpoint;
+    use std::collections::BTreeSet;
+
+    use ads_detect::{ADS_SCRATCH_MIN_BYTES, DetectionPlan, PlanOptions};
+    use ads_mem::{MemoryGovernor, MemoryProfile, PoolKind};
     use ads_sink::GiantFileCheckpoint;
+
+    use super::{open_worker_scratch, validate_giant_resume_checkpoint};
 
     #[test]
     fn validate_giant_resume_checkpoint_rejects_stripe_step_le_3() {
@@ -833,5 +850,53 @@ mod tests {
         };
         assert!(validate_giant_resume_checkpoint(cp.clone(), 12, 0, 3, 4).is_none());
         assert!(validate_giant_resume_checkpoint(cp, 12, 0, 4, 3).is_some());
+    }
+
+    #[test]
+    fn open_worker_scratch_reserves_quarter_for_custom_validator_and_preserves_min_budget() {
+        let plan = DetectionPlan::from_sources_with_options(
+            Vec::new(),
+            &BTreeSet::new(),
+            &PlanOptions::default(),
+        )
+        .expect("empty plan");
+
+        // 1. EmbeddedUdf default (16 MiB): ComputeScratch capacity is 4 MiB (<= DEFAULT_SCRATCH_MAX_BYTES).
+        //    With 1 worker and custom_validator=true, worker lease is capped at cap * 3 / 4,
+        //    leaving cap / 4 headroom in ComputeScratch for WasmSandbox / AdsHostApi::alloc.
+        let gov = MemoryGovernor::from_system(MemoryProfile::EmbeddedUdf {
+            explicit_budget_bytes: None,
+        });
+        let cap = gov.pool_stats(PoolKind::ComputeScratch).capacity_bytes;
+        let (_sc_no_val, lease_no_val) =
+            open_worker_scratch(&plan, &gov, 1, false).expect("open scratch without validator");
+        let used_without = gov.pool_stats(PoolKind::ComputeScratch).used_bytes;
+        drop(lease_no_val);
+
+        let (_sc_val, lease_val) =
+            open_worker_scratch(&plan, &gov, 1, true).expect("open scratch with validator");
+        let used_with = gov.pool_stats(PoolKind::ComputeScratch).used_bytes;
+        drop(lease_val);
+
+        let expected_reserved = cap.saturating_mul(3) / 4;
+        assert_eq!(used_with, expected_reserved);
+        assert!(
+            used_with < used_without,
+            "custom_validator must reserve 1/4 of ComputeScratch (used_with={used_with}, used_without={used_without})"
+        );
+        assert_eq!(cap - used_with, cap - expected_reserved);
+
+        // 2. Floor check: when (cap * 3 / 4) / workers < ADS_SCRATCH_MIN_BYTES <= cap / workers,
+        //    per-worker lease must stay at ADS_SCRATCH_MIN_BYTES instead of failing.
+        let min_u64 = u64::try_from(ADS_SCRATCH_MIN_BYTES).unwrap_or(4096);
+        let workers = usize::try_from(cap / min_u64).expect("worker count fits usize");
+        assert!(workers >= 1);
+        assert!(cap / (workers as u64) >= min_u64);
+        assert!((cap.saturating_mul(3) / 4) / (workers as u64) < min_u64);
+
+        let (_sc_floor, lease_floor) = open_worker_scratch(&plan, &gov, workers, true)
+            .expect("must preserve ADS_SCRATCH_MIN_BYTES floor");
+        assert_eq!(gov.pool_stats(PoolKind::ComputeScratch).used_bytes, min_u64);
+        drop(lease_floor);
     }
 }
