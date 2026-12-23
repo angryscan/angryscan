@@ -70,6 +70,7 @@ fn system_keystore_constructors_and_empty_workspace_id_validation() {
 }
 
 #[test]
+#[ignore = "touches live host OS keyring; run explicitly with --ignored"]
 fn system_keystore_auto_mode_round_trip_or_fallback() {
     let dir = tempdir().expect("tempdir");
     let backend = SystemKeystoreBackend::new();

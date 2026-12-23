@@ -13,10 +13,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-fn angryscan_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_angryscan")
-}
-
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
@@ -158,7 +154,7 @@ tests:
     let key_file = tmp_dir.join("signing.key");
     fs::write(&key_file, hex::encode(signing_key.to_bytes())).expect("write signing key");
     let out_pack = tmp_dir.join("test.adspack");
-    let out = Command::new(angryscan_bin())
+    let out = crate::angryscan_cmd()
         .args([
             "pack",
             "build",
@@ -199,7 +195,7 @@ fn cli_plugin_commands_work_keyless_without_packs() {
     fs::write(&bundle_path, build_test_plugin_bundle(&sk)).expect("write bundle");
 
     // plugin verify --pubkey <hex> --json
-    let verify_out = Command::new(angryscan_bin())
+    let verify_out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -221,7 +217,7 @@ fn cli_plugin_commands_work_keyless_without_packs() {
     assert_eq!(verify_json["modules"][0]["id"], json!("ads-extractor-demo"));
 
     // plugin install --pubkey <hex> --trust --json
-    let install_out = Command::new(angryscan_bin())
+    let install_out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -242,7 +238,7 @@ fn cli_plugin_commands_work_keyless_without_packs() {
     );
 
     // plugin trust list --json
-    let trust_out = Command::new(angryscan_bin())
+    let trust_out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -258,7 +254,7 @@ fn cli_plugin_commands_work_keyless_without_packs() {
     assert_eq!(trust_json["trusted_pubkeys"], json!([pk_hex]));
 
     // plugin list --json
-    let list_out = Command::new(angryscan_bin())
+    let list_out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -274,7 +270,7 @@ fn cli_plugin_commands_work_keyless_without_packs() {
     assert_eq!(list_json[0]["enabled"], json!(false));
 
     // plugin config --set max_depth=8 --set strict=true --json
-    let cfg_out = Command::new(angryscan_bin())
+    let cfg_out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -299,7 +295,7 @@ fn cli_plugin_commands_work_keyless_without_packs() {
     assert_eq!(cfg_json["strict"], json!(true));
 
     // plugin trust remove <hex>
-    let rm_out = Command::new(angryscan_bin())
+    let rm_out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -313,7 +309,7 @@ fn cli_plugin_commands_work_keyless_without_packs() {
     assert!(rm_out.status.success());
 
     // plugin trust add <hex>
-    let add_out = Command::new(angryscan_bin())
+    let add_out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -351,7 +347,7 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
 
     // 1. --export jsonl --export-out <path> --include-value-hmac
     let export_file = tmp.path().join("out.jsonl");
-    let ok_file = Command::new(angryscan_bin())
+    let ok_file = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -381,7 +377,7 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
     );
 
     // 2. Streaming --export jsonl to stdout (no --export-out): pure JSONL, NO print_scan_outcome
-    let ok_stdout = Command::new(angryscan_bin())
+    let ok_stdout = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -409,7 +405,7 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
     }
 
     // 3. --export with --no-store -> exit 1
-    let no_store_err = Command::new(angryscan_bin())
+    let no_store_err = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -428,7 +424,7 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
     assert_eq!(no_store_err.status.code(), Some(1));
 
     // 4. --export with --stream-out without --save-store -> exit 1
-    let stream_err = Command::new(angryscan_bin())
+    let stream_err = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -448,7 +444,7 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
     assert_eq!(stream_err.status.code(), Some(1));
 
     // 5. Dual stdout conflict: --stream-out csv --save-store --export jsonl -> exit 1
-    let dual_stdout_err = Command::new(angryscan_bin())
+    let dual_stdout_err = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -469,7 +465,7 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
     assert_eq!(dual_stdout_err.status.code(), Some(1));
 
     // 6. --json + streaming --export jsonl to stdout -> exit 1
-    let json_stdout_err = Command::new(angryscan_bin())
+    let json_stdout_err = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -497,7 +493,7 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
             ..JobConfig::default()
         })
         .expect("save job");
-    let job_err = Command::new(angryscan_bin())
+    let job_err = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -515,7 +511,7 @@ fn cli_scan_export_modes_and_conflict_exit_codes() {
 
     // 8. --export-out without --export -> exit 1
     let orphan_out = tmp.path().join("orphan.jsonl");
-    let orphan_err = Command::new(angryscan_bin())
+    let orphan_err = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -579,7 +575,7 @@ fn cli_scan_export_skips_post_export_on_sigint_paused() {
     }
 
     let export_out = tmp.path().join("should_not_exist.jsonl");
-    let child = Command::new(angryscan_bin())
+    let child = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -748,7 +744,7 @@ uri_schemes = ["s3"]
     )
     .expect("write bundle");
 
-    let install_out = Command::new(angryscan_bin())
+    let install_out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -768,7 +764,7 @@ uri_schemes = ["s3"]
         String::from_utf8_lossy(&install_out.stderr)
     );
 
-    let ui_en = Command::new(angryscan_bin())
+    let ui_en = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -801,7 +797,7 @@ uri_schemes = ["s3"]
     assert_eq!(secret_en["label"], "Secret Key");
     assert_eq!(secret_en["widget"], "secret");
 
-    let ui_ru = Command::new(angryscan_bin())
+    let ui_ru = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -856,7 +852,7 @@ fn cli_scan_connection_conflicts_and_pre_open_connector_not_installed() {
         .expect("create connection");
 
     // 1. Pre-open ConnectorNotInstalled without packs or passphrase (exit code 1)
-    let out = Command::new(angryscan_bin())
+    let out = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -891,7 +887,7 @@ fn cli_scan_connection_conflicts_and_pre_open_connector_not_installed() {
         ],
         vec!["scan", "--connection", "s3_uninstalled", "--job", "my_job"],
     ] {
-        let mut cmd = Command::new(angryscan_bin());
+        let mut cmd = crate::angryscan_cmd();
         cmd.args(["--workspace", ws.to_str().unwrap(), "--lang", "en"])
             .args(&conflicting)
             .env_remove("ADS_PASSPHRASE");
@@ -917,7 +913,7 @@ fn cli_scan_connection_conflicts_and_pre_open_connector_not_installed() {
         .expect("create vault uninstalled conn");
 
     for conn_id in ["s3_uninstalled", "s3_vault_uninstalled"] {
-        let test_out = Command::new(angryscan_bin())
+        let test_out = crate::angryscan_cmd()
             .args([
                 "--workspace",
                 ws.to_str().unwrap(),
@@ -1218,7 +1214,7 @@ supports_test_connection = true
         .create(&keyless_conn)
         .expect("create keyless conn");
 
-    let out_keyless = Command::new(angryscan_bin())
+    let out_keyless = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -1261,7 +1257,7 @@ supports_test_connection = true
         .create(&vault_conn)
         .expect("create vault conn");
 
-    let out_vault = Command::new(angryscan_bin())
+    let out_vault = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -1307,7 +1303,7 @@ supports_test_connection = true
         .create(&fail_conn)
         .expect("create fail conn");
 
-    let out_fail = Command::new(angryscan_bin())
+    let out_fail = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
