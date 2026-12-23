@@ -160,7 +160,7 @@ pub enum PluginRegistryCommand {
         #[arg(long, requires = "pubkey")]
         trust: bool,
         /// Accept bootstrap `root.json` without verifying against a trusted public key (emits warning).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "pubkey")]
         trust_root: bool,
     },
     /// List all plugin modules in the locally cached TUF `targets.json` (offline).

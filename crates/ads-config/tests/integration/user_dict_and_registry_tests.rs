@@ -161,6 +161,27 @@ fn plugin_registry_config_defaults_roundtrip_and_validation() {
         );
     }
 
+    // Query/fragment rejection must report query/fragment reason rather than embedded credentials.
+    for query_or_frag_url in [
+        "https://example.com/repo?sig=abc",
+        "http://example.com/repo?sig=abc",
+        "https://example.com/repo#frag",
+    ] {
+        let cfg = PluginRegistryConfig {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            default_url: Some(String::from(query_or_frag_url)),
+            mirrors: Vec::new(),
+            allow_insecure_http: true,
+        };
+        let err = validate_plugin_registry_config(&cfg)
+            .expect_err("query/fragment registry URL must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("must not contain query '?' or fragment '#'"),
+            "expected query/fragment reason for '{query_or_frag_url}', got: {msg}"
+        );
+    }
+
     // Wrong schema_version rejected.
     let bad_ver = PluginRegistryConfig {
         schema_version: 2,

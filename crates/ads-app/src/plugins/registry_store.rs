@@ -205,10 +205,10 @@ impl TufMetadataStore {
         let gen_dir = self.tuf_dir.join(&pointer.generation);
         let gen_meta = fs::symlink_metadata(&gen_dir)?;
         if gen_meta.file_type().is_symlink() || !gen_meta.is_dir() {
-            return Err(AppError::Tuf(TufError::Transport(format!(
-                "refusing symlink or non-directory TUF generation '{}'",
-                pointer.generation
-            ))));
+            return Err(AppError::Tuf(TufError::InvalidMetadata {
+                role: pointer.generation,
+                details: String::from("refusing symlink or non-directory TUF generation"),
+            }));
         }
         let root = read_bounded_file(&gen_dir.join("root.json"), MAX_ROOT_BYTES, "root.json")?;
         if pointer.has_full_metadata {
@@ -373,9 +373,10 @@ fn is_valid_generation_name(name: &str) -> bool {
 fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, AppError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(AppError::Tuf(TufError::Transport(format!(
-            "refusing symlink or non-regular TUF cache file '{label}'"
-        ))));
+        return Err(AppError::Tuf(TufError::InvalidMetadata {
+            role: label.to_owned(),
+            details: String::from("refusing symlink or non-regular TUF cache file"),
+        }));
     }
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let file = File::open(path)?;

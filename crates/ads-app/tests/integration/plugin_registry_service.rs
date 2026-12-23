@@ -247,6 +247,26 @@ fn registry_init_separate_trust_url_preservation_and_unverified_warning() {
         "trust_bundle_key=true without pubkey must fail"
     );
 
+    // trust_root_unverified=true combined with pubkey must be rejected (with or without trust_bundle_key)
+    // and must not persist anything to plugins/trust.toml.
+    for trust_bundle_key in [false, true] {
+        let conflict_err = svc
+            .registry_init(&root_file, None, Some(&root_pk_hex), trust_bundle_key, true)
+            .expect_err("trust_root_unverified + pubkey must be rejected");
+        assert!(
+            matches!(conflict_err, AppError::InvalidInput(_)),
+            "expected InvalidInput for trust_root_unverified + pubkey, got: {conflict_err:?}"
+        );
+    }
+    assert!(
+        store
+            .load_plugin_trust()
+            .expect("load trust")
+            .trusted_pubkeys
+            .is_empty(),
+        "rejected trust_root_unverified + pubkey must not modify plugins/trust.toml"
+    );
+
     // Unverified without pubkey and without trust_root_unverified fails with UnauthorizedBootstrapRoot.
     let unauth = svc
         .registry_init(&root_file, None, None, false, false)
@@ -528,6 +548,98 @@ fn registry_update_list_and_install_semver_target_fallback_and_selective_enable(
         .expect("install ads-dual");
     assert_eq!(install_dual.target_triple, native_target);
     assert_eq!(install_dual.target_filename, "dual-native-2.0.0.adsbundle");
+}
+
+#[cfg(unix)]
+#[test]
+fn registry_update_surfaces_local_symlink_store_error_without_mirror_fallback() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws");
+    let repo1_dir = tmp.path().join("repo1");
+    let repo2_dir = tmp.path().join("repo2");
+
+    let store = WorkspaceStore::portable(&ws_dir);
+    store.init_dirs().expect("init_dirs");
+
+    let root_key = make_signing_key(71);
+    let root_pk_hex = hex::encode(root_key.verifying_key().to_bytes());
+    let bundle_key = make_signing_key(72);
+    let (bundle, mods) = build_bundle_with_modules(
+        &bundle_key,
+        &[ModuleSpec {
+            id: "ads-symlink-check",
+            version: "1.0.0",
+            kind: PluginKind::Extractor,
+            abi: PluginAbi::WasmWit,
+            target_triple: "wasm32-wasip2",
+            requires_core: ">=0.1.0",
+            filename: "symlink-check.wasm",
+            payload: b"wasm-payload",
+        }],
+    );
+    let expires = now_unix() + 86_400;
+    let root_bytes = build_tuf_repo(
+        &repo1_dir,
+        &root_key,
+        1,
+        expires,
+        &[("symlink-check-1.0.0.adsbundle", &bundle, mods.clone())],
+    );
+    let _ = build_tuf_repo(
+        &repo2_dir,
+        &root_key,
+        1,
+        expires,
+        &[("symlink-check-1.0.0.adsbundle", &bundle, mods)],
+    );
+    let root_file = tmp.path().join("root.json");
+    fs::write(&root_file, &root_bytes).expect("write root.json");
+
+    let svc = PluginService::new(&store);
+    let url1 = path_to_file_url(&repo1_dir);
+    let url2 = path_to_file_url(&repo2_dir);
+    svc.registry_init(&root_file, Some(&url1), Some(&root_pk_hex), false, false)
+        .expect("registry_init");
+
+    let mut reg_cfg = store
+        .load_plugin_registry_config()
+        .expect("load registry cfg");
+    reg_cfg.mirrors = vec![url2];
+    store
+        .save_plugin_registry_config(&reg_cfg)
+        .expect("save registry cfg with mirror");
+
+    // Replace active TUF generation with a symlinked directory to simulate local cache tampering.
+    let external_dir = tmp.path().join("external-gen");
+    fs::create_dir_all(&external_dir).expect("create external dir");
+    fs::write(external_dir.join("root.json"), &root_bytes).expect("write external root.json");
+    let tuf_dir = store.paths().plugins_registry_tuf_dir();
+    let sym_gen = tuf_dir.join("gen-symlink");
+    std::os::unix::fs::symlink(&external_dir, &sym_gen).expect("create symlink gen");
+    fs::write(
+        tuf_dir.join("current.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "generation": "gen-symlink",
+            "generation_num": 99,
+            "has_full_metadata": false,
+        }))
+        .expect("serialize current.json"),
+    )
+    .expect("overwrite current.json");
+
+    let err = svc
+        .registry_update(None, false)
+        .expect_err("local symlink tampering must fail");
+    assert!(
+        matches!(err, AppError::Tuf(TufError::InvalidMetadata { .. })),
+        "expected InvalidMetadata (no mirror fallback), got: {err:?}"
+    );
+    assert!(
+        !err.to_string()
+            .contains("all 2 plugin registry mirrors failed"),
+        "local store error must not be masked as mirror failure: {err}"
+    );
 }
 
 #[cfg(not(feature = "online-registry"))]

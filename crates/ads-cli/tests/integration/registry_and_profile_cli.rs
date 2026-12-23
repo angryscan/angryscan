@@ -1153,6 +1153,28 @@ fn cli_plugin_registry_full_keyless_cycle_and_separate_trust() {
             .len(),
         0
     );
+
+    // 11. --trust-root conflicts with --pubkey at CLI argument parsing level.
+    let conflict_out = crate::angryscan_cmd()
+        .env_remove("ADS_PASSPHRASE")
+        .args([
+            "--workspace",
+            ws_str,
+            "plugin",
+            "registry",
+            "init",
+            "--root",
+            root_file.to_str().unwrap(),
+            "--pubkey",
+            &root_pk_hex,
+            "--trust-root",
+        ])
+        .output()
+        .expect("init --trust-root --pubkey");
+    assert!(
+        !conflict_out.status.success(),
+        "--trust-root with --pubkey must be rejected by CLI"
+    );
 }
 
 #[cfg(not(feature = "online-registry"))]

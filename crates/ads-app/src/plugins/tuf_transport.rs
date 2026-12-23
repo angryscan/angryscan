@@ -339,12 +339,17 @@ pub(crate) fn resolve_and_validate_redirect(
         )));
     }
 
-    let current_is_https = current_url.starts_with("https://");
+    let (current_is_https, current_after_scheme) =
+        if let Some(rest) = strip_scheme_prefix_ascii_ci(current_url, "https://") {
+            (true, rest)
+        } else if let Some(rest) = strip_scheme_prefix_ascii_ci(current_url, "http://") {
+            (false, rest)
+        } else {
+            return Err(TufError::Transport(String::from(
+                "invalid current URL scheme",
+            )));
+        };
     let current_scheme = if current_is_https { "https" } else { "http" };
-    let current_after_scheme = current_url
-        .strip_prefix("https://")
-        .or_else(|| current_url.strip_prefix("http://"))
-        .ok_or_else(|| TufError::Transport(String::from("invalid current URL scheme")))?;
     let (current_authority, current_path_and_more) =
         match current_after_scheme.find(['/', '?', '#']) {
             Some(idx) => {
@@ -357,34 +362,44 @@ pub(crate) fn resolve_and_validate_redirect(
             None => (current_after_scheme, "/"),
         };
 
-    let (resolved, target_is_https) = if loc.starts_with("https://") {
-        (loc.to_owned(), true)
-    } else if loc.starts_with("http://") {
-        (loc.to_owned(), false)
-    } else if let Some(scheme_rel) = loc.strip_prefix("//") {
-        (format!("{current_scheme}://{scheme_rel}"), current_is_https)
-    } else if has_explicit_url_scheme(loc) {
-        return Err(TufError::Transport(format!(
-            "refusing HTTP redirect to unsupported URL scheme: '{}'",
-            sanitize_uri(loc)
-        )));
-    } else if loc.starts_with('/') {
-        (
-            format!("{current_scheme}://{current_authority}{loc}"),
-            current_is_https,
-        )
-    } else {
-        let base_path = current_path_and_more
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("/");
-        let dir_end = base_path.rfind('/').map_or(0, |idx| idx + 1);
-        let dir_prefix = &base_path[..dir_end];
-        (
-            format!("{current_scheme}://{current_authority}{dir_prefix}{loc}"),
-            current_is_https,
-        )
-    };
+    let (resolved, target_is_https) =
+        if let Some(rest) = strip_scheme_prefix_ascii_ci(loc, "https://") {
+            (format!("https://{rest}"), true)
+        } else if let Some(rest) = strip_scheme_prefix_ascii_ci(loc, "http://") {
+            (format!("http://{rest}"), false)
+        } else if let Some(scheme_rel) = loc.strip_prefix("//") {
+            (format!("{current_scheme}://{scheme_rel}"), current_is_https)
+        } else if has_explicit_url_scheme(loc) {
+            return Err(TufError::Transport(format!(
+                "refusing HTTP redirect to unsupported URL scheme: '{}'",
+                sanitize_uri(loc)
+            )));
+        } else if loc.starts_with('/') {
+            (
+                format!("{current_scheme}://{current_authority}{loc}"),
+                current_is_https,
+            )
+        } else if loc.starts_with(['?', '#']) {
+            let base_path = current_path_and_more
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("/");
+            (
+                format!("{current_scheme}://{current_authority}{base_path}{loc}"),
+                current_is_https,
+            )
+        } else {
+            let base_path = current_path_and_more
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("/");
+            let dir_end = base_path.rfind('/').map_or(0, |idx| idx + 1);
+            let dir_prefix = &base_path[..dir_end];
+            (
+                format!("{current_scheme}://{current_authority}{dir_prefix}{loc}"),
+                current_is_https,
+            )
+        };
 
     let rest = if target_is_https {
         &resolved["https://".len()..]
@@ -406,6 +421,16 @@ pub(crate) fn resolve_and_validate_redirect(
         .map_err(|reason| TufError::Transport(format!("invalid HTTP redirect target: {reason}")))?;
 
     Ok(resolved)
+}
+
+#[cfg(feature = "online-registry")]
+fn strip_scheme_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = value.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&value[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 #[cfg(feature = "online-registry")]
@@ -500,11 +525,12 @@ pub fn resolve_registry_candidates(
 ///
 /// Fallback semantics:
 /// - Advances to the next candidate URL on transport/connectivity/not-found/unsupported-transport
-///   failures (`TufError::Transport`, `TufError::NotFound`, `TufError::Io`, `AppError::Io`,
+///   failures (`TufError::Transport`, `TufError::NotFound`, `TufError::Io`,
 ///   `AppError::UnsupportedTransport`).
-/// - Surfaces TUF cryptographic/verification errors (rollback, insufficient signatures, hash/length
-///   mismatch, expired metadata, unauthorized bootstrap root, etc.) immediately so security
-///   failures are never silently masked by another mirror.
+/// - Surfaces local filesystem errors (`AppError::Io`) and TUF cryptographic/verification errors
+///   (rollback, insufficient signatures, hash/length mismatch, expired metadata, unauthorized
+///   bootstrap root, local cache tampering, etc.) immediately so local or security failures are
+///   never silently masked by another mirror.
 /// - When all candidate URLs fail with transport errors, returns a diagnostic error listing every
 ///   attempted URL and its failure reason (or the single error directly if only one URL was given).
 pub fn try_registry_candidates<T, F>(
@@ -562,7 +588,6 @@ const fn is_mirror_fallback_error(err: &AppError) -> bool {
     matches!(
         err,
         AppError::Tuf(TufError::Transport(_) | TufError::NotFound(_) | TufError::Io(_))
-            | AppError::Io(_)
             | AppError::UnsupportedTransport(_)
     )
 }
@@ -701,5 +726,58 @@ mod tests {
                 "must reject redirect location '{bad_loc}'"
             );
         }
+    }
+
+    #[cfg(feature = "online-registry")]
+    #[test]
+    fn redirect_validator_handles_query_fragment_and_case_insensitive_schemes() {
+        // Relative query/fragment redirects preserve the full base_path (including filename).
+        assert_eq!(
+            resolve_and_validate_redirect(
+                "https://cdn.example/targets/demo.adsbundle",
+                "?X-Amz-Signature=abc",
+                false,
+            )
+            .unwrap(),
+            "https://cdn.example/targets/demo.adsbundle?X-Amz-Signature=abc"
+        );
+        assert_eq!(
+            resolve_and_validate_redirect(
+                "https://cdn.example/targets/demo.adsbundle?old=1",
+                "?X-Amz-Signature=abc",
+                false,
+            )
+            .unwrap(),
+            "https://cdn.example/targets/demo.adsbundle?X-Amz-Signature=abc"
+        );
+        assert_eq!(
+            resolve_and_validate_redirect(
+                "https://cdn.example/targets/demo.adsbundle",
+                "#checksum",
+                false,
+            )
+            .unwrap(),
+            "https://cdn.example/targets/demo.adsbundle#checksum"
+        );
+
+        // RFC 3986 case-insensitive scheme matching normalizes scheme to lowercase and still blocks downgrades.
+        assert_eq!(
+            resolve_and_validate_redirect(
+                "https://registry.example/repo/targets/demo.adsbundle",
+                "HTTPS://cdn.example/targets/demo.adsbundle",
+                false,
+            )
+            .unwrap(),
+            "https://cdn.example/targets/demo.adsbundle"
+        );
+        assert!(
+            resolve_and_validate_redirect(
+                "https://registry.example/repo/targets/demo.adsbundle",
+                "HTTP://cdn.example/targets/demo.adsbundle",
+                true,
+            )
+            .is_err(),
+            "uppercase HTTP:// downgrade from https:// must be rejected"
+        );
     }
 }

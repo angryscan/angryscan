@@ -294,7 +294,10 @@ fn tuf_metadata_store_save_metadata_raw_lock_serialization_and_hardening() {
         let sym_err = store
             .load_client()
             .expect_err("symlinked generation dir must be rejected");
-        assert!(matches!(sym_err, AppError::Tuf(TufError::Transport(_))));
+        assert!(
+            matches!(sym_err, AppError::Tuf(TufError::InvalidMetadata { .. })),
+            "expected InvalidMetadata for symlinked generation, got: {sym_err:?}"
+        );
     }
 }
 

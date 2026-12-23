@@ -201,14 +201,7 @@ fn validate_registry_url(
     }
 
     if let Some(rest) = raw.strip_prefix("https://") {
-        if dsn_has_embedded_credentials(raw) {
-            return Err(ConfigError::InvalidConfig {
-                reason: format!(
-                    "plugins/registry.toml {field} must not contain embedded credentials"
-                ),
-            });
-        }
-        return validate_registry_http_url(rest, field);
+        return validate_registry_http_url(raw, rest, field);
     }
 
     if let Some(rest) = raw.strip_prefix("http://") {
@@ -219,14 +212,7 @@ fn validate_registry_url(
                 ),
             });
         }
-        if dsn_has_embedded_credentials(raw) {
-            return Err(ConfigError::InvalidConfig {
-                reason: format!(
-                    "plugins/registry.toml {field} must not contain embedded credentials"
-                ),
-            });
-        }
-        return validate_registry_http_url(rest, field);
+        return validate_registry_http_url(raw, rest, field);
     }
 
     if let Some(rest) = raw.strip_prefix("file://") {
@@ -289,12 +275,17 @@ pub fn validate_http_authority(rest: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_registry_http_url(rest: &str, field: &str) -> Result<(), ConfigError> {
+fn validate_registry_http_url(raw: &str, rest: &str, field: &str) -> Result<(), ConfigError> {
     if rest.contains(['?', '#']) {
         return Err(ConfigError::InvalidConfig {
             reason: format!(
                 "plugins/registry.toml {field} must not contain query '?' or fragment '#' components"
             ),
+        });
+    }
+    if dsn_has_embedded_credentials(raw) {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("plugins/registry.toml {field} must not contain embedded credentials"),
         });
     }
     validate_http_authority(rest).map_err(|reason| ConfigError::InvalidConfig {

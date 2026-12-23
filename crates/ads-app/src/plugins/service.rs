@@ -454,6 +454,11 @@ impl<'a> PluginService<'a> {
                 "trust_bundle_key requires an explicit pubkey",
             )));
         }
+        if trust_root_unverified && pubkey.is_some() {
+            return Err(AppError::InvalidInput(String::from(
+                "trust_root_unverified cannot be combined with pubkey",
+            )));
+        }
 
         let root_bytes = read_bounded_root_bytes(root_path)?;
 
@@ -532,7 +537,7 @@ impl<'a> PluginService<'a> {
         allow_insecure_http: bool,
     ) -> Result<RegistryUpdateReport, AppError> {
         let tuf_store = TufMetadataStore::new(self.store.paths());
-        if !tuf_store.is_initialized()? {
+        if tuf_store.load_client()?.is_none() {
             return Err(AppError::InvalidInput(String::from(
                 "plugin registry is not initialized; run `angryscan plugin registry init --root <FILE>` first",
             )));
@@ -574,7 +579,7 @@ impl<'a> PluginService<'a> {
         target_filter: Option<&str>,
     ) -> Result<Vec<RegistryCatalogModule>, AppError> {
         let tuf_store = TufMetadataStore::new(self.store.paths());
-        if !tuf_store.is_initialized()? {
+        if tuf_store.load_client()?.is_none() {
             return Err(AppError::InvalidInput(String::from(
                 "plugin registry is not initialized; run `angryscan plugin registry init --root <FILE>` first",
             )));
@@ -662,9 +667,10 @@ impl<'a> PluginService<'a> {
         let modules_dir = self.store.paths().plugins_modules_dir();
         let now_unix_secs = current_unix_secs()?;
 
+        let staging = TempDir::new()?;
+
         let (source_url, installed) =
             try_registry_candidates(&candidates, effective_allow_insecure, |_url, transport| {
-                let staging = TempDir::new()?;
                 let installed = client.fetch_and_install_target(
                     &selected.target_filename,
                     transport,
