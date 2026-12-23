@@ -160,6 +160,17 @@ pub struct UserSignatureInput<'a> {
     pub case_insensitive: bool,
 }
 
+/// Dynamic user-supplied dictionary input (all entries share one `rule_index`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserDictionaryInput<'a> {
+    /// Non-empty UTF-8 dictionary entries to match.
+    pub entries: &'a [String],
+    /// Boundary restriction around matched spans.
+    pub boundary_mode: UserSigBoundary,
+    /// Enables ASCII + Cyrillic case-folding.
+    pub case_insensitive: bool,
+}
+
 /// Pack detector rule input paired with its owning dictionary provider.
 #[derive(Clone, Copy)]
 pub struct RuleInput<'a> {
@@ -181,7 +192,8 @@ impl fmt::Debug for RuleInput<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CandidateSpan {
     /// Index into compiled rules (`0..detector_rule_count` for detectors,
-    /// `detector_rule_count..rule_count` for user signatures).
+    /// `detector_rule_count..detector_rule_count + user_signature_count` for user signatures,
+    /// `detector_rule_count + user_signature_count..rule_count` for user dictionaries).
     pub rule_index: usize,
     /// Inclusive UTF-8 start byte offset in `ScanWindowContext::text`.
     pub start: usize,
@@ -210,6 +222,7 @@ pub struct EngineProgram {
     plan_id: u64,
     detector_rule_count: usize,
     user_signature_count: usize,
+    user_dictionary_count: usize,
     anchor_lane: AnchorLane,
     regex_lane: RegexLane,
     token_lane: TokenLane,
@@ -221,13 +234,23 @@ impl EngineProgram {
         rules: &[RuleInput<'_>],
         user_signatures: &[UserSignatureInput<'_>],
     ) -> Result<Self, EngineError> {
+        Self::compile_with_dictionaries(rules, user_signatures, &[])
+    }
+
+    /// Compiles a detection program from detector rules, dynamic user signatures,
+    /// and dynamic user dictionaries (1 `rule_index` per dictionary).
+    pub fn compile_with_dictionaries(
+        rules: &[RuleInput<'_>],
+        user_signatures: &[UserSignatureInput<'_>],
+        user_dictionaries: &[UserDictionaryInput<'_>],
+    ) -> Result<Self, EngineError> {
         let indexed_rules: Vec<(usize, &Detector, &dyn DictionaryProvider)> = rules
             .iter()
             .enumerate()
             .map(|(idx, r)| (idx, r.detector, r.dictionaries))
             .collect();
 
-        let anchor_lane = AnchorLane::build(&indexed_rules, user_signatures)?;
+        let anchor_lane = AnchorLane::build(&indexed_rules, user_signatures, user_dictionaries)?;
         let regex_lane = RegexLane::build(&indexed_rules)?;
         let token_lane = TokenLane::build(&indexed_rules)?;
         let plan_id = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
@@ -236,6 +259,7 @@ impl EngineProgram {
             plan_id,
             detector_rule_count: rules.len(),
             user_signature_count: user_signatures.len(),
+            user_dictionary_count: user_dictionaries.len(),
             anchor_lane,
             regex_lane,
             token_lane,
@@ -260,10 +284,16 @@ impl EngineProgram {
         self.user_signature_count
     }
 
-    /// Returns total rules (`detector_rule_count + user_signature_count`).
+    /// Returns the number of user dictionary rules in this program.
+    #[must_use]
+    pub const fn user_dictionary_count(&self) -> usize {
+        self.user_dictionary_count
+    }
+
+    /// Returns total rules (`detector_rule_count + user_signature_count + user_dictionary_count`).
     #[must_use]
     pub const fn rule_count(&self) -> usize {
-        self.detector_rule_count + self.user_signature_count
+        self.detector_rule_count + self.user_signature_count + self.user_dictionary_count
     }
 
     /// Returns `true` if `RegexLane` uses a Tier 0 immutable `dense::DFA`.

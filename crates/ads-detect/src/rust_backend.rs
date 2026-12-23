@@ -4,7 +4,8 @@ use std::any::Any;
 use std::collections::BTreeMap;
 
 use ads_engine_rust::{
-    CandidateSpan, EngineProgram, EngineScratch, RuleInput, ScanWindowContext, UserSignatureInput,
+    CandidateSpan, EngineProgram, EngineScratch, RuleInput, ScanWindowContext, UserDictionaryInput,
+    UserSignatureInput,
 };
 use ads_pack::{Detector, RecognizerSpec, ScoringConfig};
 use ads_pattern::PatternSpec;
@@ -51,7 +52,7 @@ impl CandidateBackend for RustCandidateBackend {
         &self,
         rules: &[CandidateRule<'_>],
     ) -> Result<Box<dyn CandidateProgram>, DetectError> {
-        let program = compile_engine_program(rules, &[])?;
+        let program = compile_engine_program(rules, &[], &[])?;
         let estimated_scratch_bytes = EngineScratch::new(&program, DEFAULT_SCRATCH_MAX_BYTES)
             .map_or(0, |s| s.current_used_bytes());
         Ok(Box::new(RustCandidateProgram {
@@ -64,6 +65,7 @@ impl CandidateBackend for RustCandidateBackend {
 pub(crate) fn compile_engine_program(
     rules: &[CandidateRule<'_>],
     user_signatures: &[UserSignatureInput<'_>],
+    user_dictionaries: &[UserDictionaryInput<'_>],
 ) -> Result<EngineProgram, DetectError> {
     let mut synthetic_detectors: Vec<Option<Detector>> = Vec::with_capacity(rules.len());
     for &rule in rules {
@@ -99,7 +101,11 @@ pub(crate) fn compile_engine_program(
         }
     }
 
-    Ok(EngineProgram::compile(&rule_inputs, user_signatures)?)
+    Ok(EngineProgram::compile_with_dictionaries(
+        &rule_inputs,
+        user_signatures,
+        user_dictionaries,
+    )?)
 }
 
 #[derive(Debug)]

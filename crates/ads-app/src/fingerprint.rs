@@ -61,6 +61,7 @@ pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
         include_jurisdictions: profile.enabled_jurisdictions.clone(),
         user_signatures,
         user_regexes,
+        user_dictionaries: Vec::new(),
     }
 }
 

@@ -354,6 +354,7 @@ unsafe fn parse_plan_options(options: *const ads_plan_options_t) -> Result<PlanO
         include_jurisdictions,
         user_signatures,
         user_regexes: Vec::new(),
+        user_dictionaries: Vec::new(),
     })
 }
 

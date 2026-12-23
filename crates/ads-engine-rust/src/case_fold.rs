@@ -54,6 +54,31 @@ pub fn fold_ascii_cyrillic_into(src: &str, dst: &mut Vec<u8>) {
     }
 }
 
+/// Writes `src` folded with strict ASCII + Cyrillic lowercase mapping into `dst[..src.len()]`.
+///
+/// Preserves UTF-8 byte offsets 1-to-1 and returns `src.len()`.
+pub(crate) fn fold_ascii_cyrillic_to_buf(src: &str, dst: &mut [u8]) -> usize {
+    let bytes = src.as_bytes();
+    debug_assert!(dst.len() >= bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0.is_ascii_uppercase() {
+            dst[i] = b0 + 32;
+            i += 1;
+        } else if b0 == 0xD0 && i + 1 < bytes.len() {
+            let (f0, f1) = fold_cyrillic_0xd0_pair(bytes[i + 1]);
+            dst[i] = f0;
+            dst[i + 1] = f1;
+            i += 2;
+        } else {
+            dst[i] = b0;
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
 /// Returns `src` folded with strict ASCII + Cyrillic lowercase mapping.
 #[must_use]
 pub fn fold_ascii_cyrillic_str(src: &str) -> String {

@@ -106,6 +106,47 @@ impl CompiledUserRegex {
     }
 }
 
+/// Maximum number of entries allowed in a single [`UserDictionaryRule`].
+pub const MAX_USER_DICTIONARY_ENTRIES: usize = 100_000;
+
+/// Maximum UTF-8 byte length allowed for a single [`UserDictionaryRule`] entry.
+pub const MAX_USER_DICTIONARY_ENTRY_BYTES: usize = 4096;
+
+/// Dynamic user-supplied dictionary rule compiled into a [`Program`] as a single [`DetectorId`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDictionaryRule {
+    /// Unique canonical key (must be non-empty and not collide with pack or other user keys).
+    pub key: String,
+    /// Non-empty list of non-empty UTF-8 dictionary entries (each `<= MAX_USER_DICTIONARY_ENTRY_BYTES`).
+    pub entries: Vec<String>,
+    /// Finding severity level.
+    pub severity: Severity,
+    /// Word/substring boundary requirement around matched spans.
+    pub boundary_mode: UserSigBoundary,
+    /// Enables ASCII + Cyrillic case-folding during matching.
+    pub case_insensitive: bool,
+    /// Default masking configuration for findings produced by this dictionary.
+    pub mask_default: MaskConfig,
+}
+
+/// Compiled, validated representation of a [`UserDictionaryRule`] with its resolved [`BoundaryRule`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledUserDictionary {
+    /// Original user dictionary rule definition.
+    pub rule: UserDictionaryRule,
+    /// Effective boundary rule derived from `rule.boundary_mode`.
+    pub boundary: BoundaryRule,
+}
+
+impl CompiledUserDictionary {
+    /// Wraps a [`UserDictionaryRule`] with its resolved [`BoundaryRule`].
+    #[must_use]
+    pub fn new(rule: UserDictionaryRule) -> Self {
+        let boundary = user_sig_boundary_rule(rule.boundary_mode);
+        Self { rule, boundary }
+    }
+}
+
 #[must_use]
 pub(crate) const fn user_sig_boundary_rule(mode: UserSigBoundary) -> BoundaryRule {
     match mode {
@@ -515,6 +556,8 @@ pub struct PlanOptions {
     pub user_signatures: Vec<UserSignature>,
     /// Dynamic linear user regex matchers appended to the plan without `.adspack`.
     pub user_regexes: Vec<UserRegexRule>,
+    /// Dynamic user dictionaries appended to the plan (1 [`DetectorId`] per dictionary).
+    pub user_dictionaries: Vec<UserDictionaryRule>,
 }
 
 /// Named field/column input passed to record-level scanning.

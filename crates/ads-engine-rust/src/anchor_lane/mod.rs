@@ -17,13 +17,14 @@ use anchored_window::{
 };
 use delimited_pair::{DelimitedPairRule, build_left_reverse_dfa, handle_delimited_pair};
 use key_value::{KeyValueRule, handle_key_value};
-use searcher::{AnchorSearcher, AnchorTrigger, LiteralSetAutomaton};
+use searcher::{AnchorSearcher, AnchorTrigger, FoldedAnchorSearcher, LiteralSetAutomaton};
 
-use crate::case_fold::{
-    align_utf8_right, fold_ascii_cyrillic_char, fold_ascii_cyrillic_into, fold_ascii_cyrillic_str,
-};
+use crate::case_fold::{fold_ascii_cyrillic_char, fold_ascii_cyrillic_str};
 use crate::common::{CompiledRuleMeta, EngineScratch, contains_match_start};
-use crate::{CandidateSpan, EngineError, ScanWindowContext, UserSigBoundary, UserSignatureInput};
+use crate::{
+    CandidateSpan, EngineError, ScanWindowContext, UserDictionaryInput, UserSigBoundary,
+    UserSignatureInput,
+};
 
 const UTF8_ALIGN_SLACK_BYTES: usize = 6;
 const MAX_FOLD_CHUNK_BYTES: usize = 16 * 1024;
@@ -32,6 +33,12 @@ const MAX_FOLD_CHUNK_BYTES: usize = 16 * 1024;
 struct UserSigRule {
     rule_index: usize,
     literal_len: usize,
+    boundary: BoundaryRule,
+}
+
+#[derive(Debug, Clone)]
+struct UserDictRule {
+    rule_index: usize,
     boundary: BoundaryRule,
 }
 
@@ -309,6 +316,43 @@ impl AnchorBuildAcc {
         }
         user_sigs
     }
+
+    fn push_user_dictionaries(
+        &mut self,
+        dict_base: usize,
+        user_dictionaries: &[UserDictionaryInput<'_>],
+    ) -> Vec<UserDictRule> {
+        let mut user_dicts = Vec::with_capacity(user_dictionaries.len());
+        for (offset, dict) in user_dictionaries.iter().enumerate() {
+            let dict_idx = user_dicts.len();
+            let boundary = match dict.boundary_mode {
+                UserSigBoundary::Substring => BoundaryRule::default(),
+                UserSigBoundary::WordPrefix => {
+                    BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::None)
+                }
+                UserSigBoundary::WholeWord => BoundaryRule::symmetric(BoundarySpec::WordUnicode),
+            };
+            user_dicts.push(UserDictRule {
+                rule_index: dict_base + offset,
+                boundary,
+            });
+            for entry in dict.entries {
+                if entry.is_empty() {
+                    continue;
+                }
+                let lit_len = entry.len();
+                let trig = AnchorTrigger::UserDictionary { dict_idx, lit_len };
+                if dict.case_insensitive {
+                    let folded = fold_ascii_cyrillic_str(entry);
+                    self.folded_anchor_entries.push((folded.into_bytes(), trig));
+                } else {
+                    self.exact_anchor_entries
+                        .push((entry.as_bytes().to_vec(), trig));
+                }
+            }
+        }
+        user_dicts
+    }
 }
 
 fn push_prefix_anchor(
@@ -337,24 +381,28 @@ pub(crate) struct AnchorLane {
     exact_literal_set: Option<LiteralSetAutomaton>,
     ci_literal_set: Option<LiteralSetAutomaton>,
     user_sigs: Vec<UserSigRule>,
+    user_dicts: Vec<UserDictRule>,
     kv_rules: Vec<KeyValueRule>,
     dp_rules: Vec<DelimitedPairRule>,
     aw_rules: Vec<AnchoredWindowRule>,
     cell_only_rules: Vec<CompiledRuleMeta>,
     exact_anchors: Option<AnchorSearcher>,
-    folded_anchors: Option<AnchorSearcher>,
+    folded_anchors: Option<FoldedAnchorSearcher>,
 }
 
 impl AnchorLane {
     pub(crate) fn build(
         rules: &[(usize, &ads_pack::Detector, &dyn DictionaryProvider)],
         user_signatures: &[UserSignatureInput<'_>],
+        user_dictionaries: &[UserDictionaryInput<'_>],
     ) -> Result<Self, EngineError> {
         let mut acc = AnchorBuildAcc::new();
         for &(rule_index, det, dicts) in rules {
             acc.push_detector(rule_index, det, dicts)?;
         }
         let user_sigs = acc.push_user_signatures(rules.len(), user_signatures);
+        let user_dicts =
+            acc.push_user_dictionaries(rules.len() + user_signatures.len(), user_dictionaries);
 
         Ok(Self {
             prefix_rules: acc.prefix_rules,
@@ -362,12 +410,13 @@ impl AnchorLane {
             exact_literal_set: LiteralSetAutomaton::build(&acc.exact_ls_entries)?,
             ci_literal_set: LiteralSetAutomaton::build(&acc.ci_ls_entries)?,
             user_sigs,
+            user_dicts,
             kv_rules: acc.kv_rules,
             dp_rules: acc.dp_rules,
             aw_rules: acc.aw_rules,
             cell_only_rules: acc.cell_only_rules,
             exact_anchors: AnchorSearcher::build(acc.exact_anchor_entries)?,
-            folded_anchors: AnchorSearcher::build(acc.folded_anchor_entries)?,
+            folded_anchors: FoldedAnchorSearcher::build(acc.folded_anchor_entries)?,
         })
     }
 
@@ -375,6 +424,7 @@ impl AnchorLane {
         self.prefix_rules.len()
             + self.literal_set_rules.len()
             + self.user_sigs.len()
+            + self.user_dicts.len()
             + self.kv_rules.len()
             + self.dp_rules.len()
             + self.aw_rules.len()
@@ -424,38 +474,13 @@ impl AnchorLane {
 
     fn scan_folded_anchors(
         &self,
-        searcher: &AnchorSearcher,
+        searcher: &FoldedAnchorSearcher,
         scratch: &mut EngineScratch,
         ctx: &ScanWindowContext<'_>,
     ) -> Result<(), EngineError> {
-        let len = ctx.text.len();
-        if len == 0 {
-            return Ok(());
-        }
-        let mut own_start = 0usize;
-        while own_start < len {
-            let (chunk_step, max_fold_cap) =
-                compute_fold_chunk_bounds(scratch, searcher.max_literal_len)?;
-            let own_end = align_utf8_right(ctx.text, own_start.saturating_add(chunk_step).min(len));
-            let fold_end = align_utf8_right(
-                ctx.text,
-                own_end
-                    .saturating_add(searcher.max_literal_len.saturating_sub(1))
-                    .min(len),
-            );
-            let local_buf =
-                prepare_folded_chunk_buf(scratch, &ctx.text[own_start..fold_end], max_fold_cap)?;
-
-            let own_rel_limit = own_end - own_start;
-            let res = searcher.scan(&local_buf, own_rel_limit, |rel_pos, trig| {
-                self.dispatch_trigger(scratch, ctx, own_start + rel_pos, trig)
-            });
-            restore_folded_chunk_buf(scratch, local_buf);
-            res?;
-
-            own_start = own_end;
-        }
-        Ok(())
+        searcher.scan_streaming(ctx.text, |pos, trig| {
+            self.dispatch_trigger(scratch, ctx, pos, trig)
+        })
     }
 
     fn scan_literal_set(
@@ -608,6 +633,9 @@ impl AnchorLane {
             AnchorTrigger::UserSignature { sig_idx } => {
                 self.handle_user_signature(sig_idx, scratch, ctx, pos)
             }
+            AnchorTrigger::UserDictionary { dict_idx, lit_len } => {
+                self.handle_user_dictionary(dict_idx, lit_len, scratch, ctx, pos)
+            }
             AnchorTrigger::KeyValue { kv_idx, key_len } => {
                 handle_key_value(&self.kv_rules[kv_idx], key_len, scratch, ctx, pos)
             }
@@ -646,6 +674,38 @@ impl AnchorLane {
         }
         scratch.push_candidate(CandidateSpan {
             rule_index: sig.rule_index,
+            start,
+            end,
+        })
+    }
+
+    fn handle_user_dictionary(
+        &self,
+        dict_idx: usize,
+        lit_len: usize,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+        start: usize,
+    ) -> Result<(), EngineError> {
+        let dict = &self.user_dicts[dict_idx];
+        let end = start + lit_len;
+        if end > ctx.text.len()
+            || !ctx.text.is_char_boundary(start)
+            || !ctx.text.is_char_boundary(end)
+        {
+            return Ok(());
+        }
+        if !contains_match_start(ctx, start, end) {
+            return Ok(());
+        }
+        if !dict
+            .boundary
+            .check_boundaries(ctx.text, start, end, ctx.is_bof, ctx.is_eof)
+        {
+            return Ok(());
+        }
+        scratch.push_candidate(CandidateSpan {
+            rule_index: dict.rule_index,
             start,
             end,
         })
@@ -698,24 +758,6 @@ fn compute_fold_chunk_bounds(
         .saturating_sub(UTF8_ALIGN_SLACK_BYTES)
         .max(1);
     Ok((step, max_fold_cap))
-}
-
-fn prepare_folded_chunk_buf(
-    scratch: &mut EngineScratch,
-    slice: &str,
-    max_allowed_cap: usize,
-) -> Result<Vec<u8>, EngineError> {
-    if scratch.folded_buf.capacity() < slice.len()
-        || scratch.folded_buf.capacity() > max_allowed_cap
-    {
-        scratch.folded_buf = Vec::with_capacity(slice.len());
-    }
-    scratch.folded_buf.clear();
-    fold_ascii_cyrillic_into(slice, &mut scratch.folded_buf);
-    scratch.charge_bytes(0)?;
-    let buf = std::mem::take(&mut scratch.folded_buf);
-    scratch.borrowed_folded_bytes = buf.capacity();
-    Ok(buf)
 }
 
 fn restore_folded_chunk_buf(scratch: &mut EngineScratch, mut buf: Vec<u8>) {
@@ -997,5 +1039,33 @@ mod tests {
             .collect();
         assert_eq!(sub_matched, vec!["Alpha Beta"]);
         assert_eq!(scratch.folded_buf.capacity(), 0);
+    }
+
+    #[test]
+    fn streaming_folded_anchors_uses_zero_bytes_in_scratch_folded_buf() {
+        let entries = vec!["ПРОЕКТ_АЛЬФА_".to_owned() + &"Я".repeat(2000)];
+        let dicts = [crate::UserDictionaryInput {
+            entries: &entries,
+            boundary_mode: crate::UserSigBoundary::WholeWord,
+            case_insensitive: true,
+        }];
+        let program = EngineProgram::compile_with_dictionaries(&[], &[], &dicts).expect("compile");
+        let mut scratch = EngineScratch::new(&program, ADS_SCRATCH_MIN_BYTES).expect("scratch");
+        let text = format!("ввод проект_альфа_{} конец", "я".repeat(2000));
+        let spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text: &text,
+                    core_range: 0..text.len(),
+                    is_bof: true,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(scratch.folded_buf.capacity(), 0);
+        assert_eq!(scratch.folded_buf.len(), 0);
     }
 }
