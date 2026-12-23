@@ -36,6 +36,7 @@ pub use plugins::{
     BundleInstallReport, BundleModuleSummary, BundleVerificationReport, CompositeCustomValidator,
     ConnectorFactory, ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors,
     LoadedWorkspaceEngines, OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
+    RegistryCatalogModule, RegistryInitReport, RegistryInstallReport, RegistryUpdateReport,
     TufMetadataStore, autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless,
     map_compile_warning, open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
     try_registry_candidates,

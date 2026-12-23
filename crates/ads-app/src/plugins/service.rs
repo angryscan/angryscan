@@ -2,19 +2,27 @@
 //! `plugins/modules/`, and `plugins/config/<id>.toml` directly over `WorkspaceStore`.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ads_config::{
-    ConfigError, IsolationOverride, PluginStateConfig, WorkspaceStore, validate_safe_id,
+    ConfigError, IsolationOverride, PluginStateConfig, WorkspaceStore,
+    validate_plugin_registry_config, validate_safe_id,
 };
 use ads_pack::{builtin_pubkeys, parse_pubkey_hex};
+use ads_plugin::tuf::{
+    MAX_ROOT_BYTES, TargetsMetadata, TufError, TufModuleDescriptor, verify_bootstrap_root,
+};
 use ads_plugin::{
     BundleError, BundleStreamLimits, ExecutionPolicy, NativeTrustOrigin, PluginAbi, PluginError,
     PluginIsolation, PluginLocales, RegistryTrustStore, UiFieldDescriptor,
     install_adsbundle_to_modules_dir, select_execution_mode_with_policy,
     verify_adsbundle_file_streaming,
 };
+use ads_plugin_runtime::current_native_target_triple;
+use semver::Version;
 use serde_json::{Map, Value};
 use tempfile::TempDir;
 
@@ -22,12 +30,14 @@ use crate::error::AppError;
 
 use super::{
     BundleInstallReport, BundleVerificationReport, InstalledPluginInfo, MAX_PLUGIN_META_BYTES,
-    PluginTrustSummary, build_registry_trust_store_from_config, execution_mode_label,
-    host_core_version, load_module_config_value, load_optional_config_schema_in_dir,
-    load_optional_manifest_in_dir, load_verified_config_schema,
-    load_verified_config_schema_from_companions, load_verified_manifest,
-    load_verified_manifest_from_parts, map_isolation_override, parse_pubkey_arg,
-    read_bounded_regular_text, summarize_registry_module, trust_origin_label,
+    PluginTrustSummary, RegistryCatalogModule, RegistryInitReport, RegistryInstallReport,
+    RegistryUpdateReport, TufMetadataStore, WASM_TARGET_TRIPLE,
+    build_registry_trust_store_from_config, execution_mode_label, host_core_version,
+    load_module_config_value, load_optional_config_schema_in_dir, load_optional_manifest_in_dir,
+    load_verified_config_schema, load_verified_config_schema_from_companions,
+    load_verified_manifest, load_verified_manifest_from_parts, map_isolation_override,
+    parse_pubkey_arg, read_bounded_regular_text, resolve_registry_candidates,
+    summarize_registry_module, trust_origin_label, try_registry_candidates,
     validate_plugin_config_against_schema, verify_installed_module_auto_target,
     verify_installed_module_auto_target_lazy,
 };
@@ -424,6 +434,269 @@ impl<'a> PluginService<'a> {
         Ok(current)
     }
 
+    /// Bootstraps the local TUF plugin registry from `root_path` without unlocking the master key
+    /// or loading `.adspack` files.
+    ///
+    /// Enforces separate trust: the TUF root key authorizes catalog metadata only; `pubkey` is
+    /// persisted into `plugins/trust.toml` **only** when `trust_bundle_key == true` (which
+    /// requires `pubkey.is_some()`). When `url` is `None`, any existing `default_url` in
+    /// `plugins/registry.toml` is preserved untouched.
+    pub fn registry_init(
+        &self,
+        root_path: &Path,
+        url: Option<&str>,
+        pubkey: Option<&str>,
+        trust_bundle_key: bool,
+        trust_root_unverified: bool,
+    ) -> Result<RegistryInitReport, AppError> {
+        if trust_bundle_key && pubkey.is_none() {
+            return Err(AppError::InvalidInput(String::from(
+                "trust_bundle_key requires an explicit pubkey",
+            )));
+        }
+
+        let root_bytes = read_bounded_root_bytes(root_path)?;
+
+        let parsed_pubkeys = match pubkey {
+            Some(raw) => Some(parse_pubkey_arg(raw)?),
+            None => None,
+        };
+
+        let root_meta = match parsed_pubkeys.as_deref() {
+            Some([single_pk]) => {
+                let trust_store = self.build_registry_trust_store(&[])?;
+                verify_bootstrap_root(
+                    &root_bytes,
+                    &trust_store,
+                    Some(single_pk),
+                    trust_root_unverified,
+                )?
+            }
+            Some(multi_pks) => {
+                let mut explicit_store = RegistryTrustStore::empty();
+                for pk in multi_pks {
+                    explicit_store.add_admin_pubkey(pk)?;
+                }
+                verify_bootstrap_root(&root_bytes, &explicit_store, None, trust_root_unverified)?
+            }
+            None => {
+                let trust_store = self.build_registry_trust_store(&[])?;
+                verify_bootstrap_root(&root_bytes, &trust_store, None, trust_root_unverified)?
+            }
+        };
+
+        let mut registry_cfg = self.store.load_plugin_registry_config()?;
+        if let Some(new_url) = url {
+            registry_cfg.default_url = Some(new_url.to_owned());
+            validate_plugin_registry_config(&registry_cfg)?;
+        }
+
+        let tuf_store = TufMetadataStore::new(self.store.paths());
+        tuf_store.save_bootstrap_root(&root_bytes)?;
+
+        if url.is_some() {
+            self.store.save_plugin_registry_config(&registry_cfg)?;
+        }
+
+        let trusted_bundle_key_added = if trust_bundle_key {
+            let raw_pk = pubkey.expect("validated above");
+            !self.trust_add(raw_pk)?.is_empty()
+        } else {
+            false
+        };
+
+        let mut warnings = Vec::new();
+        if trust_root_unverified {
+            warnings.push(String::from(
+                "warning: bootstrap root.json was accepted without verifying against a trusted public key (--trust-root)",
+            ));
+        }
+
+        Ok(RegistryInitReport {
+            root_version: root_meta.version,
+            consistent_snapshot: root_meta.consistent_snapshot,
+            url: registry_cfg.default_url,
+            trusted_bundle_key_added,
+            warnings,
+        })
+    }
+
+    /// Refreshes local TUF metadata (`root`, `timestamp`, `snapshot`, `targets`) from
+    /// `url_override` or `plugins/registry.toml` (`default_url` -> `mirrors`) and atomically
+    /// commits the updated generation under `.registry.lock`.
+    ///
+    /// Never installs or enables plugins automatically.
+    pub fn registry_update(
+        &self,
+        url_override: Option<&str>,
+        allow_insecure_http: bool,
+    ) -> Result<RegistryUpdateReport, AppError> {
+        let tuf_store = TufMetadataStore::new(self.store.paths());
+        if !tuf_store.is_initialized()? {
+            return Err(AppError::InvalidInput(String::from(
+                "plugin registry is not initialized; run `angryscan plugin registry init --root <FILE>` first",
+            )));
+        }
+
+        let registry_cfg = self.store.load_plugin_registry_config()?;
+        let candidates = resolve_registry_candidates(url_override, &registry_cfg)?;
+        let effective_allow_insecure = allow_insecure_http || registry_cfg.allow_insecure_http;
+        let now_unix_secs = current_unix_secs()?;
+
+        let (source_url, bundle) =
+            try_registry_candidates(&candidates, effective_allow_insecure, |_url, transport| {
+                tuf_store.refresh_and_commit(transport, now_unix_secs)
+            })?;
+
+        let target_count = bundle.targets.targets.len();
+        let module_count = bundle
+            .targets
+            .targets
+            .values()
+            .map(|t| t.custom.as_ref().map_or(0, |c| c.modules.len()))
+            .sum();
+
+        Ok(RegistryUpdateReport {
+            source_url,
+            root_version: bundle.root.version,
+            timestamp_version: bundle.timestamp.version,
+            snapshot_version: bundle.snapshot.version,
+            targets_version: bundle.targets.version,
+            target_count,
+            module_count,
+        })
+    }
+
+    /// Lists plugin modules from the locally cached TUF `targets.json` (offline, no network I/O),
+    /// deterministically sorted by `(id asc, SemVer desc, target_triple asc)`.
+    pub fn registry_list(
+        &self,
+        target_filter: Option<&str>,
+    ) -> Result<Vec<RegistryCatalogModule>, AppError> {
+        let tuf_store = TufMetadataStore::new(self.store.paths());
+        if !tuf_store.is_initialized()? {
+            return Err(AppError::InvalidInput(String::from(
+                "plugin registry is not initialized; run `angryscan plugin registry init --root <FILE>` first",
+            )));
+        }
+        let Some(targets) = tuf_store.load_cached_targets()? else {
+            return Err(AppError::InvalidInput(String::from(
+                "plugin registry metadata cache is empty; run `angryscan plugin update` first",
+            )));
+        };
+
+        let core_version = host_core_version()?;
+        let mut entries: Vec<(Version, RegistryCatalogModule)> = Vec::new();
+        for (target_filename, target_meta) in &targets.targets {
+            let Some(custom) = &target_meta.custom else {
+                continue;
+            };
+            for m in &custom.modules {
+                if let Some(filter) = target_filter
+                    && m.target_triple != filter
+                {
+                    continue;
+                }
+                entries.push((
+                    m.version.clone(),
+                    RegistryCatalogModule {
+                        id: m.id.clone(),
+                        version: m.version.to_string(),
+                        kind: m.kind.as_str().to_owned(),
+                        abi: m.abi.as_str().to_owned(),
+                        target_triple: m.target_triple.clone(),
+                        requires_core: m.requires_core.to_string(),
+                        target_filename: target_filename.clone(),
+                        size_bytes: target_meta.length,
+                        compatible_with_core: m.requires_core.matches(&core_version),
+                    },
+                ));
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            a.1.id
+                .cmp(&b.1.id)
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| a.1.target_triple.cmp(&b.1.target_triple))
+                .then_with(|| a.1.target_filename.cmp(&b.1.target_filename))
+        });
+
+        Ok(entries.into_iter().map(|(_, item)| item).collect())
+    }
+
+    /// Selects a compatible target `.adsbundle` for `plugin_id` from the locally cached TUF
+    /// metadata, downloads and double-verifies it via `TufClient::fetch_and_install_target`,
+    /// and optionally enables **strictly** `plugin_id` in `plugins/state.toml`.
+    pub fn registry_install(
+        &self,
+        plugin_id: &str,
+        version: Option<&Version>,
+        target_override: Option<&str>,
+        url_override: Option<&str>,
+        allow_insecure_http: bool,
+        enable: bool,
+    ) -> Result<RegistryInstallReport, AppError> {
+        validate_safe_id(plugin_id)?;
+
+        let tuf_store = TufMetadataStore::new(self.store.paths());
+        let Some(client) = tuf_store.load_client()? else {
+            return Err(AppError::InvalidInput(String::from(
+                "plugin registry is not initialized; run `angryscan plugin registry init --root <FILE>` first",
+            )));
+        };
+        let Some(targets) = client.targets() else {
+            return Err(AppError::InvalidInput(String::from(
+                "plugin registry metadata cache is empty; run `angryscan plugin update` first",
+            )));
+        };
+
+        let core_version = host_core_version()?;
+        let selected =
+            select_registry_candidate(targets, plugin_id, version, target_override, &core_version)?;
+
+        let registry_cfg = self.store.load_plugin_registry_config()?;
+        let candidates = resolve_registry_candidates(url_override, &registry_cfg)?;
+        let effective_allow_insecure = allow_insecure_http || registry_cfg.allow_insecure_http;
+        let trust_store = self.build_registry_trust_store(&[])?;
+        let modules_dir = self.store.paths().plugins_modules_dir();
+        let now_unix_secs = current_unix_secs()?;
+
+        let (source_url, installed) =
+            try_registry_candidates(&candidates, effective_allow_insecure, |_url, transport| {
+                let staging = TempDir::new()?;
+                let installed = client.fetch_and_install_target(
+                    &selected.target_filename,
+                    transport,
+                    &modules_dir,
+                    staging.path(),
+                    &trust_store,
+                    &BundleStreamLimits::default(),
+                    now_unix_secs,
+                )?;
+                Ok(installed)
+            })?;
+
+        if enable {
+            self.enable(plugin_id)?;
+        }
+
+        Ok(RegistryInstallReport {
+            plugin_id: plugin_id.to_owned(),
+            version: selected.version.to_string(),
+            target_triple: selected.target_triple,
+            target_filename: selected.target_filename,
+            source_url,
+            installed_modules: installed
+                .index
+                .modules
+                .iter()
+                .map(summarize_registry_module)
+                .collect(),
+            enabled: enable,
+        })
+    }
+
     fn persist_extra_pubkeys(self, extra_pubkeys: &[String]) -> Result<Vec<String>, AppError> {
         let mut added = Vec::new();
         for entry in extra_pubkeys {
@@ -588,4 +861,133 @@ fn insert_json_dot_path(
     }
     current.insert(segments[last_idx].to_owned(), value);
     Ok(())
+}
+
+struct SelectedTargetCandidate {
+    target_filename: String,
+    version: Version,
+    target_triple: String,
+}
+
+fn select_registry_candidate(
+    targets: &TargetsMetadata,
+    plugin_id: &str,
+    requested_version: Option<&Version>,
+    target_override: Option<&str>,
+    core_version: &Version,
+) -> Result<SelectedTargetCandidate, AppError> {
+    let mut matching: Vec<(&str, &TufModuleDescriptor)> = Vec::new();
+    for (target_filename, target_meta) in &targets.targets {
+        let Some(custom) = &target_meta.custom else {
+            continue;
+        };
+        for m in &custom.modules {
+            if m.id == plugin_id {
+                matching.push((target_filename.as_str(), m));
+            }
+        }
+    }
+
+    if matching.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "plugin '{plugin_id}' not found in cached registry catalog (run `angryscan plugin update` to refresh)"
+        )));
+    }
+
+    let version_filtered: Vec<(&str, &TufModuleDescriptor)> = match requested_version {
+        Some(req_ver) => {
+            let filtered: Vec<_> = matching
+                .into_iter()
+                .filter(|(_, m)| &m.version == req_ver)
+                .collect();
+            if filtered.is_empty() {
+                return Err(AppError::InvalidInput(format!(
+                    "plugin '{plugin_id}' version '{req_ver}' not found in cached registry catalog"
+                )));
+            }
+            filtered
+        }
+        None => matching,
+    };
+
+    let compatible: Vec<(&str, &TufModuleDescriptor)> = version_filtered
+        .iter()
+        .copied()
+        .filter(|(_, m)| m.requires_core.matches(core_version))
+        .collect();
+    if compatible.is_empty() {
+        let required = version_filtered[0].1.requires_core.to_string();
+        return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
+            required,
+            host: core_version.to_string(),
+        }));
+    }
+
+    let target_filtered: Vec<(&str, &TufModuleDescriptor)> = if let Some(req_target) =
+        target_override
+    {
+        let filtered: Vec<_> = compatible
+            .into_iter()
+            .filter(|(_, m)| m.target_triple == req_target)
+            .collect();
+        if filtered.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "plugin '{plugin_id}' has no compatible build for target '{req_target}'"
+            )));
+        }
+        filtered
+    } else {
+        let native_target = current_native_target_triple();
+        let native_matches: Vec<_> = compatible
+            .iter()
+            .copied()
+            .filter(|(_, m)| m.target_triple == native_target)
+            .collect();
+        if native_matches.is_empty() {
+            let wasm_matches: Vec<_> = compatible
+                .into_iter()
+                .filter(|(_, m)| m.target_triple == WASM_TARGET_TRIPLE)
+                .collect();
+            if wasm_matches.is_empty() {
+                return Err(AppError::InvalidInput(format!(
+                    "plugin '{plugin_id}' has no compatible build for native target '{native_target}' or '{WASM_TARGET_TRIPLE}'"
+                )));
+            }
+            wasm_matches
+        } else {
+            native_matches
+        }
+    };
+
+    let (best_filename, best_mod) = target_filtered
+        .into_iter()
+        .max_by(|a, b| a.1.version.cmp(&b.1.version).then_with(|| b.0.cmp(a.0)))
+        .expect("non-empty candidate list");
+
+    Ok(SelectedTargetCandidate {
+        target_filename: best_filename.to_owned(),
+        version: best_mod.version.clone(),
+        target_triple: best_mod.target_triple.clone(),
+    })
+}
+
+fn read_bounded_root_bytes(path: &Path) -> Result<Vec<u8>, AppError> {
+    let file = File::open(path)?;
+    let max_u64 = u64::try_from(MAX_ROOT_BYTES).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(max_u64.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() > MAX_ROOT_BYTES {
+        return Err(AppError::Tuf(TufError::SizeLimitExceeded {
+            path: String::from("root.json"),
+            max_bytes: max_u64,
+        }));
+    }
+    Ok(buf)
+}
+
+fn current_unix_secs() -> Result<u64, AppError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|err| AppError::InvalidInput(format!("system clock before UNIX epoch: {err}")))
 }

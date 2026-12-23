@@ -17,33 +17,12 @@ use clap::{CommandFactory, Parser};
 use serde_json::Value;
 use tempfile::TempDir;
 
-struct UnavailableKeystoreBackend;
-
-impl ads_reveal::OsKeystoreBackend for UnavailableKeystoreBackend {
-    fn load_key(
-        &self,
-        _workspace_id: &str,
-    ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, ads_reveal::KeyProviderError> {
-        Err(ads_reveal::KeyProviderError::KeystoreUnavailable(
-            String::from("host OS keystore disabled in tests"),
-        ))
-    }
-
-    fn store_key(
-        &self,
-        _workspace_id: &str,
-        _key: &[u8; 32],
-    ) -> Result<(), ads_reveal::KeyProviderError> {
-        Err(ads_reveal::KeyProviderError::KeystoreUnavailable(
-            String::from("host OS keystore disabled in tests"),
-        ))
-    }
-}
-
-fn portable_open_opts_isolated(ws: &Path) -> WorkspaceOpenOptions {
-    let mut opts = WorkspaceOpenOptions::portable(ws);
-    opts.keystore_backend = Some(Box::new(UnavailableKeystoreBackend));
-    opts
+fn open_portable_isolated(ws: &Path) -> Workspace {
+    Workspace::open_with_keystore(
+        WorkspaceOpenOptions::portable(ws),
+        Box::new(ads_app::InMemoryKeystoreBackend::unavailable()),
+    )
+    .unwrap()
 }
 
 fn run_cli(args: &[&str]) -> Output {
@@ -1229,8 +1208,7 @@ fn export_all_five_formats_group_by_reveal_and_paused_hint() {
     );
 
     // 8. Paused scan export --group-by value fails with cli-hint-resume-scan
-    let ws_opts = portable_open_opts_isolated(&ws);
-    let facade_ws = Workspace::open(ws_opts).unwrap();
+    let facade_ws = open_portable_isolated(&ws);
     let big_file = data.join("big.txt");
     write_file(&big_file, &"ИНН 500100732259\n".repeat(4096).into_bytes());
     let session = start_scan(
@@ -1692,7 +1670,7 @@ fn facade_resume_and_cli_resume_completes_paused_scan() {
     let data = tmp.path().join("resume_data");
     write_file(&data.join("a.txt"), "ИНН 500100732259\n".as_bytes());
 
-    let facade_ws = Workspace::open(portable_open_opts_isolated(&ws)).unwrap();
+    let facade_ws = open_portable_isolated(&ws);
     let big_file = data.join("big.txt");
     write_file(&big_file, &"ИНН 500100732259\n".repeat(4096).into_bytes());
     let session = start_scan(
@@ -1960,7 +1938,7 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
         .to_owned();
 
     // Create a crashed Running scan (lock released) and a terminal Failed scan
-    let facade_ws = Workspace::open(portable_open_opts_isolated(&ws)).unwrap();
+    let facade_ws = open_portable_isolated(&ws);
     let crashed_ulid = "01ARZ3NDEKTSV4RRFFQ69CRASH1";
     let crashed_store = ScanStore::create(
         facade_ws.paths().data_dir(),
@@ -2482,7 +2460,7 @@ fn mask_dry_run_hardlink_mask_char_preserve_format_and_redact_label() {
 fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_uri() {
     use ads_app::{
         FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ReadPlan, ResultSink,
-        ScanLifecycleState, Severity, Workspace,
+        ScanLifecycleState, Severity,
     };
     use ads_store::{ScanStore, ScanStoreConfig};
     use ads_types::{
@@ -2500,7 +2478,7 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
     let a_text = "card 4276 3800 1234 5679 ok\n";
     fs::write(&a_path, a_text.as_bytes()).unwrap();
 
-    let ws = Workspace::open(portable_open_opts_isolated(&ws_dir)).unwrap();
+    let ws = open_portable_isolated(&ws_dir);
     let key = ws.active_key();
     let key_id = *key.key_id();
     let plan = ws.plan();
@@ -2916,7 +2894,6 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
     use ads_app::{
         ContextDisplayMode, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ReadPlan,
         ResultSink, RevealContextOptions, RevealContextOutcome, ScanLifecycleState, Severity,
-        Workspace,
     };
     use ads_reveal::CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE;
     use ads_store::{ActiveAnalyzerMeta, ScanStore, ScanStoreConfig};
@@ -2940,7 +2917,7 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
     fs::write(&txt_path, line).unwrap();
     let file_uri = format!("file://{}", txt_path.display());
 
-    let ws = Workspace::open(portable_open_opts_isolated(&ws_dir)).unwrap();
+    let ws = open_portable_isolated(&ws_dir);
     let plan = ws.plan();
     let det_id = plan.find_detector("card.pan").unwrap();
     let key = ws.active_key();

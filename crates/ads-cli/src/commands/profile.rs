@@ -1,17 +1,20 @@
-//! `angryscan profile <list|show|create>` command definitions and handlers.
+//! `angryscan profile <list|show|create|add-signature|add-regex|add-dictionary|remove-rule>` command definitions and handlers.
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use ads_app::{
-    DetectionPlan, DetectionPlanDiagnostics, PackDiscoveryOptions, PluginLoadWarning,
-    ScanProfileConfig, ScratchBudget, autoload_workspace_engines_keyless, map_compile_warning,
-    plan_options_for_sources_in_dir,
+    DetectionPlan, DetectionPlanDiagnostics, MaskConfig, PackDiscoveryOptions, PluginLoadWarning,
+    ScanProfileConfig, ScratchBudget, UserDictionaryConfig, UserRegexConfig,
+    autoload_workspace_engines_keyless, map_compile_warning, plan_options_for_sources_in_dir,
 };
-use ads_config::{ReadPlanSetting, ScanProfileSetting};
+use ads_config::{
+    ReadPlanSetting, ScanProfileSetting, UserSigBoundarySetting, UserSignatureConfig,
+    validate_safe_id,
+};
 use ads_pack::{Pack, PackSourceKind};
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::commands::common::{
@@ -53,6 +56,31 @@ impl From<ReadPlanArg> for ReadPlanSetting {
         match value {
             ReadPlanArg::Full => Self::Full,
             ReadPlanArg::FastScan => Self::FastScan,
+        }
+    }
+}
+
+/// Boundary mode selector for user-defined profile rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum UserSigBoundaryArg {
+    /// Matches anywhere as a substring.
+    #[default]
+    #[value(name = "substring")]
+    Substring,
+    /// Requires a left word boundary.
+    #[value(name = "word-prefix", alias = "word_prefix")]
+    WordPrefix,
+    /// Requires both left and right word boundaries.
+    #[value(name = "whole-word", alias = "whole_word")]
+    WholeWord,
+}
+
+impl From<UserSigBoundaryArg> for UserSigBoundarySetting {
+    fn from(value: UserSigBoundaryArg) -> Self {
+        match value {
+            UserSigBoundaryArg::Substring => Self::Substring,
+            UserSigBoundaryArg::WordPrefix => Self::WordPrefix,
+            UserSigBoundaryArg::WholeWord => Self::WholeWord,
         }
     }
 }
@@ -113,6 +141,87 @@ pub enum ProfileCommand {
         #[arg(long, value_enum, value_name = "low|medium|high|critical")]
         min_severity: Option<SeverityArg>,
     },
+    /// Add a user-defined literal signature rule to `<workspace>/profiles/<PROFILE>.toml`.
+    AddSignature {
+        /// Safe profile identifier.
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+        /// Unique canonical rule key.
+        #[arg(long, value_name = "KEY")]
+        key: String,
+        /// Non-empty UTF-8 literal to match.
+        #[arg(long, value_name = "TEXT")]
+        literal: String,
+        /// Finding severity level.
+        #[arg(long, value_enum, value_name = "low|medium|high|critical")]
+        severity: SeverityArg,
+        /// Boundary matching mode.
+        #[arg(long, value_enum, default_value_t = UserSigBoundaryArg::Substring, value_name = "substring|word-prefix|whole-word")]
+        boundary: UserSigBoundaryArg,
+        /// Enable case-insensitive matching.
+        #[arg(long)]
+        case_insensitive: bool,
+    },
+    /// Add a user-defined linear regex rule to `<workspace>/profiles/<PROFILE>.toml`.
+    AddRegex {
+        /// Safe profile identifier.
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+        /// Unique canonical rule key.
+        #[arg(long, value_name = "KEY")]
+        key: String,
+        /// Linear Pattern IR regex string.
+        #[arg(long, value_name = "PAT")]
+        pattern: String,
+        /// Finding severity level.
+        #[arg(long, value_enum, value_name = "low|medium|high|critical")]
+        severity: SeverityArg,
+        /// Boundary matching mode.
+        #[arg(long, value_enum, default_value_t = UserSigBoundaryArg::Substring, value_name = "substring|word-prefix|whole-word")]
+        boundary: UserSigBoundaryArg,
+        /// Enable ASCII case-insensitive matching.
+        #[arg(long)]
+        case_insensitive: bool,
+    },
+    /// Add a user-defined dictionary rule (`--file` or `--entry`) to `<workspace>/profiles/<PROFILE>.toml`.
+    #[command(group(
+        ArgGroup::new("dictionary_source")
+            .required(true)
+            .multiple(false)
+            .args(["file", "entry"])
+    ))]
+    AddDictionary {
+        /// Safe profile identifier.
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+        /// Unique canonical rule key.
+        #[arg(long, value_name = "KEY")]
+        key: String,
+        /// Path to a UTF-8 newline-delimited dictionary file (stored as-is without copying).
+        #[arg(long, value_name = "PATH")]
+        file: Option<String>,
+        /// Inline dictionary entry (repeatable).
+        #[arg(long, action = clap::ArgAction::Append, value_name = "TEXT")]
+        entry: Vec<String>,
+        /// Finding severity level.
+        #[arg(long, value_enum, value_name = "low|medium|high|critical")]
+        severity: SeverityArg,
+        /// Boundary matching mode.
+        #[arg(long, value_enum, default_value_t = UserSigBoundaryArg::Substring, value_name = "substring|word-prefix|whole-word")]
+        boundary: UserSigBoundaryArg,
+        /// Enable case-insensitive matching.
+        #[arg(long)]
+        case_insensitive: bool,
+    },
+    /// Remove a user-defined signature, regex, or dictionary rule by `--key` (idempotent).
+    RemoveRule {
+        /// Safe profile identifier.
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+        /// Rule key to remove.
+        #[arg(long, value_name = "KEY")]
+        key: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +232,21 @@ struct ProfileCreatedJson {
 }
 
 #[derive(Debug, Serialize)]
+struct ProfileRuleAddedJson {
+    profile: String,
+    key: String,
+    rule_kind: &'static str,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ProfileRuleRemovedJson {
+    profile: String,
+    key: String,
+    removed: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct ProfileDiagnoseJson {
     profile: ScanProfileConfig,
     engine_diagnostics: DetectionPlanDiagnostics,
@@ -130,6 +254,7 @@ struct ProfileDiagnoseJson {
 }
 
 /// Executes `angryscan profile <subcommand>`.
+#[allow(clippy::too_many_lines)]
 pub fn execute_profile(global: &GlobalArgs, args: ProfileArgs) -> CmdResult {
     let store = open_workspace_store(global)?;
     let localizer = resolve_localizer(global, Some(&store));
@@ -218,6 +343,158 @@ pub fn execute_profile(global: &GlobalArgs, args: ProfileArgs) -> CmdResult {
                 })?;
             } else {
                 println!("created profile '{id}' at {}", path.display());
+            }
+        }
+        ProfileCommand::AddSignature {
+            profile: profile_id,
+            key,
+            literal,
+            severity,
+            boundary,
+            case_insensitive,
+        } => {
+            validate_safe_id(&profile_id).map_err(|err| localize_config_error(err, &localizer))?;
+            let mut profile = store
+                .load_profile(&profile_id)
+                .map_err(|err| localize_config_error(err, &localizer))?;
+            profile.user_signatures.push(UserSignatureConfig {
+                key: key.clone(),
+                literal,
+                severity: severity.into(),
+                boundary_mode: boundary.into(),
+                case_insensitive,
+                mask_default: MaskConfig::redact('*'),
+            });
+            store
+                .save_profile(&profile)
+                .map_err(|err| localize_config_error(err, &localizer))?;
+            let path = store
+                .paths()
+                .profiles_dir()
+                .join(format!("{profile_id}.toml"));
+            if global.json {
+                print_json(&ProfileRuleAddedJson {
+                    profile: profile_id,
+                    key,
+                    rule_kind: "signature",
+                    path: path.display().to_string(),
+                })?;
+            } else {
+                println!("added signature rule '{key}' to profile '{profile_id}'");
+            }
+        }
+        ProfileCommand::AddRegex {
+            profile: profile_id,
+            key,
+            pattern,
+            severity,
+            boundary,
+            case_insensitive,
+        } => {
+            validate_safe_id(&profile_id).map_err(|err| localize_config_error(err, &localizer))?;
+            let mut profile = store
+                .load_profile(&profile_id)
+                .map_err(|err| localize_config_error(err, &localizer))?;
+            profile.user_regexes.push(UserRegexConfig {
+                key: key.clone(),
+                pattern,
+                severity: severity.into(),
+                boundary_mode: boundary.into(),
+                case_insensitive,
+                mask_default: MaskConfig::redact('*'),
+            });
+            store
+                .save_profile(&profile)
+                .map_err(|err| localize_config_error(err, &localizer))?;
+            let path = store
+                .paths()
+                .profiles_dir()
+                .join(format!("{profile_id}.toml"));
+            if global.json {
+                print_json(&ProfileRuleAddedJson {
+                    profile: profile_id,
+                    key,
+                    rule_kind: "regex",
+                    path: path.display().to_string(),
+                })?;
+            } else {
+                println!("added regex rule '{key}' to profile '{profile_id}'");
+            }
+        }
+        ProfileCommand::AddDictionary {
+            profile: profile_id,
+            key,
+            file,
+            entry,
+            severity,
+            boundary,
+            case_insensitive,
+        } => {
+            validate_safe_id(&profile_id).map_err(|err| localize_config_error(err, &localizer))?;
+            let mut profile = store
+                .load_profile(&profile_id)
+                .map_err(|err| localize_config_error(err, &localizer))?;
+            let entries = if entry.is_empty() { None } else { Some(entry) };
+            profile.user_dictionaries.push(UserDictionaryConfig {
+                key: key.clone(),
+                entries,
+                path: file,
+                severity: severity.into(),
+                boundary_mode: boundary.into(),
+                case_insensitive,
+                mask_default: MaskConfig::redact('*'),
+            });
+            store
+                .save_profile(&profile)
+                .map_err(|err| localize_config_error(err, &localizer))?;
+            let path = store
+                .paths()
+                .profiles_dir()
+                .join(format!("{profile_id}.toml"));
+            if global.json {
+                print_json(&ProfileRuleAddedJson {
+                    profile: profile_id,
+                    key,
+                    rule_kind: "dictionary",
+                    path: path.display().to_string(),
+                })?;
+            } else {
+                println!("added dictionary rule '{key}' to profile '{profile_id}'");
+            }
+        }
+        ProfileCommand::RemoveRule {
+            profile: profile_id,
+            key,
+        } => {
+            validate_safe_id(&profile_id).map_err(|err| localize_config_error(err, &localizer))?;
+            let mut profile = store
+                .load_profile(&profile_id)
+                .map_err(|err| localize_config_error(err, &localizer))?;
+            let before = profile.user_signatures.len()
+                + profile.user_regexes.len()
+                + profile.user_dictionaries.len();
+            profile.user_signatures.retain(|r| r.key != key);
+            profile.user_regexes.retain(|r| r.key != key);
+            profile.user_dictionaries.retain(|r| r.key != key);
+            let after = profile.user_signatures.len()
+                + profile.user_regexes.len()
+                + profile.user_dictionaries.len();
+            let removed = after < before;
+            if removed {
+                store
+                    .save_profile(&profile)
+                    .map_err(|err| localize_config_error(err, &localizer))?;
+            }
+            if global.json {
+                print_json(&ProfileRuleRemovedJson {
+                    profile: profile_id,
+                    key,
+                    removed,
+                })?;
+            } else if removed {
+                println!("removed rule '{key}' from profile '{profile_id}'");
+            } else {
+                println!("rule '{key}' was not present in profile '{profile_id}'");
             }
         }
     }

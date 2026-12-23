@@ -160,6 +160,10 @@ pub struct ScanArgs {
     #[arg(long)]
     pub no_engines: bool,
 
+    /// Disable autoloading and execution of external `Validator` plugins.
+    #[arg(long)]
+    pub no_validators: bool,
+
     /// Pack and public key overrides.
     #[command(flatten)]
     pub pack_opts: PackOverrideArgs,
@@ -254,6 +258,7 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
         init_dirs,
         args.no_engines,
         args.no_analyzers,
+        args.no_validators,
         args.memory_profile.map(Into::into),
     )?;
     let localizer = workspace.localizer();

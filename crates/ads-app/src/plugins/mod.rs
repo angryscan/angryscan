@@ -324,6 +324,83 @@ pub struct BundleInstallReport {
     pub trusted_keys_added: Vec<String>,
 }
 
+/// Result of [`PluginService::registry_init`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistryInitReport {
+    /// Bootstrapped TUF `root.json` version.
+    pub root_version: u64,
+    /// Whether the TUF repository uses consistent snapshots.
+    pub consistent_snapshot: bool,
+    /// Effective `default_url` persisted in `plugins/registry.toml`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Whether `pubkey` was newly persisted into `plugins/trust.toml` (`trust_bundle_key = true`).
+    pub trusted_bundle_key_added: bool,
+    /// Non-fatal security/operational warnings (e.g. when `trust_root_unverified = true`).
+    pub warnings: Vec<String>,
+}
+
+/// Result of [`PluginService::registry_update`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistryUpdateReport {
+    /// Registry mirror URL that succeeded.
+    pub source_url: String,
+    /// Verified TUF `root.json` version.
+    pub root_version: u64,
+    /// Verified TUF `timestamp.json` version.
+    pub timestamp_version: u64,
+    /// Verified TUF `snapshot.json` version.
+    pub snapshot_version: u64,
+    /// Verified TUF `targets.json` version.
+    pub targets_version: u64,
+    /// Number of target `.adsbundle` entries in `targets.json`.
+    pub target_count: usize,
+    /// Total number of module descriptors across all targets in `targets.json`.
+    pub module_count: usize,
+}
+
+/// Single module entry from the locally cached TUF `targets.json` catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistryCatalogModule {
+    /// Plugin module identifier.
+    pub id: String,
+    /// Semantic version string.
+    pub version: String,
+    /// Plugin kind (`extractor`, `exporter`, `validator`, etc.).
+    pub kind: String,
+    /// Plugin ABI (`native-c-abi` or `wasm-wit`).
+    pub abi: String,
+    /// Target triple (or `"wasm32-wasip2"`).
+    pub target_triple: String,
+    /// Core version compatibility requirement string.
+    pub requires_core: String,
+    /// Target `.adsbundle` filename in `targets.json`.
+    pub target_filename: String,
+    /// Target `.adsbundle` archive size in bytes.
+    pub size_bytes: u64,
+    /// Whether `requires_core` matches the current host core version.
+    pub compatible_with_core: bool,
+}
+
+/// Result of [`PluginService::registry_install`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistryInstallReport {
+    /// Requested plugin module identifier.
+    pub plugin_id: String,
+    /// Installed module semantic version string.
+    pub version: String,
+    /// Selected target triple.
+    pub target_triple: String,
+    /// Downloaded target `.adsbundle` filename.
+    pub target_filename: String,
+    /// Registry mirror URL that served the `.adsbundle`.
+    pub source_url: String,
+    /// All modules installed from the downloaded `.adsbundle`.
+    pub installed_modules: Vec<BundleModuleSummary>,
+    /// Whether `plugin_id` was enabled in `plugins/state.toml`.
+    pub enabled: bool,
+}
+
 /// Detailed metadata for an installed plugin module directory (`plugins/modules/<id>/`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[allow(clippy::struct_excessive_bools)]

@@ -47,7 +47,6 @@ fn run_isolated_with_removed_envs(
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &xdg_data)
         .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("DBUS_SESSION_BUS_ADDRESS", "")
         .env_remove("ADS_PASSPHRASE")
         .env_remove("ADS_WORKSPACE")
         .stdout(Stdio::piped())
