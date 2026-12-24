@@ -176,6 +176,10 @@ impl FormatExtractor for PluginExtractorAdapter {
             .with_mime_types(self.mime_types.iter().cloned())
     }
 
+    fn is_available(&self) -> bool {
+        !self.backend.is_disabled_faulted()
+    }
+
     fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
         if self.backend.uses_host_side_probe() {
             let rt_info = probe_info_to_runtime(info);
@@ -681,5 +685,101 @@ impl<'b> RuntimeExtractorSink<'b> for AdapterExtractorSink<'_, 'b, '_> {
 
     fn is_cancelled(&self) -> bool {
         self.sync_cancel()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        RuntimeExtractContext, RuntimeExtractorTierScore, RuntimeProbeInfo, RuntimeProbeMatch,
+        RuntimeResolvedLocatorText,
+    };
+
+    struct ToggleFaultedBackend {
+        faulted: AtomicBool,
+    }
+
+    impl ExtractorRuntimeBackend for ToggleFaultedBackend {
+        fn is_disabled_faulted(&self) -> bool {
+            self.faulted.load(Ordering::SeqCst)
+        }
+
+        fn extractor_capabilities(
+            &self,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeExtractorCapabilities>, PluginError> {
+            Ok(Some(RuntimeExtractorCapabilities {
+                format_name: String::from("pdf"),
+                supported_formats: vec![String::from("pdf")],
+                supports_ocr: true,
+                ..RuntimeExtractorCapabilities::default()
+            }))
+        }
+
+        fn probe(
+            &self,
+            _info: &RuntimeProbeInfo,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractorTierScore, PluginError> {
+            Ok(RuntimeExtractorTierScore {
+                supported: true,
+                probe_match: RuntimeProbeMatch::Magic,
+                confidence: 100,
+                tier: 150,
+                priority: 100,
+            })
+        }
+
+        fn extract_stream(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _ctx: &RuntimeExtractContext,
+            _sink: &mut dyn RuntimeExtractorSink<'_>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<RuntimeExtractOutcome, PluginError> {
+            Ok(RuntimeExtractOutcome::Completed {
+                estimated: false,
+                encoding: None,
+                detected_format: None,
+            })
+        }
+
+        fn resolve_locator_text(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _segments: &[LocatorSegment],
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<Option<RuntimeResolvedLocatorText>, PluginError> {
+            Ok(None)
+        }
+
+        fn resolve_archive_entry<'a>(
+            &self,
+            _source: &mut dyn RuntimeExtractorSource,
+            _entry_path: &str,
+            _child_stream: Box<dyn RuntimeChildStream + 'a>,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn adapter_is_available_reflects_backend_disabled_faulted() {
+        let backend = Arc::new(ToggleFaultedBackend {
+            faulted: AtomicBool::new(false),
+        });
+        let adapter = PluginExtractorAdapter::from_backend(
+            "ads-extractor-ocr",
+            ExtractorTier::PluginNative,
+            "pdf",
+            Arc::clone(&backend) as Arc<dyn ExtractorRuntimeBackend>,
+        )
+        .expect("adapter created");
+
+        assert!(adapter.is_available());
+        backend.faulted.store(true, Ordering::SeqCst);
+        assert!(!adapter.is_available());
     }
 }

@@ -1308,6 +1308,12 @@ struct CompositeAttemptObserver<'a> {
 }
 
 impl AttemptObserver for CompositeAttemptObserver<'_> {
+    fn is_candidate_enabled(&self, caps: &ExtractorCapabilities) -> bool {
+        self.observers
+            .iter()
+            .all(|obs| obs.is_candidate_enabled(caps))
+    }
+
     fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
         self.observers.iter().all(|obs| obs.before_attempt(caps))
     }
@@ -2060,4 +2066,260 @@ fn cross_format_escalation_chain_excludes_weaker_probe_match_than_magic_winner()
             .any(|c| c.capabilities.id == "builtin.sevenz"),
         "ExtensionOnly builtin.sevenz must not precede Magic libarchive for CAB-as-.7z"
     );
+}
+
+#[test]
+fn scanned_image_only_suggests_ocr_plugin_and_propagates_to_escalation_unavailable() {
+    assert_eq!(
+        EscalateReason::ScannedImageOnly
+            .suggested_plugin("pdf")
+            .as_deref(),
+        Some("ads-extractor-ocr")
+    );
+    assert_eq!(
+        EscalateReason::ScannedImageOnly
+            .suggested_plugin("PDF")
+            .as_deref(),
+        Some("ads-extractor-ocr")
+    );
+    assert_eq!(
+        EscalateReason::Encrypted.suggested_plugin("pdf").as_deref(),
+        Some("ads-extractor-pdfium")
+    );
+
+    let mut registry = ExtractorRegistry::new();
+    registry.register(Arc::new(StubExtractor {
+        caps: ExtractorCapabilities::new("builtin.pdf.fast", "pdf", ExtractorTier::BuiltinFast),
+        probe_result: ProbeMatch::Magic,
+        outcome: StubOutcome::Escalate(EscalateReason::ScannedImageOnly),
+    }));
+
+    let payload = b"%PDF-1.7\n%scanned";
+    let probe = ProbeInfo::new(payload).with_file_name("scan.pdf");
+    let ctx = ExtractContext::new(test_governor());
+    let mut input = ExtractInput::from_slice(payload);
+    let mut sink = RecordingSink::default();
+
+    let route = registry
+        .extract_with_escalation(&probe, &mut input, &ctx, &mut sink)
+        .expect("returns EscalationUnavailable");
+    assert_eq!(
+        route,
+        ExtractRouteOutcome::Skipped(SkipReason::EscalationUnavailable {
+            format: String::from("pdf"),
+            reason: String::from("scanned_image_only"),
+            suggested_plugin: Some(String::from("ads-extractor-ocr")),
+        })
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ocr_gating_availability_observers_depth1_propagation_and_zero_phantom_before_attempt() {
+    struct MockOcrPlugin {
+        id: &'static str,
+        available: Arc<AtomicBool>,
+    }
+
+    impl FormatExtractor for MockOcrPlugin {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new(self.id, "pdf", ExtractorTier::PluginNative)
+                .with_supports_ocr(true)
+                .with_extensions(["pdf", "png"])
+        }
+
+        fn is_available(&self) -> bool {
+            self.available.load(Ordering::SeqCst)
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") || info.head.starts_with(b"\x89PNG\r\n\x1a\n") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: None,
+            })
+        }
+    }
+
+    struct OcrFlagRecorderExtractor {
+        observed: Arc<Mutex<Vec<(u32, bool)>>>,
+    }
+
+    impl FormatExtractor for OcrFlagRecorderExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("test.txt.recorder", "text", ExtractorTier::BuiltinFast)
+                .with_priority(1)
+                .with_extensions(["txt"])
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.effective_extension() == Some("txt") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            self.observed
+                .lock()
+                .expect("lock")
+                .push((ctx.depth, ctx.ocr_available));
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed("ok"),
+                locator_segments: vec![],
+                base_offset: Some(0),
+                encoding: Some(String::from("utf-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: None,
+            })
+        }
+    }
+
+    let governor = test_governor();
+    let ocr_available_flag = Arc::new(AtomicBool::new(true));
+    let observed = Arc::new(Mutex::new(Vec::new()));
+
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    assert!(!registry.has_ocr_extractor());
+
+    registry.register(Arc::new(MockOcrPlugin {
+        id: "ads-extractor-ocr",
+        available: Arc::clone(&ocr_available_flag),
+    }));
+    registry.register(Arc::new(OcrFlagRecorderExtractor {
+        observed: Arc::clone(&observed),
+    }));
+    assert!(registry.has_ocr_extractor());
+
+    let supervisor = Arc::new(Mutex::new(PluginSupervisor::new(
+        "ads-extractor-ocr",
+        PluginKind::Extractor,
+        Arc::clone(&governor),
+        1,
+    )));
+    let sup_obs = SupervisorAttemptObserver::from_option(Some(supervisor.as_ref()));
+    let shared_obs = SharedSupervisorAttemptObserver::from_option(Some(Arc::clone(&supervisor)));
+    let rec_obs = RecordingRefObserver::new();
+    let composite = CompositeAttemptObserver {
+        observers: vec![&shared_obs, &rec_obs],
+    };
+
+    assert!(registry.has_active_ocr_extractor(&sup_obs));
+    assert!(registry.has_active_ocr_extractor(&shared_obs));
+    assert!(registry.has_active_ocr_extractor(&composite));
+
+    // Depth = 0 on .txt: ctx.ocr_available == true AND 0 phantom before_attempt calls for OCR!
+    let ctx = ExtractContext::new(Arc::clone(&governor));
+    let txt_payload = b"hello world";
+    let txt_probe = ProbeInfo::new(txt_payload).with_file_name("note.txt");
+    let mut sink = RecordingSink::default();
+    let out = registry
+        .extract_with_escalation_observed(
+            &txt_probe,
+            &mut ExtractInput::from_slice(txt_payload),
+            &ctx,
+            &mut sink,
+            &composite,
+        )
+        .expect("txt succeeds");
+    assert!(out.is_completed());
+    assert_eq!(*observed.lock().expect("lock"), vec![(0, true)]);
+    assert!(
+        !rec_obs
+            .events()
+            .iter()
+            .any(|e| e.contains("ads-extractor-ocr")),
+        "OCR plugin must not receive phantom before_attempt on .txt: {:?}",
+        rec_obs.events()
+    );
+
+    // Depth = 1 inside .zip: ctx.ocr_available == true propagates into nested child!
+    let mut zip_writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+    zip_writer
+        .write_deflated_bytes("inner.txt", None, b"nested")
+        .unwrap();
+    let zip_bytes = zip_writer.finish().unwrap().into_inner();
+    let zip_probe = ProbeInfo::new(&zip_bytes).with_file_name("bundle.zip");
+    let mut zip_sink = ChildScopedRecordingSink::default();
+    let zip_out = extract_recursive_with_observer(
+        &registry,
+        &zip_probe,
+        &mut ExtractInput::from_slice(&zip_bytes),
+        &ctx,
+        &mut zip_sink,
+        &composite,
+    )
+    .expect("zip succeeds");
+    assert!(zip_out.is_completed());
+    assert_eq!(*observed.lock().expect("lock"), vec![(0, true), (1, true)]);
+
+    // Trip supervisor to DisabledFaulted -> observer.is_candidate_enabled == false -> ocr_available == false
+    supervisor
+        .lock()
+        .expect("lock")
+        .record_fault("ocr worker crashed");
+    assert_eq!(
+        supervisor.lock().expect("lock").state(),
+        PluginState::DisabledFaulted
+    );
+    assert!(registry.has_ocr_extractor());
+    assert!(!registry.has_active_ocr_extractor(&sup_obs));
+    assert!(!registry.has_active_ocr_extractor(&shared_obs));
+    assert!(!registry.has_active_ocr_extractor(&composite));
+
+    // Even if caller passed ctx with ocr_available = true, registry recomputes false when DisabledFaulted.
+    let stale_ctx = ExtractContext::new(Arc::clone(&governor)).with_ocr_available(true);
+    let mut sink2 = RecordingSink::default();
+    let out2 = registry
+        .extract_with_escalation_observed(
+            &txt_probe,
+            &mut ExtractInput::from_slice(txt_payload),
+            &stale_ctx,
+            &mut sink2,
+            &composite,
+        )
+        .expect("txt succeeds");
+    assert!(out2.is_completed());
+    assert_eq!(
+        *observed.lock().expect("lock"),
+        vec![(0, true), (1, true), (0, false)]
+    );
+
+    // FormatExtractor::is_available() == false -> both has_ocr_extractor and has_active_ocr_extractor return false
+    ocr_available_flag.store(false, Ordering::SeqCst);
+    let fresh_sup = SharedSupervisorAttemptObserver::new();
+    assert!(!registry.has_ocr_extractor());
+    assert!(!registry.has_active_ocr_extractor(&fresh_sup));
+
+    // Re-enable availability, then disable via registry.disable()
+    ocr_available_flag.store(true, Ordering::SeqCst);
+    assert!(registry.has_ocr_extractor());
+    assert!(registry.disable("ads-extractor-ocr"));
+    assert!(!registry.has_ocr_extractor());
+    assert!(!registry.has_active_ocr_extractor(&fresh_sup));
 }

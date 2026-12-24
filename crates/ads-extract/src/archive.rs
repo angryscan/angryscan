@@ -972,6 +972,18 @@ pub(crate) fn materialize_child_stream<R: Read>(
     materialize_bounded_stream(reader, known_len, ctx, QuotaLimitedReader::classify_error)
 }
 
+pub(crate) fn materialize_child_stream_with_prefix<R: Read>(
+    prefix: &[u8],
+    reader: &mut QuotaLimitedReader<'_, R>,
+    known_len: Option<u64>,
+    ctx: &ExtractContext<'_>,
+) -> Result<ChildStreamData, ExtractError> {
+    let mut chained = Cursor::new(prefix).chain(reader);
+    materialize_bounded_stream(&mut chained, known_len, ctx, |chained_reader, err| {
+        chained_reader.get_ref().1.classify_error(err)
+    })
+}
+
 /// Materializes a `Sequential` [`ExtractInput`] into a bounded [`RandomAccessSource`]
 /// (spilling to [`SpilledTempFileSource`] beyond `4 MiB` or on pool pressure) while enforcing
 /// [`AntiBombLimits`] and [`ContainerQuotaState`].

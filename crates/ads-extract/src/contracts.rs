@@ -430,6 +430,9 @@ impl EscalateReason {
     /// Suggests the canonical M3 plugin identifier capable of handling `format` after escalation.
     #[must_use]
     pub fn suggested_plugin(&self, format: &str) -> Option<String> {
+        if matches!(self, Self::ScannedImageOnly) {
+            return Some(String::from("ads-extractor-ocr"));
+        }
         let lower = format.to_ascii_lowercase();
         match lower.as_str() {
             "pdf" => Some(String::from("ads-extractor-pdfium")),
@@ -610,6 +613,12 @@ impl From<SinkError> for ExtractError {
 pub trait FormatExtractor: Send + Sync {
     /// Returns static capability and routing metadata for this extractor.
     fn capabilities(&self) -> ExtractorCapabilities;
+
+    /// Returns `true` when this extractor is currently available for execution
+    /// (for example, not tripped into `DisabledFaulted`).
+    fn is_available(&self) -> bool {
+        true
+    }
 
     /// Evaluates how strongly this extractor matches [`ProbeInfo`].
     fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch;

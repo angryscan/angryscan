@@ -525,6 +525,9 @@ fn preflight_selected_pages_tm(
                 doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
             interpreter.preflight_stream(&decoded, &page.resources, doc, quota, ctx)?;
         }
+        if ctx.ocr_available && interpreter.saw_drawn_image && !interpreter.saw_non_ws_text {
+            return Err(PdfFail::Escalate(EscalateReason::ScannedImageOnly));
+        }
     }
     Ok(())
 }
@@ -882,6 +885,7 @@ fn preflight_xobjects(
         match subtype.as_deref() {
             Some(b"Image") => {
                 cache.has_any_image = true;
+                out.image_xobjects.insert(xobj_key.clone());
             }
             Some(b"Form") => {
                 doc.validate_stream_filter(&dict, quota, ctx)?;

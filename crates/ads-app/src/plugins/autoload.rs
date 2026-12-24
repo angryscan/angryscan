@@ -562,6 +562,14 @@ impl AutoloadExtractorAttemptObserver {
 }
 
 impl AttemptObserver for AutoloadExtractorAttemptObserver {
+    fn is_candidate_enabled(&self, caps: &ExtractorCapabilities) -> bool {
+        if let Some(sup) = self.lazy.get(&caps.id) {
+            return sup.lock().unwrap_or_else(PoisonError::into_inner).state()
+                != PluginState::DisabledFaulted;
+        }
+        self.eager.is_candidate_enabled(caps)
+    }
+
     fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
         if let Some(sup) = self.lazy.get(&caps.id) {
             return sup.lock().unwrap_or_else(PoisonError::into_inner).state()
@@ -937,7 +945,9 @@ pub(crate) fn autoload_workspace_plugins(
                     if !meta.mime_types.is_empty() {
                         adapter = adapter.with_mime_types(meta.mime_types.iter().cloned());
                     }
-                    adapter = adapter.with_supports_ocr(meta.supports_ocr);
+                    if meta.supports_ocr {
+                        adapter = adapter.with_supports_ocr(true);
+                    }
                 }
                 let caps_for_delegate = adapter.runtime_capabilities().clone();
                 extractor_reg.register(Arc::new(adapter));
@@ -1287,4 +1297,58 @@ fn infer_exporter_format_id(plugin_id: &str, manifest: Option<&PluginManifest>) 
         }
     }
     infer_format_from_plugin_id(plugin_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autoload_attempt_observer_is_candidate_enabled_checks_lazy_and_eager_supervisors() {
+        let gov = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            2,
+        ));
+        let lazy_sup = Arc::new(Mutex::new(PluginSupervisor::new(
+            "ads-extractor-ocr-lazy",
+            PluginKind::Extractor,
+            Arc::clone(&gov),
+            1,
+        )));
+        let eager_sup = Arc::new(Mutex::new(PluginSupervisor::new(
+            "ads-extractor-ocr-eager",
+            PluginKind::Extractor,
+            Arc::clone(&gov),
+            1,
+        )));
+
+        let mut observer = AutoloadExtractorAttemptObserver::new();
+        observer.add_lazy(Arc::clone(&lazy_sup));
+        observer.add_eager(Arc::clone(&eager_sup));
+
+        let lazy_caps = ExtractorCapabilities::new(
+            "ads-extractor-ocr-lazy",
+            "pdf",
+            ExtractorTier::PluginNative,
+        )
+        .with_supports_ocr(true);
+        let eager_caps = ExtractorCapabilities::new(
+            "ads-extractor-ocr-eager",
+            "pdf",
+            ExtractorTier::PluginNative,
+        )
+        .with_supports_ocr(true);
+
+        assert!(observer.is_candidate_enabled(&lazy_caps));
+        assert!(observer.is_candidate_enabled(&eager_caps));
+
+        lazy_sup.lock().expect("lock").record_fault("lazy fault");
+        assert!(!observer.is_candidate_enabled(&lazy_caps));
+        assert!(observer.is_candidate_enabled(&eager_caps));
+
+        eager_sup.lock().expect("lock").record_fault("eager fault");
+        assert!(!observer.is_candidate_enabled(&eager_caps));
+    }
 }

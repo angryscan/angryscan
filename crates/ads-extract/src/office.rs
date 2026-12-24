@@ -15,7 +15,7 @@ use quick_xml::events::Event;
 
 use crate::archive::{
     ContainerQuotaState, acquire_root_admission_if_needed, materialize_child_stream,
-    materialize_zip_source,
+    materialize_child_stream_with_prefix, materialize_zip_source, validate_safe_archive_entry_path,
 };
 use crate::context::ExtractContext;
 use crate::contracts::{ExtractError, ExtractEvent, ProbeMatch};
@@ -27,6 +27,10 @@ use crate::zip::{ZIP_METHOD_DEFLATE, ZIP_METHOD_STORE, ZipArchive};
 pub(crate) const MAX_XML_DEPTH: usize = 256;
 pub(crate) const TEXT_CHUNK_TARGET_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PARAGRAPH_BUFFER_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_OFFICE_RASTER_MEDIA_ENTRIES: usize = 256;
+
+const OFFICE_RASTER_MEDIA_EXTENSIONS: &[&str] =
+    &["png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"];
 
 const LFH_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
@@ -482,6 +486,120 @@ pub(crate) fn emit_zip_embeddings(
             structural,
         })?;
     }
+    Ok(())
+}
+
+fn office_entry_extension(name: &str) -> Option<&str> {
+    let file_name = name.rsplit('/').next().unwrap_or(name);
+    let dot = file_name.rfind('.')?;
+    if dot == 0 || dot + 1 >= file_name.len() {
+        return None;
+    }
+    Some(&file_name[dot + 1..])
+}
+
+fn is_whitelisted_raster_ext(ext: &str) -> bool {
+    OFFICE_RASTER_MEDIA_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+pub(crate) fn has_zip_raster_media(archive: &ZipArchive, prefix: &str) -> bool {
+    archive.entries().iter().any(|entry| {
+        !entry.is_dir
+            && entry.name.starts_with(prefix)
+            && is_supported_zip_entry(entry)
+            && validate_safe_archive_entry_path(&entry.name).is_ok()
+            && office_entry_extension(&entry.name).is_none_or(is_whitelisted_raster_ext)
+    })
+}
+
+pub(crate) fn emit_zip_raster_media(
+    archive: &ZipArchive,
+    prefix: &str,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+) -> Result<(), ExtractError> {
+    if !ctx.ocr_available {
+        return Ok(());
+    }
+
+    let mut media: Vec<&crate::zip::ZipEntryMeta> = archive
+        .entries()
+        .iter()
+        .filter(|e| !e.is_dir && e.name.starts_with(prefix))
+        .collect();
+    media.sort_by(|a, b| natural_entry_cmp(&a.name, &b.name));
+
+    let mut emitted_count = 0usize;
+    for entry in media {
+        if emitted_count >= MAX_OFFICE_RASTER_MEDIA_ENTRIES {
+            break;
+        }
+        ctx.check_cancelled()?;
+        quota.tripwire.check()?;
+        if !is_supported_zip_entry(entry) || validate_safe_archive_entry_path(&entry.name).is_err()
+        {
+            continue;
+        }
+
+        let ext = office_entry_extension(&entry.name);
+        if let Some(ext) = ext
+            && !is_whitelisted_raster_ext(ext)
+        {
+            continue;
+        }
+
+        let mut reader = archive.open_quota_entry_reader(
+            entry,
+            ctx.depth,
+            Arc::clone(&quota.session),
+            quota.local_session(),
+            Arc::clone(&quota.tripwire),
+            ctx.cancel,
+        )?;
+
+        let child_data = if ext.is_none() {
+            let mut head = [0u8; 18];
+            let mut head_len = 0usize;
+            while head_len < head.len() {
+                ctx.check_cancelled()?;
+                match reader.read(&mut head[head_len..]) {
+                    Ok(0) => break,
+                    Ok(n) => head_len += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(reader.classify_error(&err)),
+                }
+            }
+            if !crate::pdf::has_raster_magic(&head[..head_len]) {
+                continue;
+            }
+            materialize_child_stream_with_prefix(
+                &head[..head_len],
+                &mut reader,
+                Some(entry.uncompressed_size),
+                ctx,
+            )?
+        } else {
+            materialize_child_stream(&mut reader, Some(entry.uncompressed_size), ctx)?
+        };
+
+        emitter.emit(ExtractEvent::ChildStream {
+            entry_path: entry.name.clone(),
+            data: child_data,
+            known_len: Some(entry.uncompressed_size),
+            locator_segment: LocatorSegment::ArchiveEntry {
+                path: entry.name.clone(),
+            },
+        })?;
+        emitter.emit(ExtractEvent::Progress {
+            scanned_bytes_delta: entry.compressed_size,
+            structural: None,
+        })?;
+        emitted_count += 1;
+    }
+
     Ok(())
 }
 

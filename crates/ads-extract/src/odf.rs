@@ -20,8 +20,8 @@ use crate::emitter::AttemptEmitter;
 use crate::office::{
     ByteCountingReader, CanonicalTextSink, CanonicalTextState, CanonicalTextStreamEmitter,
     FastScanConfig, MAX_XML_DEPTH, ODF_MIME_PRESENTATION, ODF_MIME_SPREADSHEET, ODF_MIME_TEXT,
-    OdfMimeKind, decode_attr_value, find_zip_entry, is_supported_zip_entry, map_xml_error,
-    open_office_zip, probe_odf_kind, resolve_xml_text_event,
+    OdfMimeKind, decode_attr_value, emit_zip_raster_media, find_zip_entry, has_zip_raster_media,
+    is_supported_zip_entry, map_xml_error, open_office_zip, probe_odf_kind, resolve_xml_text_event,
 };
 use crate::source::{ExtractInput, ProbeInfo};
 use crate::structured::looks_like_header_row;
@@ -121,7 +121,7 @@ impl FormatExtractor for OdsExtractor {
             if let Some(0) = remaining_budget {
                 estimated = true;
             } else if !estimated {
-                let (_, truncated) = extract_odf_text_part(
+                let (read_bytes, truncated) = extract_odf_text_part(
                     archive,
                     styles_entry,
                     quota,
@@ -130,8 +130,19 @@ impl FormatExtractor for OdsExtractor {
                     true,
                     emitter,
                 )?;
+                if let Some(rem) = remaining_budget.as_mut() {
+                    *rem = rem.saturating_sub(read_bytes);
+                }
                 estimated |= truncated;
             }
+        }
+
+        if let Some(0) = remaining_budget {
+            if ctx.ocr_available && has_zip_raster_media(archive, "Pictures/") {
+                estimated = true;
+            }
+        } else if !estimated {
+            emit_zip_raster_media(archive, "Pictures/", quota, ctx, emitter)?;
         }
 
         Ok(ExtractOutcome::Completed {
@@ -286,6 +297,14 @@ fn extract_odf_document(
         if truncated {
             break;
         }
+    }
+
+    if let Some(0) = remaining_budget {
+        if ctx.ocr_available && has_zip_raster_media(archive, "Pictures/") {
+            estimated = true;
+        }
+    } else if !estimated {
+        emit_zip_raster_media(archive, "Pictures/", quota, ctx, emitter)?;
     }
 
     Ok(ExtractOutcome::Completed {

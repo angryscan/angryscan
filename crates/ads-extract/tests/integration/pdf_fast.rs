@@ -812,10 +812,14 @@ fn scanned_image_only_pdf_escalates_before_commit_and_is_never_clean() {
             &mut sink,
         )
         .expect("scan fallback");
-    assert!(matches!(
+    assert_eq!(
         route,
-        ExtractRouteOutcome::Skipped(SkipReason::EscalationUnavailable { .. })
-    ));
+        ExtractRouteOutcome::Skipped(SkipReason::EscalationUnavailable {
+            format: String::from("pdf"),
+            reason: String::from("scanned_image_only"),
+            suggested_plugin: Some(String::from("ads-extractor-ocr")),
+        })
+    );
 }
 
 struct MockPdfTier2 {
@@ -4583,4 +4587,344 @@ fn has_safe_pdf_header_filters_containers_rasters_text_and_conflicting_hints() {
         Some("bin"),
         Some("text/plain")
     ));
+}
+
+#[test]
+fn hybrid_pdf_preflight_do_form_xobject_inline_image_and_inherited_logo() {
+    use ads_extract::SharedSupervisorAttemptObserver;
+    use ads_plugin::{PluginKind, PluginSupervisor};
+    use std::sync::Mutex;
+
+    let ext = PdfFastExtractor::new();
+    let gov = test_governor();
+    let ctx_ocr = ExtractContext::new(Arc::clone(&gov)).with_ocr_available(true);
+    let ctx_no_ocr = ExtractContext::new(Arc::clone(&gov)).with_ocr_available(false);
+
+    // Helper: build hybrid PDF with page 1 digital text ("HelloPage1"),
+    // optional /EmbeddedFiles ("note.txt" -> "attach-ok"), and custom page 2.
+    let build_hybrid_direct_do = || -> Vec<u8> {
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        let img = pdf.add(
+            b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x00\nendstream"
+                .to_vec(),
+        );
+        let c1 = pdf.add(make_stream_obj(b"BT /F1 12 Tf (HelloPage1) Tj ET", false));
+        let p1 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {c1} 0 R >>"
+        ));
+        let c2 = pdf.add(make_stream_obj(b"q 100 0 0 100 0 0 cm /Im1 Do Q", false));
+        let p2 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /XObject << /Im1 {img} 0 R >> >> /Contents {c2} 0 R >>"
+        ));
+        let ef_s = pdf.add(make_stream_obj(b"attach-ok", false));
+        let fspec = pdf.add(format!(
+            "<< /Type /Filespec /F (note.txt) /EF << /F {ef_s} 0 R >> >>"
+        ));
+        let tree = pdf.add(format!("<< /Names [(note.txt) {fspec} 0 R] >>"));
+        let names = pdf.add(format!("<< /EmbeddedFiles {tree} 0 R >>"));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>"),
+        );
+        pdf.set(
+            root,
+            format!("<< /Type /Catalog /Pages {pages} 0 R /Names {names} 0 R >>"),
+        );
+        pdf.build_classic(root, None)
+    };
+
+    // 1. Direct `/Im1 Do` on page 2:
+    //    - ocr_available = true -> Escalate(ScannedImageOnly) strictly before mark_committed() (0 events)
+    //    - ocr_available = false -> extracts page 1 text + /EmbeddedFiles cleanly
+    let hybrid_do_bytes = build_hybrid_direct_do();
+    {
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(
+                &mut ExtractInput::from_slice(&hybrid_do_bytes),
+                &ctx_ocr,
+                &mut emitter,
+            )
+            .expect("hybrid Do with ocr_available escalates");
+        assert_eq!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly)
+        );
+        assert!(!emitter.is_committed());
+        assert_eq!(sink.total_events, 0);
+    }
+    {
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(
+                &mut ExtractInput::from_slice(&hybrid_do_bytes),
+                &ctx_no_ocr,
+                &mut emitter,
+            )
+            .expect("hybrid Do without ocr_available completes");
+        assert!(matches!(out, ExtractOutcome::Completed { .. }));
+        assert!(sink.chunks.iter().any(|c| c.0.contains("HelloPage1")));
+        assert!(sink.child_streams.iter().any(|c| c.0 == "note.txt"));
+    }
+
+    // 1b. Through ExtractorRegistry when OCR plugin transitions to DisabledFaulted mid-scan:
+    //     next hybrid PDF immediately gets ocr_available = false and preserves digital text + EmbeddedFiles!
+    {
+        struct MockOcrExtractor;
+        impl FormatExtractor for MockOcrExtractor {
+            fn capabilities(&self) -> ExtractorCapabilities {
+                ExtractorCapabilities::new("ads-extractor-ocr", "pdf", ExtractorTier::PluginNative)
+                    .with_supports_ocr(true)
+                    .with_extensions(["pdf"])
+            }
+            fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+                if info.head.starts_with(b"%PDF-") {
+                    ProbeMatch::Magic
+                } else {
+                    ProbeMatch::None
+                }
+            }
+            fn extract(
+                &self,
+                _input: &mut ExtractInput<'_>,
+                _ctx: &ExtractContext<'_>,
+                emitter: &mut AttemptEmitter<'_>,
+            ) -> Result<ExtractOutcome, ExtractError> {
+                emitter.mark_committed()?;
+                emitter.emit(ExtractEvent::TextChunk {
+                    text: Cow::Borrowed("ocr-page1-and-page2"),
+                    locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                    base_offset: None,
+                    encoding: Some(String::from("utf-8")),
+                    offset_map: None,
+                })?;
+                Ok(ExtractOutcome::Completed {
+                    estimated: false,
+                    encoding: Some(String::from("utf-8")),
+                    detected_format: None,
+                })
+            }
+        }
+
+        let mut registry = ExtractorRegistry::with_builtin_extractors();
+        registry.register(Arc::new(MockOcrExtractor));
+        let sup = Arc::new(Mutex::new(PluginSupervisor::new(
+            "ads-extractor-ocr",
+            PluginKind::Extractor,
+            Arc::clone(&gov),
+            1,
+        )));
+        let obs = SharedSupervisorAttemptObserver::from_option(Some(Arc::clone(&sup)));
+        let probe = ProbeInfo::new(&hybrid_do_bytes).with_file_name("hybrid.pdf");
+
+        // Active OCR -> escalates from builtin.pdf.fast to ads-extractor-ocr
+        let mut sink_active = CapturingSink::default();
+        let route_active = registry
+            .extract_with_escalation_observed(
+                &probe,
+                &mut ExtractInput::from_slice(&hybrid_do_bytes),
+                &ctx_no_ocr,
+                &mut sink_active,
+                &obs,
+            )
+            .expect("active OCR succeeds");
+        assert!(matches!(
+            route_active,
+            ExtractRouteOutcome::Completed { ref extractor_id, .. } if extractor_id == "ads-extractor-ocr"
+        ));
+
+        // Fault OCR -> builtin.pdf.fast gets ocr_available = false and preserves digital text + EmbeddedFiles
+        sup.lock().expect("lock").record_fault("ocr crashed");
+        let mut sink_faulted = CapturingSink::default();
+        let route_faulted = registry
+            .extract_with_escalation_observed(
+                &probe,
+                &mut ExtractInput::from_slice(&hybrid_do_bytes),
+                &ctx_ocr,
+                &mut sink_faulted,
+                &obs,
+            )
+            .expect("faulted OCR falls back to builtin.pdf.fast digital text");
+        assert!(matches!(
+            route_faulted,
+            ExtractRouteOutcome::Completed { ref extractor_id, .. } if extractor_id == "builtin.pdf.fast"
+        ));
+        assert!(
+            sink_faulted
+                .chunks
+                .iter()
+                .any(|c| c.0.contains("HelloPage1"))
+        );
+        assert!(sink_faulted.child_streams.iter().any(|c| c.0 == "note.txt"));
+    }
+
+    // 2. `/Im1 Do` inside a Form XObject on page 2 -> Escalate(ScannedImageOnly) when ocr_available = true
+    {
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        let img = pdf.add(
+            b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x00\nendstream"
+                .to_vec(),
+        );
+        let form = pdf.add(make_form_stream(
+            b"q /Im1 Do Q",
+            Some(&format!("<< /XObject << /Im1 {img} 0 R >> >>")),
+        ));
+        let c1 = pdf.add(make_stream_obj(b"BT /F1 12 Tf (FormPage1) Tj ET", false));
+        let p1 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {c1} 0 R >>"
+        ));
+        let c2 = pdf.add(make_stream_obj(b"/Fm1 Do", false));
+        let p2 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /XObject << /Fm1 {form} 0 R >> >> /Contents {c2} 0 R >>"
+        ));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>"),
+        );
+        pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        let bytes = pdf.build_classic(root, None);
+
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &ctx_ocr,
+                &mut emitter,
+            )
+            .expect("form-nested Do escalates");
+        assert_eq!(
+            out,
+            ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly)
+        );
+        assert!(!emitter.is_committed());
+        assert_eq!(sink.total_events, 0);
+    }
+
+    // 3. Inline image `BI ... ID ... EI` on page 2 with 0 text:
+    //    - ocr_available = true -> Escalate(ScannedImageOnly) before commit
+    //    - ocr_available = false -> extracts page 1 text
+    {
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        let c1 = pdf.add(make_stream_obj(
+            b"BT /F1 12 Tf (InlineImgPage1) Tj ET",
+            false,
+        ));
+        let p1 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Resources << /Font << /F1 {font} 0 R >> >> /Contents {c1} 0 R >>"
+        ));
+        let c2 = pdf.add(make_stream_obj(
+            b"q BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q",
+            false,
+        ));
+        let p2 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Contents {c2} 0 R >>"
+        ));
+        pdf.set(
+            pages,
+            format!("<< /Type /Pages /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>"),
+        );
+        pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        let bytes = pdf.build_classic(root, None);
+
+        let mut sink_ocr = CapturingSink::default();
+        let mut emitter_ocr = AttemptEmitter::new(&mut sink_ocr, None);
+        let out_ocr = ext
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &ctx_ocr,
+                &mut emitter_ocr,
+            )
+            .expect("inline image escalates when ocr_available");
+        assert_eq!(
+            out_ocr,
+            ExtractOutcome::Escalate(EscalateReason::ScannedImageOnly)
+        );
+        assert!(!emitter_ocr.is_committed());
+        assert_eq!(sink_ocr.total_events, 0);
+
+        let mut sink_no = CapturingSink::default();
+        let mut emitter_no = AttemptEmitter::new(&mut sink_no, None);
+        let out_no = ext
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &ctx_no_ocr,
+                &mut emitter_no,
+            )
+            .expect("inline image completes when !ocr_available");
+        assert!(matches!(out_no, ExtractOutcome::Completed { .. }));
+        assert!(
+            sink_no
+                .chunks
+                .iter()
+                .any(|c| c.0.contains("InlineImgPage1"))
+        );
+    }
+
+    // 4. Shared inherited logo `/Image` in parent `/Pages /Resources` + empty page 2 WITHOUT Do/BI:
+    //    must complete in builtin.pdf.fast WITHOUT false escalation even when ocr_available = true!
+    {
+        let mut pdf = PdfBuilder::new();
+        let root = pdf.alloc();
+        let pages = pdf.alloc();
+        let font = pdf.add(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        let logo = pdf.add(
+            b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x00\nendstream"
+                .to_vec(),
+        );
+        let c1 = pdf.add(make_stream_obj(
+            b"q /Logo Do Q BT /F1 12 Tf (LogoDocPage1) Tj ET",
+            false,
+        ));
+        let p1 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Contents {c1} 0 R >>"
+        ));
+        let c2 = pdf.add(make_stream_obj(b"q Q", false));
+        let p2 = pdf.add(format!(
+            "<< /Type /Page /Parent {pages} 0 R /Contents {c2} 0 R >>"
+        ));
+        pdf.set(
+            pages,
+            format!(
+                "<< /Type /Pages /Resources << /Font << /F1 {font} 0 R >> /XObject << /Logo {logo} 0 R >> >> /Kids [{p1} 0 R {p2} 0 R] /Count 2 >>"
+            ),
+        );
+        pdf.set(root, format!("<< /Type /Catalog /Pages {pages} 0 R >>"));
+        let bytes = pdf.build_classic(root, None);
+
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = ext
+            .extract(
+                &mut ExtractInput::from_slice(&bytes),
+                &ctx_ocr,
+                &mut emitter,
+            )
+            .expect("inherited logo on empty page must not false-escalate");
+        assert!(matches!(out, ExtractOutcome::Completed { .. }));
+        assert!(sink.chunks.iter().any(|c| c.0.contains("LogoDocPage1")));
+    }
 }

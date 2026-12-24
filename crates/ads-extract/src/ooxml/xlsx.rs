@@ -24,9 +24,9 @@ use crate::contracts::{
 use crate::emitter::AttemptEmitter;
 use crate::office::{
     ByteCountingReader, CanonicalTextSink, CanonicalTextStreamEmitter, FastScanConfig,
-    MAX_XML_DEPTH, OoxmlKind, decode_attr_value, emit_zip_embeddings, find_zip_entry,
-    is_supported_zip_entry, map_xml_error, natural_entry_cmp, open_office_zip, probe_ooxml_kind,
-    resolve_xml_text_event, select_fast_scan_indices,
+    MAX_XML_DEPTH, OoxmlKind, decode_attr_value, emit_zip_embeddings, emit_zip_raster_media,
+    find_zip_entry, is_supported_zip_entry, map_xml_error, natural_entry_cmp, open_office_zip,
+    probe_ooxml_kind, resolve_xml_text_event, select_fast_scan_indices,
 };
 use crate::source::{ExtractInput, ProbeInfo};
 use crate::structured::looks_like_header_row;
@@ -680,6 +680,7 @@ impl FormatExtractor for XlsxExtractor {
         if !estimated {
             extract_xlsx_aux_parts(archive, quota, ctx, emitter)?;
             emit_zip_embeddings(archive, "xl/embeddings/", quota, ctx, emitter, None)?;
+            emit_zip_raster_media(archive, "xl/media/", quota, ctx, emitter)?;
         }
 
         Ok(ExtractOutcome::Completed {
