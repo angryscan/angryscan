@@ -7,6 +7,7 @@ mod connector;
 mod engine;
 mod exporter;
 mod extractor;
+mod lazy_extractor;
 mod reveal;
 mod validator;
 
@@ -29,7 +30,7 @@ use ads_plugin::{
     PluginState,
 };
 use ads_sink::{ErrorKind, SkipReason, StructuralUnit};
-use ads_types::{LocatorSegment, ReadPlan};
+use ads_types::{LocatorSegment, PluginFaultSummary, ReadPlan};
 
 use crate::native_in_process::{LoadedNativePlugin, NativeExportSession};
 use crate::oop::{OutOfProcessExportSession, OutOfProcessPool};
@@ -57,6 +58,7 @@ pub use connector::{
 pub use engine::PluginEngineAdapter;
 pub use exporter::PluginExporterAdapter;
 pub use extractor::PluginExtractorAdapter;
+pub use lazy_extractor::{ExtractorLaunchMode, LazyExtractorBackend};
 pub use reveal::PluginLocatorDelegate;
 pub use validator::{
     PluginValidatorBackend, ValidatorRuntimeBackend, map_plugin_error_to_supervisor,
@@ -76,6 +78,16 @@ pub trait ExtractorRuntimeBackend: Send + Sync {
     fn is_disabled_faulted(&self) -> bool {
         false
     }
+
+    /// Returns a fault summary from the underlying runtime supervisor when `DisabledFaulted`.
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        None
+    }
+
+    /// Records a host-verified application-level plugin invocation fault on the backend's
+    /// supervisor. Called strictly after the host adapter has ruled out cancellation and
+    /// host-side source/sink/child callback errors.
+    fn record_application_fault(&self, _reason: &str) {}
 
     /// Returns `true` when host-side metadata probing should be used instead of invoking the
     /// plugin backend's `probe()` (e.g. for lazily initialized out-of-process extractors).
@@ -207,6 +219,11 @@ impl ExtractorRuntimeBackend for OutOfProcessPool {
         self.supervisor_state() == PluginState::DisabledFaulted
     }
 
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        let summary = self.fault_summary();
+        summary.disabled_faulted.then_some(summary)
+    }
+
     fn extractor_capabilities(
         &self,
         cancel: Option<&AtomicBool>,
@@ -289,6 +306,11 @@ impl ExtractorRuntimeBackend for OutOfProcessPool {
 impl ExtractorRuntimeBackend for WasmSandbox {
     fn is_disabled_faulted(&self) -> bool {
         self.supervisor_state() == PluginState::DisabledFaulted
+    }
+
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        let summary = self.fault_summary();
+        summary.disabled_faulted.then_some(summary)
     }
 
     fn extractor_capabilities(
@@ -387,6 +409,14 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
             Self::NativeInProcess(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
             Self::OutOfProcess(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
             Self::Wasm(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
+        }
+    }
+
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        match self {
+            Self::NativeInProcess(p) => ExtractorRuntimeBackend::runtime_fault_summary(&**p),
+            Self::OutOfProcess(p) => ExtractorRuntimeBackend::runtime_fault_summary(&**p),
+            Self::Wasm(p) => ExtractorRuntimeBackend::runtime_fault_summary(&**p),
         }
     }
 

@@ -177,6 +177,13 @@ impl FormatExtractor for PluginExtractorAdapter {
     }
 
     fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+        if self.backend.uses_host_side_probe() {
+            let rt_info = probe_info_to_runtime(info);
+            return match self.backend.probe(&rt_info, None) {
+                Ok(score) if score.supported => map_probe_match(score.probe_match),
+                _ => ProbeMatch::None,
+            };
+        }
         if self.backend.is_disabled_faulted() {
             // Keep matching formats in the routing chain above `TextExtractor::ExtensionOnly` so
             // a faulted plugin never lets a 4th file silently fall through to `Clean`.
@@ -316,6 +323,13 @@ impl FormatExtractor for PluginExtractorAdapter {
             }
             Err(err) => {
                 sink.discard_finished_children();
+                if matches!(
+                    err,
+                    PluginError::PluginInvocationFailed { status, .. }
+                        if status != ADS_ERR_CANCELLED_STATUS
+                ) {
+                    self.backend.record_application_fault(&err.to_string());
+                }
                 Err(map_plugin_error_to_extract_error(err, ctx))
             }
         }

@@ -4495,3 +4495,92 @@ fn cm_ctm_rotation_small_scale_form_xobject_and_q_restore() {
         assert!(joined.contains("UprightAfterQ"), "got: {joined:?}");
     }
 }
+
+#[test]
+fn has_safe_pdf_header_filters_containers_rasters_text_and_conflicting_hints() {
+    use ads_extract::{has_safe_pdf_header, has_safe_pdf_header_with_hints};
+
+    // Valid PDF headers
+    assert!(has_safe_pdf_header(b"%PDF-1.4\n"));
+    assert!(has_safe_pdf_header(b"   \t\r\n%PDF-1.7\n"));
+    assert!(has_safe_pdf_header(b"\x00\x01\x02\x03%PDF-2.0\n"));
+
+    // Textual / markup prefixes containing %PDF-1.4 must return false
+    assert!(!has_safe_pdf_header(b"hello %PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"<html>%PDF-1.4</html>"));
+    assert!(!has_safe_pdf_header(b"{\"ref\": \"%PDF-1.4\"}"));
+    assert!(!has_safe_pdf_header(b"[\"%PDF-1.4\"]"));
+    assert!(!has_safe_pdf_header(b"%PDF-foo\n"));
+    assert!(!has_safe_pdf_header(b"%PDF-1.7x\n"));
+
+    // Container magics at offset 0 must return false
+    assert!(!has_safe_pdf_header(b"PK\x03\x04%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(
+        b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1%PDF-1.4\n"
+    ));
+    assert!(!has_safe_pdf_header(b"\x1F\x8B\x08\x00%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"\x28\xB5\x2F\xFD%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"BZh9%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"\x37\x7A\xBC\xAF\x27\x1C%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"Rar!\x1A\x07\x00%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"Rar!\x1A\x07\x01\x00%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"070701%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"070702%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"070707%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"\x71\xC7%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"\xC7\x71%PDF-1.4\n"));
+
+    let mut tar_with_pdf = vec![0u8; 300];
+    tar_with_pdf[10..19].copy_from_slice(b"%PDF-1.4\n");
+    tar_with_pdf[257..262].copy_from_slice(b"ustar");
+    assert!(!has_safe_pdf_header(&tar_with_pdf));
+
+    // Raster magics at offset 0 must return false
+    assert!(!has_safe_pdf_header(b"\x89PNG\r\n\x1a\n%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"II*\0%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"MM\0*%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"II+\0%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"MM\0+%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"\xFF\xD8\xFF\xE0%PDF-1.4\n"));
+    assert!(!has_safe_pdf_header(b"RIFF\x00\x00\x00\x00WEBP%PDF-1.4\n"));
+    let mut bmp_with_pdf = vec![0u8; 40];
+    bmp_with_pdf[0..2].copy_from_slice(b"BM");
+    bmp_with_pdf[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp_with_pdf[18..27].copy_from_slice(b"%PDF-1.4\n");
+    assert!(!has_safe_pdf_header(&bmp_with_pdf));
+
+    // Conflicting hints at offset > 0 (non-whitespace prefix)
+    let bin_prefixed_pdf = b"\x00\x01\x02\x03%PDF-1.4\n";
+    assert!(has_safe_pdf_header_with_hints(bin_prefixed_pdf, None, None));
+    assert!(has_safe_pdf_header_with_hints(
+        bin_prefixed_pdf,
+        Some("pdf"),
+        None
+    ));
+    assert!(has_safe_pdf_header_with_hints(
+        bin_prefixed_pdf,
+        None,
+        Some("application/pdf")
+    ));
+    assert!(has_safe_pdf_header_with_hints(
+        bin_prefixed_pdf,
+        None,
+        Some("application/octet-stream")
+    ));
+    assert!(!has_safe_pdf_header_with_hints(
+        bin_prefixed_pdf,
+        Some("bin"),
+        None
+    ));
+    assert!(!has_safe_pdf_header_with_hints(
+        bin_prefixed_pdf,
+        None,
+        Some("text/plain")
+    ));
+    // Whitespace-only prefix ignores conflicting ext/mime
+    assert!(has_safe_pdf_header_with_hints(
+        b"  %PDF-1.4\n",
+        Some("bin"),
+        Some("text/plain")
+    ));
+}

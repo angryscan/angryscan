@@ -207,6 +207,18 @@ static void parse_marker_path(const uint8_t* cfg, size_t cfg_len, char* out, siz
     out[n] = '\0';
 }
 
+static long parse_json_long_field(const uint8_t* cfg, size_t cfg_len, const char* key) {
+    if (!cfg || cfg_len == 0 || cfg_len >= 900) return 0;
+    char buf[1024];
+    memcpy(buf, cfg, cfg_len);
+    buf[cfg_len] = '\0';
+    const char* p = strstr(buf, key);
+    if (!p) return 0;
+    p += strlen(key);
+    while (*p == ' ' || *p == ':' || *p == '\t') p++;
+    return strtol(p, NULL, 10);
+}
+
 static ads_status_t ext_init(
     const ads_host_api_v1_t* host,
     const uint8_t* cfg_json,
@@ -215,6 +227,17 @@ static ads_status_t ext_init(
 ) {
     extractor_state_t* st = (extractor_state_t*)calloc(1, sizeof(extractor_state_t));
     if (!st) return ADS_ERR_RESOURCE_LIMIT;
+
+    long init_fail = parse_json_long_field(cfg_json, cfg_len, "\"init_fail\"");
+    if (init_fail != 0) {
+        free(st);
+        return ADS_ERR_INVALID_ARGUMENT;
+    }
+
+    long init_sleep = parse_json_long_field(cfg_json, cfg_len, "\"init_sleep_ms\"");
+    if (init_sleep > 0) {
+        sleep_ms(init_sleep);
+    }
 
     if (host && host->struct_size >= ADS_HOST_API_V1_2_STRUCT_SIZE && host->module_dir_utf8 && host->module_dir_len > 0) {
         size_t n = host->module_dir_len;
@@ -387,6 +410,14 @@ static ads_status_t ext_extract_v2(
         out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
         return ADS_OK;
     }
+    if (name_eq(ctx, "slow_ocr_400ms")) {
+        sleep_ms(400);
+        const char* txt = "ocr-slow-ok";
+        ads_status_t rc = sink->emit_chunk_v2(sink->sink_ctx, (const uint8_t*)txt, strlen(txt), 0, 1, "utf-8", 5, NULL);
+        if (rc != ADS_OK) return rc;
+        out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
+        return ADS_OK;
+    }
     if (name_eq(ctx, "overflow_page")) {
         ads_locator_segment_v1_2_t seg;
         memset(&seg, 0, sizeof(seg));
@@ -495,6 +526,19 @@ static ads_status_t ext_resolve_locator_text(
     (void)state;
     (void)host;
     (void)source;
+    if (segment_count > 0 && segments && segments[0].kind == ADS_LOCATOR_JSON_PATH
+        && segments[0].primary_utf8 && segments[0].primary_len > 8
+        && memcmp(segments[0].primary_utf8, "$.sleep:", 8) == 0) {
+        char num_buf[32];
+        size_t num_len = segments[0].primary_len - 8;
+        if (num_len >= sizeof(num_buf)) num_len = sizeof(num_buf) - 1;
+        memcpy(num_buf, segments[0].primary_utf8 + 8, num_len);
+        num_buf[num_len] = '\0';
+        long ms = strtol(num_buf, NULL, 10);
+        if (ms > 0) {
+            sleep_ms(ms);
+        }
+    }
     if (segment_count > 0 && segments && segments[0].kind == ADS_LOCATOR_JSON_PATH
         && segments[0].primary_utf8 && segments[0].primary_len == 7
         && memcmp(segments[0].primary_utf8, "$.large", 7) == 0) {

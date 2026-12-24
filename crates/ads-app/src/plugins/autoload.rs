@@ -1,29 +1,30 @@
 //! Runtime cryptographic autoloading of enabled workspace plugins during `Workspace::open`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use ads_config::{ExtractorTierSetting, IsolationOverride, WorkspaceStore};
 use ads_detect::{AnalyzerBackend, CandidateBackend};
 use ads_export::ExporterRegistry;
 use ads_extract::{
-    AttemptObserver, ExtractorRegistry, ExtractorTier, LocatorResolverDelegate,
-    SharedSupervisorAttemptObserver,
+    AttemptObserver, EscalateReason, ExtractError, ExtractorCapabilities, ExtractorRegistry,
+    ExtractorTier, LocatorResolverDelegate, SharedSupervisorAttemptObserver,
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{
     ADS_ERR_UNSUPPORTED, AnalyzerManifestMetadata, BundleError, DEFAULT_ENGINE_ESTIMATED_DB_MIB,
-    DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode, ExecutionPolicy, NativeTrustOrigin, PluginAbi,
-    PluginError, PluginIsolation, PluginKind, PluginManifest, PluginSupervisor,
-    PluginValidatorDispatcher, select_execution_mode_with_policy,
+    DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode, ExecutionPolicy, ExtractorManifestMetadata,
+    NativeTrustOrigin, PluginAbi, PluginError, PluginIsolation, PluginKind, PluginManifest,
+    PluginState, PluginSupervisor, PluginValidatorDispatcher, select_execution_mode_with_policy,
 };
 use ads_plugin_runtime::{
-    AnalyzerLaunchMode, ExporterRuntimeBackend, ExtractorRuntimeBackend,
-    LazyVerifiedInstalledModule, NativeInProcessRuntime, OutOfProcessPool, OutOfProcessPoolConfig,
-    PluginAnalyzerAdapter, PluginAnalyzerConfig, PluginEngineAdapter, PluginExporterAdapter,
-    PluginExporterBackend, PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate,
-    PluginValidatorBackend, ValidatorRuntimeBackend, VerifiedInstalledModule, WasmSandbox,
-    WasmSandboxConfig,
+    AnalyzerLaunchMode, DEFAULT_MAX_OOP_WORKERS, ExporterRuntimeBackend, ExtractorLaunchMode,
+    ExtractorRuntimeBackend, LazyExtractorBackend, LazyVerifiedInstalledModule,
+    NativeInProcessRuntime, OutOfProcessPool, OutOfProcessPoolConfig, PluginAnalyzerAdapter,
+    PluginAnalyzerConfig, PluginEngineAdapter, PluginExporterAdapter, PluginExporterBackend,
+    PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate, PluginValidatorBackend,
+    ValidatorRuntimeBackend, VerifiedInstalledModule, WasmSandbox, WasmSandboxConfig,
 };
 use ads_types::PluginFaultSummary;
 use ads_validate::{CustomValidator, Verdict};
@@ -530,6 +531,70 @@ pub(crate) struct AutoloadOptions {
     pub(crate) connector_factories: BTreeMap<String, Arc<dyn ConnectorFactory>>,
 }
 
+/// [`AttemptObserver`] combining eager extractors (via [`SharedSupervisorAttemptObserver`])
+/// with lazily initialized extractors whose [`LazyExtractorBackend`] and shared runtime pool
+/// already record every fault once on the same `Arc<Mutex<PluginSupervisor>>` (preventing
+/// double-counting and preserving original diagnostic `last_error` messages).
+struct AutoloadExtractorAttemptObserver {
+    eager: SharedSupervisorAttemptObserver,
+    lazy: BTreeMap<String, Arc<Mutex<PluginSupervisor>>>,
+}
+
+impl AutoloadExtractorAttemptObserver {
+    fn new() -> Self {
+        Self {
+            eager: SharedSupervisorAttemptObserver::new(),
+            lazy: BTreeMap::new(),
+        }
+    }
+
+    fn add_eager(&mut self, supervisor: Arc<Mutex<PluginSupervisor>>) {
+        self.eager.add_supervisor(supervisor);
+    }
+
+    fn add_lazy(&mut self, supervisor: Arc<Mutex<PluginSupervisor>>) {
+        let plugin_id = {
+            let guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.plugin_id().to_owned()
+        };
+        self.lazy.insert(plugin_id, supervisor);
+    }
+}
+
+impl AttemptObserver for AutoloadExtractorAttemptObserver {
+    fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+        if let Some(sup) = self.lazy.get(&caps.id) {
+            return sup.lock().unwrap_or_else(PoisonError::into_inner).state()
+                != PluginState::DisabledFaulted;
+        }
+        self.eager.before_attempt(caps)
+    }
+
+    fn on_completed(&self, caps: &ExtractorCapabilities) {
+        if let Some(sup) = self.lazy.get(&caps.id) {
+            sup.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record_success();
+            return;
+        }
+        self.eager.on_completed(caps);
+    }
+
+    fn on_escalate(&self, caps: &ExtractorCapabilities, reason: &EscalateReason) {
+        self.eager.on_escalate(caps, reason);
+    }
+
+    fn on_error(&self, caps: &ExtractorCapabilities, error: &ExtractError) {
+        if self.lazy.contains_key(&caps.id) {
+            // `LazyExtractorBackend` (and its shared `OutOfProcessPool` / `WasmSandbox`) already
+            // recorded this failure once with full typed diagnostic context on the shared
+            // `PluginSupervisor`. Do not double-count or overwrite `last_error`.
+            return;
+        }
+        self.eager.on_error(caps, error);
+    }
+}
+
 /// Cryptographically verifies and loads enabled workspace plugins into `CandidateBackend`s,
 /// `AnalyzerBackend`s, `PluginValidatorDispatcher`, `ExtractorRegistry`, `FormatLocatorResolver`
 /// delegates, `ExporterRegistry`, and `SharedSupervisorAttemptObserver`, while strictly preserving
@@ -575,7 +640,7 @@ pub(crate) fn autoload_workspace_plugins(
     let mut extractor_reg = ExtractorRegistry::with_builtin_extractors();
     let mut extractor_reg_modified = false;
 
-    let mut supervisor_observer = SharedSupervisorAttemptObserver::new();
+    let mut supervisor_observer = AutoloadExtractorAttemptObserver::new();
     let mut supervisor_observer_modified = false;
 
     let mut locator_delegates = explicit_locator_delegates;
@@ -788,29 +853,80 @@ pub(crate) fn autoload_workspace_plugins(
                 if !build_extractor_reg {
                     continue;
                 }
-                let (verified, _) = lazy_verified.verify_deferred_files()?;
-                let (backend, default_tier) = load_extractor_backend(
-                    verified,
-                    mode,
-                    &cfg_json_str,
-                    cfg_json_bytes,
-                    governor,
-                    memory_profile,
-                )?;
-                let backend_dyn: Arc<dyn ExtractorRuntimeBackend> = backend;
-
                 let ext_meta = manifest.as_ref().and_then(|m| m.extractor.as_ref());
-                let fallback_format = ext_meta
-                    .map(|m| m.format_name.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| infer_format_from_plugin_id(plugin_id));
+                let sup = Arc::new(Mutex::new(PluginSupervisor::new(
+                    plugin_id.clone(),
+                    PluginKind::Extractor,
+                    Arc::clone(governor),
+                    DEFAULT_MAX_CONSECUTIVE_FAULTS,
+                )));
+                let oop_cfg = build_extractor_oop_config(governor, memory_profile, ext_meta);
 
-                let mut adapter = PluginExtractorAdapter::from_backend(
-                    plugin_id,
-                    default_tier,
-                    fallback_format,
-                    Arc::clone(&backend_dyn),
-                )?;
+                let is_lazy_extractor = ext_meta.is_some_and(|m| m.lazy_init);
+                let (backend_dyn, mut adapter): (
+                    Arc<dyn ExtractorRuntimeBackend>,
+                    PluginExtractorAdapter,
+                ) = if let Some(meta) = ext_meta.filter(|m| m.lazy_init) {
+                    let mut effective_meta = meta.clone();
+                    if effective_meta.format_name.is_empty() {
+                        effective_meta.format_name = infer_format_from_plugin_id(plugin_id);
+                    }
+                    let (launch_mode, default_tier) = match mode {
+                        ExecutionMode::NativeInProcess => (
+                            ExtractorLaunchMode::NativeInProcess,
+                            ExtractorTier::PluginNative,
+                        ),
+                        ExecutionMode::NativeOutOfProcess => (
+                            ExtractorLaunchMode::NativeOutOfProcess(oop_cfg),
+                            ExtractorTier::PluginNative,
+                        ),
+                        ExecutionMode::WasmSandbox => (
+                            ExtractorLaunchMode::WasmSandbox(WasmSandboxConfig::default()),
+                            ExtractorTier::PluginWasm,
+                        ),
+                    };
+                    let lazy_backend = Arc::new(LazyExtractorBackend::new(
+                        lazy_verified,
+                        effective_meta,
+                        launch_mode,
+                        cfg_json_str,
+                        cfg_json_bytes,
+                        Arc::clone(governor),
+                        Arc::clone(&sup),
+                    ));
+                    let runtime_caps = lazy_backend.capabilities().clone();
+                    let backend_dyn: Arc<dyn ExtractorRuntimeBackend> = lazy_backend;
+                    let adapter = PluginExtractorAdapter::new(
+                        plugin_id,
+                        default_tier,
+                        runtime_caps,
+                        Arc::clone(&backend_dyn),
+                    );
+                    (backend_dyn, adapter)
+                } else {
+                    let (verified, _) = lazy_verified.verify_deferred_files()?;
+                    let (backend, default_tier) = load_extractor_backend(
+                        verified,
+                        mode,
+                        &cfg_json_str,
+                        cfg_json_bytes,
+                        governor,
+                        oop_cfg,
+                    )?;
+                    let backend_dyn: Arc<dyn ExtractorRuntimeBackend> = backend;
+                    let fallback_format = ext_meta
+                        .map(|m| m.format_name.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| infer_format_from_plugin_id(plugin_id));
+                    let adapter = PluginExtractorAdapter::from_backend(
+                        plugin_id,
+                        default_tier,
+                        fallback_format,
+                        Arc::clone(&backend_dyn),
+                    )?;
+                    (backend_dyn, adapter)
+                };
+
                 if let Some(meta) = ext_meta {
                     if let Some(priority) = meta.priority {
                         adapter = adapter.with_priority(priority);
@@ -821,6 +937,7 @@ pub(crate) fn autoload_workspace_plugins(
                     if !meta.mime_types.is_empty() {
                         adapter = adapter.with_mime_types(meta.mime_types.iter().cloned());
                     }
+                    adapter = adapter.with_supports_ocr(meta.supports_ocr);
                 }
                 let caps_for_delegate = adapter.runtime_capabilities().clone();
                 extractor_reg.register(Arc::new(adapter));
@@ -838,13 +955,11 @@ pub(crate) fn autoload_workspace_plugins(
                 }
 
                 if explicit_attempt_observer.is_none() {
-                    let sup = Arc::new(Mutex::new(PluginSupervisor::new(
-                        plugin_id.clone(),
-                        PluginKind::Extractor,
-                        Arc::clone(governor),
-                        DEFAULT_MAX_CONSECUTIVE_FAULTS,
-                    )));
-                    supervisor_observer.add_supervisor(sup);
+                    if is_lazy_extractor {
+                        supervisor_observer.add_lazy(sup);
+                    } else {
+                        supervisor_observer.add_eager(sup);
+                    }
                     supervisor_observer_modified = true;
                 }
             }
@@ -1031,13 +1146,36 @@ fn load_validator_backend(
     }
 }
 
+fn build_extractor_oop_config(
+    governor: &Arc<MemoryGovernor>,
+    memory_profile: MemoryProfile,
+    ext_meta: Option<&ExtractorManifestMetadata>,
+) -> OutOfProcessPoolConfig {
+    let defaults = OutOfProcessPoolConfig::default();
+    OutOfProcessPoolConfig {
+        effective_cpu_threads: governor.plan().cpu_threads,
+        max_oop_workers: ext_meta
+            .and_then(|m| m.max_oop_workers)
+            .unwrap_or(DEFAULT_MAX_OOP_WORKERS),
+        memory_profile,
+        frame_deadline: ext_meta
+            .and_then(|m| m.frame_deadline_ms)
+            .map_or(defaults.frame_deadline, Duration::from_millis),
+        init_deadline: ext_meta
+            .and_then(|m| m.init_deadline_ms)
+            .map(Duration::from_millis),
+        child_memory_limit_bytes: None,
+        ..defaults
+    }
+}
+
 fn load_extractor_backend(
     verified: &VerifiedInstalledModule,
     mode: ExecutionMode,
     cfg_json_str: &str,
     cfg_json_bytes: Vec<u8>,
     governor: &Arc<MemoryGovernor>,
-    memory_profile: MemoryProfile,
+    oop_cfg: OutOfProcessPoolConfig,
 ) -> Result<(Arc<PluginExtractorBackend>, ExtractorTier), AppError> {
     match mode {
         ExecutionMode::NativeInProcess => {
@@ -1052,11 +1190,6 @@ fn load_extractor_backend(
             ))
         }
         ExecutionMode::NativeOutOfProcess => {
-            let oop_cfg = OutOfProcessPoolConfig {
-                effective_cpu_threads: governor.plan().cpu_threads,
-                memory_profile,
-                ..OutOfProcessPoolConfig::default()
-            };
             let pool = OutOfProcessPool::from_verified(
                 verified,
                 cfg_json_bytes,

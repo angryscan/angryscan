@@ -203,9 +203,10 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             total_compressed_credited: 0,
             ctx,
             cancel_bridge: Arc::clone(&cancel_bridge),
+            last_error: None,
         };
         let (parent_segments, _) = ads_reveal::strip_trailing_utf8_span(segments);
-        let resolved =
+        let result =
             match ctx.cancel {
                 None => self
                     .backend
@@ -217,8 +218,28 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
                 Some(CancelToken::Callback(cb)) => self
                     .backend
                     .resolve_locator_text_with_cancel_fn(&mut ra_source, parent_segments, Some(cb)),
+            };
+
+        let recorded_source_err = ra_source.last_error.take();
+        if ctx.is_cancelled() || cancel_bridge.load(Ordering::Relaxed) {
+            return Err(ExtractError::Cancelled);
+        }
+        if let Some(err) = recorded_source_err {
+            return Err(err);
+        }
+        let resolved = match result {
+            Ok(val) => val,
+            Err(err) => {
+                if matches!(
+                    err,
+                    PluginError::PluginInvocationFailed { status, .. }
+                        if status != ADS_ERR_CANCELLED_STATUS
+                ) {
+                    self.backend.record_application_fault(&err.to_string());
+                }
+                return Err(map_plugin_error_to_extract_error(err, ctx));
             }
-            .map_err(|err| map_plugin_error_to_extract_error(err, ctx))?;
+        };
 
         Ok(resolved.map(|r| ResolvedPluginLeafText {
             text: r.text,
@@ -284,6 +305,7 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             total_compressed_credited: 0,
             ctx,
             cancel_bridge: Arc::clone(&cancel_bridge),
+            last_error: None,
         };
 
         let res = match ctx.cancel {
@@ -305,14 +327,28 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             ),
         };
 
+        let recorded_source_err = ra_source.last_error.take();
+        if ctx.is_cancelled() || cancel_bridge.load(Ordering::Relaxed) {
+            return Err(ExtractError::Cancelled);
+        }
         if let Some(err) = child_err
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+            .or(recorded_source_err)
         {
             return Err(err);
         }
-        res.map_err(|err| map_plugin_error_to_extract_error(err, ctx))?;
+        if let Err(err) = res {
+            if matches!(
+                err,
+                PluginError::PluginInvocationFailed { status, .. }
+                    if status != ADS_ERR_CANCELLED_STATUS
+            ) {
+                self.backend.record_application_fault(&err.to_string());
+            }
+            return Err(map_plugin_error_to_extract_error(err, ctx));
+        }
 
         let extracted = out_slot
             .lock()
@@ -329,6 +365,7 @@ struct RandomAccessPluginSource<'a, 'b> {
     total_compressed_credited: u64,
     ctx: &'a ExtractContext<'b>,
     cancel_bridge: Arc<AtomicBool>,
+    last_error: Option<ExtractError>,
 }
 
 impl RandomAccessPluginSource<'_, '_> {
@@ -365,12 +402,17 @@ impl RuntimeExtractorSource for RandomAccessPluginSource<'_, '_> {
                 message: String::from("reveal cancelled"),
             });
         }
-        let n = self.source.read_at(self.cursor, buf).map_err(|err| {
-            PluginError::PluginInvocationFailed {
-                status: ADS_ERR_INVALID_ARGUMENT,
-                message: err.to_string(),
+        let n = match self.source.read_at(self.cursor, buf) {
+            Ok(n) => n,
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(ExtractError::from(err));
+                return Err(PluginError::PluginInvocationFailed {
+                    status: ADS_ERR_INVALID_ARGUMENT,
+                    message: msg,
+                });
             }
-        })?;
+        };
         let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
         self.cursor = self.cursor.saturating_add(n_u64);
         self.credit_compressed(n);
@@ -385,12 +427,17 @@ impl RuntimeExtractorSource for RandomAccessPluginSource<'_, '_> {
                 message: String::from("reveal cancelled"),
             });
         }
-        let n = self.source.read_at(offset, buf).map_err(|err| {
-            PluginError::PluginInvocationFailed {
-                status: ADS_ERR_INVALID_ARGUMENT,
-                message: err.to_string(),
+        let n = match self.source.read_at(offset, buf) {
+            Ok(n) => n,
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(ExtractError::from(err));
+                return Err(PluginError::PluginInvocationFailed {
+                    status: ADS_ERR_INVALID_ARGUMENT,
+                    message: msg,
+                });
             }
-        })?;
+        };
         self.credit_compressed(n);
         Ok(n)
     }
