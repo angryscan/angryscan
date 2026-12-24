@@ -142,7 +142,7 @@ impl FormatExtractor for OdsExtractor {
                 estimated = true;
             }
         } else if !estimated {
-            emit_zip_raster_media(archive, "Pictures/", quota, ctx, emitter)?;
+            estimated |= emit_zip_raster_media(archive, "Pictures/", quota, ctx, emitter)?;
         }
 
         Ok(ExtractOutcome::Completed {
@@ -304,7 +304,7 @@ fn extract_odf_document(
             estimated = true;
         }
     } else if !estimated {
-        emit_zip_raster_media(archive, "Pictures/", quota, ctx, emitter)?;
+        estimated |= emit_zip_raster_media(archive, "Pictures/", quota, ctx, emitter)?;
     }
 
     Ok(ExtractOutcome::Completed {

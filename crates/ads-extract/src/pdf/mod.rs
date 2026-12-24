@@ -356,7 +356,7 @@ fn decode_pdf_page_text(
     page: &PreflightPage,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
-) -> Result<(String, u64), PdfFail> {
+) -> Result<(String, u64, bool), PdfFail> {
     let mut page_text = String::new();
     let mut page_raw_bytes = 0u64;
     let mut interpreter = ContentInterpreter::new();
@@ -367,7 +367,8 @@ fn decode_pdf_page_text(
         let decoded = doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
         interpreter.feed_stream(&decoded, &page.resources, doc, quota, ctx, &mut page_text)?;
     }
-    Ok((page_text, page_raw_bytes))
+    let is_scanned_page = interpreter.saw_drawn_image && !interpreter.saw_non_ws_text;
+    Ok((page_text, page_raw_bytes, is_scanned_page))
 }
 
 /// Extracts the canonical UTF-8 text of a single 1-based PDF page using the exact same
@@ -393,7 +394,10 @@ pub(crate) fn extract_pdf_page_text(
     else {
         return Ok(None);
     };
-    let (text, _) = decode_pdf_page_text(&mut preflight.doc, page, &quota, ctx)?;
+    let (text, _, is_scanned_page) = decode_pdf_page_text(&mut preflight.doc, page, &quota, ctx)?;
+    if is_scanned_page {
+        return Err(PdfFail::Escalate(EscalateReason::ScannedImageOnly));
+    }
     Ok(Some(text))
 }
 
@@ -562,7 +566,7 @@ fn extract_selected_pages(
     for (step, &page_idx) in selected_indices.iter().enumerate() {
         ctx.check_cancelled()?;
         let page = &pages[page_idx];
-        let (page_text, page_raw_bytes) = decode_pdf_page_text(doc, page, quota, ctx)?;
+        let (page_text, page_raw_bytes, _) = decode_pdf_page_text(doc, page, quota, ctx)?;
 
         let non_ws = page_text.chars().filter(|c| !c.is_whitespace()).count();
         total_non_ws_chars = total_non_ws_chars.saturating_add(non_ws);

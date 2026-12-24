@@ -520,9 +520,9 @@ pub(crate) fn emit_zip_raster_media(
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
     emitter: &mut AttemptEmitter<'_>,
-) -> Result<(), ExtractError> {
+) -> Result<bool, ExtractError> {
     if !ctx.ocr_available {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut media: Vec<&crate::zip::ZipEntryMeta> = archive
@@ -534,9 +534,6 @@ pub(crate) fn emit_zip_raster_media(
 
     let mut emitted_count = 0usize;
     for entry in media {
-        if emitted_count >= MAX_OFFICE_RASTER_MEDIA_ENTRIES {
-            break;
-        }
         ctx.check_cancelled()?;
         quota.tripwire.check()?;
         if !is_supported_zip_entry(entry) || validate_safe_archive_entry_path(&entry.name).is_err()
@@ -549,6 +546,34 @@ pub(crate) fn emit_zip_raster_media(
             && !is_whitelisted_raster_ext(ext)
         {
             continue;
+        }
+
+        if emitted_count >= MAX_OFFICE_RASTER_MEDIA_ENTRIES {
+            if ext.is_none() {
+                let mut reader = archive.open_quota_entry_reader(
+                    entry,
+                    ctx.depth,
+                    Arc::clone(&quota.session),
+                    quota.local_session(),
+                    Arc::clone(&quota.tripwire),
+                    ctx.cancel,
+                )?;
+                let mut head = [0u8; 18];
+                let mut head_len = 0usize;
+                while head_len < head.len() {
+                    ctx.check_cancelled()?;
+                    match reader.read(&mut head[head_len..]) {
+                        Ok(0) => break,
+                        Ok(n) => head_len += n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(reader.classify_error(&err)),
+                    }
+                }
+                if !crate::pdf::has_raster_magic(&head[..head_len]) {
+                    continue;
+                }
+            }
+            return Ok(true);
         }
 
         let mut reader = archive.open_quota_entry_reader(
@@ -600,7 +625,7 @@ pub(crate) fn emit_zip_raster_media(
         emitted_count += 1;
     }
 
-    Ok(())
+    Ok(false)
 }
 
 /// Natural comparison sorting numeric runs by numeric value (`slide2.xml` < `slide10.xml`).

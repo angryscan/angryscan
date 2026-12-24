@@ -557,6 +557,23 @@ impl ExtractorRegistry {
         self.extract_with_escalation_observed(info, input, ctx, sink, observer)
     }
 
+    fn ocr_available_for_chain(
+        &self,
+        winning_format: &str,
+        chain: &[CandidateMatch],
+        observer: &dyn AttemptObserver,
+    ) -> bool {
+        if winning_format.eq_ignore_ascii_case("pdf") {
+            chain.iter().any(|candidate| {
+                candidate.capabilities.supports_ocr
+                    && candidate.extractor.is_available()
+                    && observer.is_candidate_enabled(&candidate.capabilities)
+            })
+        } else {
+            self.has_active_ocr_extractor(observer)
+        }
+    }
+
     /// Routes and executes extraction with tiered escalation and an [`AttemptObserver`].
     pub fn extract_with_escalation_observed(
         &self,
@@ -583,7 +600,7 @@ impl ExtractorRegistry {
             None
         };
 
-        let ocr_available = self.has_active_ocr_extractor(observer);
+        let ocr_available = self.ocr_available_for_chain(&winning_format, &chain, observer);
         let effective_ctx = enrich_context_from_probe(ctx, info, ocr_available);
 
         if !input.is_random_access()

@@ -7586,3 +7586,279 @@ fn pdf_page_builtin_quota_error_aborts_without_calling_delegates() {
         "PDF page delegates must NOT run when built-in extract_pdf_page_text returns QuotaError"
     );
 }
+
+fn build_pdf_from_raw_objects(objs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::from(b"%PDF-1.4\n".as_slice());
+    let mut offsets = Vec::with_capacity(objs.len());
+    for (idx, body) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_off = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn build_hybrid_pdf_digital_p1_scanned_p2(p1_line: &str) -> Vec<u8> {
+    let p1_stream = format!("BT /F1 12 Tf 72 720 Td ({p1_line}) Tj ET\n");
+    let p2_stream = b"q 100 0 0 100 0 0 cm /Im1 Do Q\n";
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        format!(
+            "<< /Length {} >>\nstream\n{}endstream",
+            p1_stream.len(),
+            p1_stream
+        )
+        .into_bytes(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 7 0 R >> >> /Contents 8 0 R >>"
+            .to_vec(),
+        b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x00\nendstream"
+            .to_vec(),
+        [
+            format!("<< /Length {} >>\nstream\n", p2_stream.len()).as_bytes(),
+            p2_stream.as_slice(),
+            b"endstream",
+        ]
+        .concat(),
+    ];
+    build_pdf_from_raw_objects(&objs)
+}
+
+fn build_inline_image_only_pdf() -> Vec<u8> {
+    let stream = b"q BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q\n";
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+        [
+            format!("<< /Length {} >>\nstream\n", stream.len()).as_bytes(),
+            stream.as_slice(),
+            b"endstream",
+        ]
+        .concat(),
+    ];
+    build_pdf_from_raw_objects(&objs)
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn hybrid_and_inline_image_pdf_scanned_page_escalates_in_reveal_resolver() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x6Au8; 32]);
+
+    let p1_email = "digital.p1@example.com";
+    let p1_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        p1_email.as_bytes(),
+    );
+    let scanned_email = "scanned.original@example.com";
+    let scanned_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        scanned_email.as_bytes(),
+    );
+
+    let hybrid_path = dir.path().join("hybrid_p1_digital_p2_scan.pdf");
+    fs::write(
+        &hybrid_path,
+        build_hybrid_pdf_digital_p1_scanned_p2(&format!("Contact {p1_email} on page 1")),
+    )
+    .unwrap();
+
+    let inline_path = dir.path().join("inline_image_only.pdf");
+    fs::write(&inline_path, build_inline_image_only_pdf()).unwrap();
+
+    struct EmptyPdfiumDelegate {
+        calls: AtomicUsize,
+        return_none: bool,
+    }
+    impl LocatorResolverDelegate for EmptyPdfiumDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "pdfium-empty"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.return_none {
+                Ok(None)
+            } else {
+                Ok(Some(String::new()))
+            }
+        }
+    }
+
+    struct FailingOcrDelegate {
+        calls: AtomicUsize,
+    }
+    impl LocatorResolverDelegate for FailingOcrDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "ocr-fail"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ExtractError::Corrupt(String::from(
+                "ocr backend failed on scanned page",
+            )))
+        }
+    }
+
+    struct ChangedTextOcrDelegate {
+        calls: AtomicUsize,
+    }
+    impl LocatorResolverDelegate for ChangedTextOcrDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "ocr-changed"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(String::from(
+                "OCR text changed.email@example.com on scanned page",
+            )))
+        }
+    }
+
+    // Test (a), (b), (c) on both hybrid PDF page 2 and inline-image-only PDF page 1
+    for (label, path, page, return_none) in [
+        ("hybrid page 2", &hybrid_path, 2u32, false),
+        ("inline-image-only page 1", &inline_path, 1u32, true),
+    ] {
+        let loc = Locator::new(
+            format!("file://{}", path.display()),
+            vec![LocatorSegment::DocumentPage { page }],
+        );
+        let req = ads_reveal::ResolveLocatorRequest::new(
+            path,
+            &loc,
+            "global.contact.email",
+            *key.key_id(),
+            scanned_hmac,
+        );
+
+        // (a) pdfium returns empty / None, ocr fails -> IoError (NOT false NotAMatch)
+        let pdfium_a = Arc::new(EmptyPdfiumDelegate {
+            calls: AtomicUsize::new(0),
+            return_none,
+        });
+        let ocr_a = Arc::new(FailingOcrDelegate {
+            calls: AtomicUsize::new(0),
+        });
+        let resolver_a = FormatLocatorResolver::new()
+            .with_delegate(Arc::clone(&pdfium_a) as Arc<dyn LocatorResolverDelegate>)
+            .with_delegate(Arc::clone(&ocr_a) as Arc<dyn LocatorResolverDelegate>);
+        let out_a = resolver_a.resolve(&req, &catalog, &key);
+        assert!(
+            matches!(out_a, ResolveOutcome::IoError(ref msg) if msg.contains("ocr backend failed")),
+            "{label} (a): expected IoError from failing OCR delegate, got {out_a:?}"
+        );
+        assert_eq!(pdfium_a.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ocr_a.calls.load(Ordering::SeqCst), 1);
+
+        // (b) OCR returns changed text -> Resolved(ValueChanged) (NOT empty NotAMatch)
+        let pdfium_b = Arc::new(EmptyPdfiumDelegate {
+            calls: AtomicUsize::new(0),
+            return_none,
+        });
+        let ocr_b = Arc::new(ChangedTextOcrDelegate {
+            calls: AtomicUsize::new(0),
+        });
+        let resolver_b = FormatLocatorResolver::new()
+            .with_delegate(Arc::clone(&pdfium_b) as Arc<dyn LocatorResolverDelegate>)
+            .with_delegate(Arc::clone(&ocr_b) as Arc<dyn LocatorResolverDelegate>);
+        let out_b = resolver_b.resolve(&req, &catalog, &key);
+        match out_b {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(
+                    span.status,
+                    SpanVerifyStatus::ValueChanged,
+                    "{label} (b): expected ValueChanged, got {:?}",
+                    span.status
+                );
+            }
+            other => panic!("{label} (b): expected Resolved(ValueChanged), got {other:?}"),
+        }
+
+        // (c) no delegates -> IoError containing "ScannedImageOnly" (NOT false NotAMatch)
+        let resolver_c = FormatLocatorResolver::new();
+        let out_c = resolver_c.resolve(&req, &catalog, &key);
+        assert!(
+            matches!(out_c, ResolveOutcome::IoError(ref msg) if msg.contains("ScannedImageOnly")),
+            "{label} (c): expected IoError(ScannedImageOnly), got {out_c:?}"
+        );
+    }
+
+    // (d) Hybrid PDF page 1 (digital text) resolves via pure-Rust builtin.pdf.fast with 0 delegate calls
+    let spy_delegate = Arc::new(FailingOcrDelegate {
+        calls: AtomicUsize::new(0),
+    });
+    let resolver_d = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&spy_delegate) as Arc<dyn LocatorResolverDelegate>);
+    let p1_loc = Locator::new(
+        format!("file://{}", hybrid_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let p1_req = ads_reveal::ResolveLocatorRequest::new(
+        &hybrid_path,
+        &p1_loc,
+        "global.contact.email",
+        *key.key_id(),
+        p1_hmac,
+    );
+    match resolver_d.resolve(&p1_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), p1_email);
+        }
+        other => panic!("hybrid page 1 (d): expected Verified, got {other:?}"),
+    }
+    assert_eq!(
+        spy_delegate.calls.load(Ordering::SeqCst),
+        0,
+        "digital page 1 must resolve via builtin.pdf.fast with 0 delegate calls"
+    );
+}

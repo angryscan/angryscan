@@ -365,6 +365,7 @@ fn resolve_archive_entry_step(
             ext_lower(name_hint).as_deref(),
             ctx.mime_hint.as_deref(),
         ) {
+            drop(quota);
             drop(admission_permit);
             resolve_pdf_embedded_file_with_fallback(
                 source,

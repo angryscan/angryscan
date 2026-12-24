@@ -3433,7 +3433,51 @@ fn office_raster_media_gating_magic_filtering_safety_cap_and_fast_scan_across_al
         }
     }
 
-    // 7. Verify MAX_OFFICE_RASTER_MEDIA_ENTRIES = 256 cap
+    // 7. Verify MAX_OFFICE_RASTER_MEDIA_ENTRIES = 256 cap sets estimated = true when exceeded,
+    //    and estimated = false when at or below 256 raster entries (even with trailing non-raster entries).
+    let mut at_cap_names: Vec<String> = Vec::with_capacity(256);
+    for i in 0..256 {
+        at_cap_names.push(format!("word/media/img_{i:03}.png"));
+    }
+    let mut at_cap_entries = vec![ZipEntrySpec {
+        name: "word/document.xml",
+        data: docx_xml,
+        method: 8,
+    }];
+    for name in &at_cap_names {
+        at_cap_entries.push(ZipEntrySpec {
+            name: name.as_str(),
+            data: png_bytes,
+            method: 0,
+        });
+    }
+    at_cap_entries.push(ZipEntrySpec {
+        name: "word/media/zz_vector.emf",
+        data: b"not-a-raster",
+        method: 0,
+    });
+    let at_cap_docx = build_zip(&at_cap_entries);
+    let mut at_cap_sink = CapturingSink::default();
+    let mut at_cap_em = AttemptEmitter::new(&mut at_cap_sink, None);
+    let at_cap_out = docx_ext
+        .extract(
+            &mut ExtractInput::from_slice(&at_cap_docx),
+            &ctx_on,
+            &mut at_cap_em,
+        )
+        .unwrap();
+    assert_eq!(at_cap_sink.child_streams.len(), 256);
+    assert!(
+        matches!(
+            at_cap_out,
+            ExtractOutcome::Completed {
+                estimated: false,
+                ..
+            }
+        ),
+        "exactly 256 raster entries (+ non-raster) must keep estimated = false, got {at_cap_out:?}"
+    );
+
     let mut cap_names: Vec<String> = Vec::with_capacity(270);
     for i in 0..270 {
         cap_names.push(format!("word/media/img_{i:03}.png"));
@@ -3453,7 +3497,7 @@ fn office_raster_media_gating_magic_filtering_safety_cap_and_fast_scan_across_al
     let big_docx = build_zip(&cap_entries);
     let mut cap_sink = CapturingSink::default();
     let mut cap_em = AttemptEmitter::new(&mut cap_sink, None);
-    docx_ext
+    let cap_out = docx_ext
         .extract(
             &mut ExtractInput::from_slice(&big_docx),
             &ctx_on,
@@ -3464,5 +3508,15 @@ fn office_raster_media_gating_magic_filtering_safety_cap_and_fast_scan_across_al
         cap_sink.child_streams.len(),
         256,
         "MAX_OFFICE_RASTER_MEDIA_ENTRIES must cap emitted raster media at 256"
+    );
+    assert!(
+        matches!(
+            cap_out,
+            ExtractOutcome::Completed {
+                estimated: true,
+                ..
+            }
+        ),
+        "exceeding MAX_OFFICE_RASTER_MEDIA_ENTRIES must report estimated = true, got {cap_out:?}"
     );
 }

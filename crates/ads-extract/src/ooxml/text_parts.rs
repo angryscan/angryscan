@@ -148,7 +148,7 @@ impl FormatExtractor for DocxExtractor {
                 emitter,
                 Some((StructuralUnit::Entries, done_count, total_entries)),
             )?;
-            emit_zip_raster_media(archive, "word/media/", quota, ctx, emitter)?;
+            estimated |= emit_zip_raster_media(archive, "word/media/", quota, ctx, emitter)?;
         }
 
         Ok(ExtractOutcome::Completed {
@@ -262,7 +262,7 @@ impl FormatExtractor for PptxExtractor {
                 estimated = true;
             }
         } else if !estimated {
-            emit_zip_raster_media(archive, "ppt/media/", quota, ctx, emitter)?;
+            estimated |= emit_zip_raster_media(archive, "ppt/media/", quota, ctx, emitter)?;
         }
 
         Ok(ExtractOutcome::Completed {

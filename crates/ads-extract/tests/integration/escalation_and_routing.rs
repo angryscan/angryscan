@@ -2323,3 +2323,178 @@ fn ocr_gating_availability_observers_depth1_propagation_and_zero_phantom_before_
     assert!(!registry.has_ocr_extractor());
     assert!(!registry.has_active_ocr_extractor(&fresh_sup));
 }
+
+#[test]
+#[allow(clippy::items_after_statements, clippy::too_many_lines)]
+fn png_only_ocr_extractor_does_not_mark_ocr_available_for_hybrid_pdf() {
+    struct PngOnlyOcrExtractor;
+    impl FormatExtractor for PngOnlyOcrExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("ads-extractor-png-ocr", "png", ExtractorTier::PluginNative)
+                .with_supports_ocr(true)
+                .with_extensions(["png"])
+                .with_mime_types(["image/png"])
+        }
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"\x89PNG\r\n\x1a\n") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: None,
+            })
+        }
+    }
+
+    struct SpyPdfOcrFlagExtractor {
+        observed_ocr: Arc<Mutex<Vec<bool>>>,
+    }
+    impl FormatExtractor for SpyPdfOcrFlagExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("spy.pdf", "pdf", ExtractorTier::BuiltinFast)
+                .with_priority(1)
+                .with_extensions(["pdf"])
+        }
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.head.starts_with(b"%PDF-") {
+                ProbeMatch::Magic
+            } else {
+                ProbeMatch::None
+            }
+        }
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            self.observed_ocr
+                .lock()
+                .expect("lock")
+                .push(ctx.ocr_available);
+            emitter.mark_committed()?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: None,
+            })
+        }
+    }
+
+    // Build a real hybrid PDF: page 1 digital text with /Font, page 2 scanned image /Im1 Do.
+    let p1_stream = b"BT /F1 12 Tf 72 720 Td (HybridPageOneDigitalText) Tj ET\n";
+    let p2_stream = b"q 100 0 0 100 0 0 cm /Im1 Do Q\n";
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+        [
+            format!("<< /Length {} >>\nstream\n", p1_stream.len()).as_bytes(),
+            p1_stream.as_slice(),
+            b"endstream",
+        ]
+        .concat(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 7 0 R >> >> /Contents 8 0 R >>"
+            .to_vec(),
+        b"<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x00\nendstream"
+            .to_vec(),
+        [
+            format!("<< /Length {} >>\nstream\n", p2_stream.len()).as_bytes(),
+            p2_stream.as_slice(),
+            b"endstream",
+        ]
+        .concat(),
+    ];
+    let mut hybrid_pdf = Vec::from(b"%PDF-1.4\n".as_slice());
+    let mut offsets = Vec::with_capacity(objs.len());
+    for (idx, body) in objs.iter().enumerate() {
+        offsets.push(hybrid_pdf.len());
+        hybrid_pdf.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+        hybrid_pdf.extend_from_slice(body);
+        hybrid_pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_off = hybrid_pdf.len();
+    hybrid_pdf
+        .extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        hybrid_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    hybrid_pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let governor = test_governor();
+    let ctx = ExtractContext::new(Arc::clone(&governor));
+    let probe = ProbeInfo::new(&hybrid_pdf).with_file_name("hybrid.pdf");
+
+    // 1. Directly observe ctx.ocr_available == false for PDF when only PNG OCR is registered.
+    let observed_ocr = Arc::new(Mutex::new(Vec::new()));
+    let mut spy_registry = ExtractorRegistry::new();
+    spy_registry.register(Arc::new(PngOnlyOcrExtractor));
+    spy_registry.register(Arc::new(SpyPdfOcrFlagExtractor {
+        observed_ocr: Arc::clone(&observed_ocr),
+    }));
+    let mut spy_sink = RecordingSink::default();
+    let spy_out = spy_registry
+        .extract_with_escalation(
+            &probe,
+            &mut ExtractInput::from_slice(&hybrid_pdf),
+            &ctx,
+            &mut spy_sink,
+        )
+        .expect("spy pdf succeeds");
+    assert!(spy_out.is_completed());
+    assert_eq!(
+        *observed_ocr.lock().expect("lock"),
+        vec![false],
+        "PDF chain without a PDF OCR candidate must receive ctx.ocr_available == false"
+    );
+
+    // 2. Builtin PdfFastExtractor preserves page 1 digital text instead of EscalationUnavailable.
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    registry.register(Arc::new(PngOnlyOcrExtractor));
+    let mut sink = RecordingSink::default();
+    let out = registry
+        .extract_with_escalation(
+            &probe,
+            &mut ExtractInput::from_slice(&hybrid_pdf),
+            &ctx,
+            &mut sink,
+        )
+        .expect("hybrid pdf extraction succeeds");
+    assert!(
+        matches!(
+            out,
+            ExtractRouteOutcome::Completed {
+                ref extractor_id,
+                ..
+            } if extractor_id == "builtin.pdf.fast"
+        ),
+        "hybrid PDF must complete in builtin.pdf.fast when only PNG OCR is registered, got {out:?}"
+    );
+    assert!(
+        sink.committed_chunks
+            .iter()
+            .any(|c| c.contains("HybridPageOneDigitalText")),
+        "page 1 digital text must be preserved, got {:?}",
+        sink.committed_chunks
+    );
+}

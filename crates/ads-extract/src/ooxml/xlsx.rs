@@ -680,7 +680,7 @@ impl FormatExtractor for XlsxExtractor {
         if !estimated {
             extract_xlsx_aux_parts(archive, quota, ctx, emitter)?;
             emit_zip_embeddings(archive, "xl/embeddings/", quota, ctx, emitter, None)?;
-            emit_zip_raster_media(archive, "xl/media/", quota, ctx, emitter)?;
+            estimated |= emit_zip_raster_media(archive, "xl/media/", quota, ctx, emitter)?;
         }
 
         Ok(ExtractOutcome::Completed {
