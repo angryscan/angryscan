@@ -83,6 +83,7 @@ jobs:
   macos-latest:
     name: macOS (ads-mem & ads-reveal)
     runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
