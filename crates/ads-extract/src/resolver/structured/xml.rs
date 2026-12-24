@@ -260,13 +260,8 @@ fn handle_xml_end_event(
     }
     let is_leaf = !frame.has_child_elements && !frame.has_attrs;
     let is_prose_leaf = is_leaf && is_xml_prose_leaf_name(&frame.local_name);
-    let path_matches = if elem_path == target_path {
-        true
-    } else if is_leaf && !is_prose_leaf {
-        path.format_with_member(&frame.local_name) == target_path
-    } else {
-        false
-    };
+    let path_matches = elem_path == target_path
+        || (is_leaf && !is_prose_leaf && path.format_with_member(&frame.local_name) == target_path);
     let is_cell = !is_prose_leaf && frame.text_buf.len() <= MAX_INLINE_SCALAR_BYTES;
     if path_matches {
         best.update_from_text(trimmed, is_cell, req, rule, master_key)
