@@ -1813,11 +1813,16 @@ fn scan_stall_timeout_zero_canonical_status_and_job_trigger() {
     // Canonical serde JSON for Paused state (`{"Paused":{"epoch":0}}`)
     #[cfg(unix)]
     {
+        // Keep the single-threaded scan in `Running` for several seconds (many files
+        // with repeated INN matches exercising detection + SQLite writes) so `SIGINT`
+        // reliably lands before completion under any CPU speed, while keeping disk
+        // footprint modest (~15 MiB) and pausing quickly between files once signalled.
         let slow_corpus = tmp.path().join("slow_pause_corpus");
+        let matches_block = "ИНН 500100732259\n".repeat(250);
         let filler =
-            "normal non-sensitive corporate log line without identifiers 12345\n".repeat(8000);
-        for idx in 0..48 {
-            let content = format!("ИНН 500100732259\n{filler}");
+            "normal non-sensitive corporate log line without identifiers 12345\n".repeat(600);
+        let content = format!("{matches_block}{filler}");
+        for idx in 0..320 {
             write_file(
                 &slow_corpus.join(format!("doc_{idx:03}.txt")),
                 content.as_bytes(),
@@ -1859,7 +1864,7 @@ fn scan_stall_timeout_zero_canonical_status_and_job_trigger() {
             if entered_running {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert!(entered_running, "scan never entered Running state");
 

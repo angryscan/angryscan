@@ -32,7 +32,6 @@ use tempfile::TempDir;
 // ---------------------------------------------------------------------------
 
 struct CompiledValidatorFixtures {
-    _dir: TempDir,
     native_so_bytes: Vec<u8>,
     native_so_filename: String,
     faulting_so_bytes: Vec<u8>,
@@ -175,7 +174,6 @@ fn validator_fixtures() -> &'static CompiledValidatorFixtures {
             compile_c_cdylib(dir.path(), "ads_test_val_fault", FAULTING_VALIDATOR_C);
         let wasm_component_bytes = compile_wasm_validator(dir.path());
         CompiledValidatorFixtures {
-            _dir: dir,
             native_so_bytes,
             native_so_filename,
             faulting_so_bytes,
