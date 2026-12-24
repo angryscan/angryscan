@@ -523,7 +523,14 @@ fn preflight_selected_pages_tm(
             ctx.check_cancelled()?;
             let decoded =
                 doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
-            interpreter.preflight_stream(&decoded, &page.resources, doc, quota, ctx)?;
+            interpreter.preflight_stream(
+                &decoded,
+                &page.resources,
+                doc,
+                quota,
+                ctx,
+                ctx.ocr_available,
+            )?;
         }
         if ctx.ocr_available && interpreter.saw_drawn_image && !interpreter.saw_non_ws_text {
             return Err(PdfFail::Escalate(EscalateReason::ScannedImageOnly));

@@ -6213,3 +6213,1376 @@ fn remote_non_format_uri_rtf_probe_io_error_falls_back_to_source_provider() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn pdf_page_delegate_fallthrough_from_none_empty_and_not_a_match_to_verified() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x61; 32]);
+    let email = "ocr.target@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // Scanned/stub PDF where built-in fast PDF resolver escalates.
+    let pdf_path = dir.path().join("scanned.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n%stub-escalate\n").unwrap();
+
+    enum FirstBehavior {
+        None,
+        Empty,
+        WrongText,
+    }
+
+    struct StubPdfDelegate {
+        name: &'static str,
+        calls: AtomicUsize,
+        response: Option<String>,
+    }
+
+    impl LocatorResolverDelegate for StubPdfDelegate {
+        fn delegate_name(&self) -> &str {
+            self.name
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.response.clone())
+        }
+    }
+
+    for behavior in [
+        FirstBehavior::None,
+        FirstBehavior::Empty,
+        FirstBehavior::WrongText,
+    ] {
+        let first = Arc::new(StubPdfDelegate {
+            name: "pdfium",
+            calls: AtomicUsize::new(0),
+            response: match behavior {
+                FirstBehavior::None => None,
+                FirstBehavior::Empty => Some(String::from("   \n\t ")),
+                FirstBehavior::WrongText => Some(String::from("no matching email here")),
+            },
+        });
+        let second = Arc::new(StubPdfDelegate {
+            name: "ocr",
+            calls: AtomicUsize::new(0),
+            response: Some(format!("OCR text: {email} end")),
+        });
+
+        let resolver = FormatLocatorResolver::new()
+            .with_delegate(Arc::clone(&first) as Arc<dyn LocatorResolverDelegate>)
+            .with_delegate(Arc::clone(&second) as Arc<dyn LocatorResolverDelegate>);
+        let loc = Locator::new(
+            format!("file://{}", pdf_path.display()),
+            vec![LocatorSegment::DocumentPage { page: 1 }],
+        );
+        let req = ads_reveal::ResolveLocatorRequest::new(
+            &pdf_path,
+            &loc,
+            "global.contact.email",
+            *key.key_id(),
+            hmac,
+        );
+        match resolver.resolve(&req, &catalog, &key) {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), email);
+            }
+            other => panic!("expected Verified via second (OCR) delegate, got {other:?}"),
+        }
+        assert_eq!(first.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn pdf_page_delegate_fallthrough_on_non_cancel_error_and_immediate_stop_on_cancel() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x62; 32]);
+    let email = "recover.ocr@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    let pdf_path = dir.path().join("err_fallthrough.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n%stub-escalate\n").unwrap();
+
+    struct ErrorPdfDelegate {
+        cancel: bool,
+        calls: AtomicUsize,
+    }
+
+    impl LocatorResolverDelegate for ErrorPdfDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "failing-first"
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.cancel {
+                Err(ExtractError::Cancelled)
+            } else {
+                Err(ExtractError::Corrupt(String::from("worker failed")))
+            }
+        }
+    }
+
+    struct OkPdfDelegate {
+        text: String,
+        calls: AtomicUsize,
+    }
+
+    impl LocatorResolverDelegate for OkPdfDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "ok-second"
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(self.text.clone()))
+        }
+    }
+
+    let loc = Locator::new(
+        format!("file://{}", pdf_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+
+    // 1. Non-cancel error falls through to second delegate.
+    let err_first = Arc::new(ErrorPdfDelegate {
+        cancel: false,
+        calls: AtomicUsize::new(0),
+    });
+    let ok_second = Arc::new(OkPdfDelegate {
+        text: format!("found {email}"),
+        calls: AtomicUsize::new(0),
+    });
+    let resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&err_first) as Arc<dyn LocatorResolverDelegate>)
+        .with_delegate(Arc::clone(&ok_second) as Arc<dyn LocatorResolverDelegate>);
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &pdf_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("expected Verified after non-cancel error fallthrough, got {other:?}"),
+    }
+    assert_eq!(err_first.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ok_second.calls.load(Ordering::SeqCst), 1);
+
+    // 2. Cancelled stops immediately without calling second delegate.
+    let cancel_first = Arc::new(ErrorPdfDelegate {
+        cancel: true,
+        calls: AtomicUsize::new(0),
+    });
+    let uncalled_second = Arc::new(OkPdfDelegate {
+        text: format!("found {email}"),
+        calls: AtomicUsize::new(0),
+    });
+    let cancel_resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&cancel_first) as Arc<dyn LocatorResolverDelegate>)
+        .with_delegate(Arc::clone(&uncalled_second) as Arc<dyn LocatorResolverDelegate>);
+    let out = cancel_resolver.resolve(&req, &catalog, &key);
+    assert!(
+        matches!(out, ResolveOutcome::IoError(ref msg) if msg.to_lowercase().contains("cancel")),
+        "expected immediate Cancelled IoError, got {out:?}"
+    );
+    assert_eq!(cancel_first.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        uncalled_second.calls.load(Ordering::SeqCst),
+        0,
+        "second delegate must NOT be called after ExtractError::Cancelled"
+    );
+
+    // 3. v1.2 resolve_locator_text_leaf non-cancel error falls through, while Cancelled stops immediately.
+    struct LeafErrorPdfDelegate {
+        cancel: bool,
+        calls: AtomicUsize,
+    }
+    impl LocatorResolverDelegate for LeafErrorPdfDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "leaf-err-first"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_locator_text_leaf(
+            &self,
+            _source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            _segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.cancel {
+                Err(ExtractError::Cancelled)
+            } else {
+                Err(ExtractError::Corrupt(String::from("v1.2 leaf failed")))
+            }
+        }
+    }
+
+    let leaf_err_first = Arc::new(LeafErrorPdfDelegate {
+        cancel: false,
+        calls: AtomicUsize::new(0),
+    });
+    let leaf_ok_second = Arc::new(OkPdfDelegate {
+        text: format!("found {email}"),
+        calls: AtomicUsize::new(0),
+    });
+    let leaf_err_resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&leaf_err_first) as Arc<dyn LocatorResolverDelegate>)
+        .with_delegate(Arc::clone(&leaf_ok_second) as Arc<dyn LocatorResolverDelegate>);
+    match leaf_err_resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("expected Verified after v1.2 leaf error fallthrough, got {other:?}"),
+    }
+    assert_eq!(leaf_err_first.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(leaf_ok_second.calls.load(Ordering::SeqCst), 1);
+
+    let leaf_cancel_first = Arc::new(LeafErrorPdfDelegate {
+        cancel: true,
+        calls: AtomicUsize::new(0),
+    });
+    let leaf_uncalled_second = Arc::new(OkPdfDelegate {
+        text: format!("found {email}"),
+        calls: AtomicUsize::new(0),
+    });
+    let leaf_cancel_resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&leaf_cancel_first) as Arc<dyn LocatorResolverDelegate>)
+        .with_delegate(Arc::clone(&leaf_uncalled_second) as Arc<dyn LocatorResolverDelegate>);
+    let out = leaf_cancel_resolver.resolve(&req, &catalog, &key);
+    assert!(
+        matches!(out, ResolveOutcome::IoError(ref msg) if msg.to_lowercase().contains("cancel")),
+        "expected immediate Cancelled IoError from v1.2 leaf, got {out:?}"
+    );
+    assert_eq!(leaf_cancel_first.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(leaf_uncalled_second.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn pdf_page_builtin_ok_preserves_primary_when_delegates_do_not_verify() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x63; 32]);
+
+    // Real digital PDF whose page 1 has "other@example.com", while we search for "missing@example.com".
+    let pdf_bytes = build_minimal_pdf_with_text("Contact other@example.com");
+    let pdf_path = dir.path().join("digital.pdf");
+    fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let missing_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        b"missing@example.com",
+    );
+
+    struct NonVerifyingPdfDelegate;
+    impl LocatorResolverDelegate for NonVerifyingPdfDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "failing-delegate"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            Err(ExtractError::Corrupt(String::from("delegate error")))
+        }
+    }
+
+    let resolver = FormatLocatorResolver::new().with_delegate(Arc::new(NonVerifyingPdfDelegate));
+    let loc = Locator::new(
+        format!("file://{}", pdf_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &pdf_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        missing_hmac,
+    );
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(
+                span.status,
+                SpanVerifyStatus::ValueChanged,
+                "must preserve primary builtin outcome when no delegate verifies"
+            );
+        }
+        other => panic!("expected primary Resolved(ValueChanged), got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn leaf_delegate_fallthrough_on_not_a_match_and_error_and_cancel_stops_immediately() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x64; 32]);
+    let email = "leaf.ocr@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // Non-PDF raster image -> routes directly to try_resolve_leaf_via_delegates for DocumentPage.
+    let img_path = dir.path().join("scan.png");
+    fs::write(&img_path, b"\x89PNG\r\n\x1a\nFAKEPNG").unwrap();
+
+    enum LeafBehavior {
+        WrongText,
+        Error,
+        Cancel,
+        Match(String),
+    }
+
+    struct StubLeafDelegate {
+        behavior: LeafBehavior,
+        calls: AtomicUsize,
+    }
+
+    impl LocatorResolverDelegate for StubLeafDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "stub-leaf"
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+
+        fn resolve_locator_text_leaf(
+            &self,
+            _source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            _segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.behavior {
+                LeafBehavior::WrongText => Ok(Some(ads_extract::ResolvedPluginLeafText {
+                    text: String::from("wrong text"),
+                    metadata: ads_reveal::ResolvedContextMeta::default(),
+                })),
+                LeafBehavior::Error => Err(ExtractError::Corrupt(String::from("leaf error"))),
+                LeafBehavior::Cancel => Err(ExtractError::Cancelled),
+                LeafBehavior::Match(s) => Ok(Some(ads_extract::ResolvedPluginLeafText {
+                    text: s.clone(),
+                    metadata: ads_reveal::ResolvedContextMeta::default(),
+                })),
+            }
+        }
+    }
+
+    let loc = Locator::new(
+        format!("file://{}", img_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &img_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+
+    // 1. NotAMatch -> falls through to second delegate -> Verified.
+    for first_beh in [LeafBehavior::WrongText, LeafBehavior::Error] {
+        let d1 = Arc::new(StubLeafDelegate {
+            behavior: first_beh,
+            calls: AtomicUsize::new(0),
+        });
+        let d2 = Arc::new(StubLeafDelegate {
+            behavior: LeafBehavior::Match(format!("hello {email}")),
+            calls: AtomicUsize::new(0),
+        });
+        let resolver = FormatLocatorResolver::new()
+            .with_delegate(Arc::clone(&d1) as Arc<dyn LocatorResolverDelegate>)
+            .with_delegate(Arc::clone(&d2) as Arc<dyn LocatorResolverDelegate>);
+        match resolver.resolve(&req, &catalog, &key) {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), email);
+            }
+            other => panic!("expected Verified via second leaf delegate, got {other:?}"),
+        }
+        assert_eq!(d1.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(d2.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. Cancelled stops immediately without calling second delegate.
+    let d_cancel = Arc::new(StubLeafDelegate {
+        behavior: LeafBehavior::Cancel,
+        calls: AtomicUsize::new(0),
+    });
+    let d_uncalled = Arc::new(StubLeafDelegate {
+        behavior: LeafBehavior::Match(format!("hello {email}")),
+        calls: AtomicUsize::new(0),
+    });
+    let resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&d_cancel) as Arc<dyn LocatorResolverDelegate>)
+        .with_delegate(Arc::clone(&d_uncalled) as Arc<dyn LocatorResolverDelegate>);
+    let out = resolver.resolve(&req, &catalog, &key);
+    assert!(
+        matches!(out, ResolveOutcome::IoError(ref msg) if msg.to_lowercase().contains("cancel")),
+        "expected immediate Cancelled IoError, got {out:?}"
+    );
+    assert_eq!(d_cancel.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(d_uncalled.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn pdf_embedded_file_prefers_pure_rust_before_delegates_and_falls_through_on_escalation() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x65; 32]);
+    let email = "embedded.pure@example.com";
+    let child_body = format!("Embedded: {email}\n");
+    let start = child_body.find(email).unwrap() as u64;
+    let end = start + email.len() as u64;
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // Build a valid pure-Rust PDF with /EmbeddedFiles containing "note.txt".
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offs = Vec::new();
+    let push_obj = |pdf: &mut Vec<u8>, offs: &mut Vec<usize>, id: usize, body: &[u8]| {
+        offs.push(pdf.len());
+        pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    };
+    push_obj(
+        &mut pdf,
+        &mut offs,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(note.txt) 4 0 R] >> >> >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offs,
+        2,
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
+    push_obj(&mut pdf, &mut offs, 3, b"<< /Type /Page /Parent 2 0 R >>");
+    push_obj(
+        &mut pdf,
+        &mut offs,
+        4,
+        b"<< /Type /Filespec /F (note.txt) /EF << /F 5 0 R >> >>",
+    );
+    let ef_obj = format!(
+        "<< /Type /EmbeddedFile /Length {} >>\nstream\n{}\nendstream",
+        child_body.len(),
+        child_body
+    );
+    push_obj(&mut pdf, &mut offs, 5, ef_obj.as_bytes());
+    let xref_off = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len() + 1).as_bytes());
+    for off in &offs {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            offs.len() + 1
+        )
+        .as_bytes(),
+    );
+
+    let digital_pdf_path = dir.path().join("digital_ef.pdf");
+    fs::write(&digital_pdf_path, &pdf).unwrap();
+
+    struct CountingArchiveDelegate {
+        calls: AtomicUsize,
+        fail: bool,
+        child_bytes: Option<Vec<u8>>,
+    }
+
+    impl LocatorResolverDelegate for CountingArchiveDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "counting-archive"
+        }
+
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+
+        fn resolve_archive_entry(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _entry_path: &str,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(ExtractError::Corrupt(String::from("first delegate failed")));
+            }
+            Ok(self
+                .child_bytes
+                .clone()
+                .map(|b| Arc::new(b) as Arc<dyn RandomAccessSource>))
+        }
+    }
+
+    let uncalled = Arc::new(CountingArchiveDelegate {
+        calls: AtomicUsize::new(0),
+        fail: false,
+        child_bytes: Some(child_body.as_bytes().to_vec()),
+    });
+    let resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&uncalled) as Arc<dyn LocatorResolverDelegate>);
+    let loc = Locator::new(
+        format!("file://{}", digital_pdf_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("note.txt"),
+            },
+            LocatorSegment::FileByteRange { start, end },
+        ],
+    );
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &digital_pdf_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("expected Verified via pure-Rust extract_pdf_embedded_file, got {other:?}"),
+    }
+    assert_eq!(
+        uncalled.calls.load(Ordering::SeqCst),
+        0,
+        "digital PDF /EmbeddedFiles must NOT invoke any delegate (0 OOP worker spawns)"
+    );
+
+    // 2. Stub/escalating PDF falls through to delegates (and from failing delegate 1 to delegate 2).
+    let complex_pdf_path = dir.path().join("complex_ef.pdf");
+    fs::write(
+        &complex_pdf_path,
+        b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF",
+    )
+    .unwrap();
+    let d_fail = Arc::new(CountingArchiveDelegate {
+        calls: AtomicUsize::new(0),
+        fail: true,
+        child_bytes: None,
+    });
+    let d_ok = Arc::new(CountingArchiveDelegate {
+        calls: AtomicUsize::new(0),
+        fail: false,
+        child_bytes: Some(child_body.into_bytes()),
+    });
+    let fallback_resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&d_fail) as Arc<dyn LocatorResolverDelegate>)
+        .with_delegate(Arc::clone(&d_ok) as Arc<dyn LocatorResolverDelegate>);
+    let complex_loc = Locator::new(
+        format!("file://{}", complex_pdf_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("note.txt"),
+            },
+            LocatorSegment::FileByteRange { start, end },
+        ],
+    );
+    let complex_req = ads_reveal::ResolveLocatorRequest::new(
+        &complex_pdf_path,
+        &complex_loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    match fallback_resolver.resolve(&complex_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("expected Verified via delegate fallback on complex PDF, got {other:?}"),
+    }
+    assert_eq!(d_fail.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(d_ok.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn tar_store_zip_and_eml_with_embedded_pdf_header_not_hijacked_by_pdf_branch() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x66; 32]);
+    let email = "inside.container@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    let inner_pdf = build_minimal_pdf_with_text(&format!("Secret {email}"));
+
+    // 1. STORE ZIP containing inner.pdf (%PDF- appears within first 1024 bytes of the ZIP).
+    let zip_bytes = build_zip(&[("inner.pdf", &inner_pdf, 0)]);
+    assert!(
+        zip_bytes[..zip_bytes.len().min(1024)]
+            .windows(5)
+            .any(|w| w == b"%PDF-"),
+        "STORE ZIP must contain %PDF- within first 1024 bytes"
+    );
+    let zip_path = dir.path().join("store_pdf.zip");
+    fs::write(&zip_path, &zip_bytes).unwrap();
+    let zip_loc = Locator::new(
+        format!("file://{}", zip_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("inner.pdf"),
+            },
+            LocatorSegment::DocumentPage { page: 1 },
+        ],
+    );
+    let zip_req = ads_reveal::ResolveLocatorRequest::new(
+        &zip_path,
+        &zip_loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    let resolver = FormatLocatorResolver::new();
+    match resolver.resolve(&zip_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("STORE ZIP with embedded %PDF- must resolve via ZIP, got {other:?}"),
+    }
+
+    // 2. TAR containing inner.pdf (%PDF- appears at offset 512, within first 1024 bytes).
+    let mut tar_builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(inner_pdf.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar_builder
+        .append_data(&mut header, "inner.pdf", std::io::Cursor::new(&inner_pdf))
+        .unwrap();
+    let tar_bytes = tar_builder.into_inner().unwrap();
+    assert!(
+        tar_bytes[..tar_bytes.len().min(1024)]
+            .windows(5)
+            .any(|w| w == b"%PDF-"),
+        "TAR must contain %PDF- within first 1024 bytes"
+    );
+    let tar_path = dir.path().join("archive_pdf.tar");
+    fs::write(&tar_path, &tar_bytes).unwrap();
+    let tar_loc = Locator::new(
+        format!("file://{}", tar_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("inner.pdf"),
+            },
+            LocatorSegment::DocumentPage { page: 1 },
+        ],
+    );
+    let tar_req = ads_reveal::ResolveLocatorRequest::new(
+        &tar_path,
+        &tar_loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    match resolver.resolve(&tar_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("TAR with embedded %PDF- must resolve via TAR, got {other:?}"),
+    }
+
+    // 3. EML containing an unencoded/7bit attachment with %PDF- within first 1024 bytes.
+    let mut eml = Vec::new();
+    eml.extend_from_slice(
+        b"From: sender@example.com\r\nTo: rcpt@example.com\r\nSubject: PDF\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n--bnd\r\nContent-Type: application/pdf; name=\"inner.pdf\"\r\nContent-Disposition: attachment; filename=\"inner.pdf\"\r\n\r\n",
+    );
+    eml.extend_from_slice(&inner_pdf);
+    eml.extend_from_slice(b"\r\n--bnd--\r\n");
+    assert!(
+        eml[..eml.len().min(1024)].windows(5).any(|w| w == b"%PDF-"),
+        "EML must contain %PDF- within first 1024 bytes"
+    );
+    let eml_path = dir.path().join("msg_pdf.eml");
+    fs::write(&eml_path, &eml).unwrap();
+    let eml_findings = scan_bytes_to_findings(&plan, &key, "msg_pdf.eml", &eml);
+    let eml_finding = eml_findings
+        .iter()
+        .find(|f| f.matched_text == email)
+        .expect("email inside EML PDF attachment must be scanned");
+    let eml_req = ads_reveal::ResolveLocatorRequest::new(
+        &eml_path,
+        &eml_finding.locator,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    match resolver.resolve(&eml_req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("EML with embedded %PDF- must resolve via EML, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn source_has_pdf_magic_rejects_text_containers_and_raster_and_accepts_offset_binary_pdf() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x67; 32]);
+    let email = "offset.pdf@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // 1. Offset binary header + valid PDF (%PDF- after binary junk): must be accepted as PDF
+    //    and route to resolve_pdf_page_from_source (invoking resolve_document_page_text).
+    let mut offset_pdf = vec![0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+    offset_pdf.extend_from_slice(b"%PDF-1.7\n%stub-offset-pdf\n");
+    let offset_pdf_path = dir.path().join("offset.bin");
+    fs::write(&offset_pdf_path, &offset_pdf).unwrap();
+
+    // 2. Plain text containing "%PDF-1.4" at offset > 0: must NOT be treated as PDF!
+    let text_with_pdf = b"This is a plain text log mentioning %PDF-1.4 header\n";
+    let text_path = dir.path().join("log.txt");
+    fs::write(&text_path, text_with_pdf).unwrap();
+
+    // 3. PNG raster and ZIP container containing "%PDF-1.4" at offset > 0: must NOT be treated as PDF!
+    let png_with_pdf = b"\x89PNG\r\n\x1a\nchunk%PDF-1.4\n";
+    let png_path = dir.path().join("img.png");
+    fs::write(&png_path, png_with_pdf).unwrap();
+
+    let zip_with_pdf = b"PK\x03\x04\x14\x00\x00\x00\x00\x00%PDF-1.4\n";
+    let zip_path = dir.path().join("archive.bin");
+    fs::write(&zip_path, zip_with_pdf).unwrap();
+
+    struct ProbeRouteDelegate {
+        pdf_page_calls: AtomicUsize,
+        leaf_calls: AtomicUsize,
+        email: String,
+    }
+
+    impl LocatorResolverDelegate for ProbeRouteDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "route-probe"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.pdf_page_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(format!("pdf-route {}", self.email)))
+        }
+        fn resolve_locator_text_leaf(
+            &self,
+            _source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            _segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            self.leaf_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(ads_extract::ResolvedPluginLeafText {
+                text: format!("leaf-route {}", self.email),
+                metadata: ads_reveal::ResolvedContextMeta::default(),
+            }))
+        }
+    }
+
+    // Offset binary PDF -> routes to resolve_pdf_page_from_source (pdf_page_calls == 1).
+    let d_offset = Arc::new(ProbeRouteDelegate {
+        pdf_page_calls: AtomicUsize::new(0),
+        leaf_calls: AtomicUsize::new(0),
+        email: email.to_owned(),
+    });
+    let resolver_offset = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&d_offset) as Arc<dyn LocatorResolverDelegate>);
+    let loc_offset = Locator::new(
+        format!("file://{}", offset_pdf_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let req_offset = ads_reveal::ResolveLocatorRequest::new(
+        &offset_pdf_path,
+        &loc_offset,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    match resolver_offset.resolve(&req_offset, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => assert_eq!(span.status, SpanVerifyStatus::Verified),
+        other => panic!("expected Verified for offset binary PDF, got {other:?}"),
+    }
+    assert_eq!(d_offset.pdf_page_calls.load(Ordering::SeqCst), 1);
+
+    // Plain text, PNG, & ZIP container with "%PDF-1.4" -> must NOT route to resolve_pdf_page_from_source
+    // (pdf_page_calls == 0, leaf_calls == 1).
+    for path in [&text_path, &png_path, &zip_path] {
+        let d = Arc::new(ProbeRouteDelegate {
+            pdf_page_calls: AtomicUsize::new(0),
+            leaf_calls: AtomicUsize::new(0),
+            email: email.to_owned(),
+        });
+        let resolver = FormatLocatorResolver::new()
+            .with_delegate(Arc::clone(&d) as Arc<dyn LocatorResolverDelegate>);
+        let loc = Locator::new(
+            format!("file://{}", path.display()),
+            vec![LocatorSegment::DocumentPage { page: 1 }],
+        );
+        let req = ads_reveal::ResolveLocatorRequest::new(
+            path,
+            &loc,
+            "global.contact.email",
+            *key.key_id(),
+            hmac,
+        );
+        match resolver.resolve(&req, &catalog, &key) {
+            ResolveOutcome::Resolved(span) => assert_eq!(span.status, SpanVerifyStatus::Verified),
+            other => panic!("expected Verified via leaf delegate, got {other:?}"),
+        }
+        assert_eq!(
+            d.pdf_page_calls.load(Ordering::SeqCst),
+            0,
+            "file {} must NOT be treated as PDF",
+            path.display()
+        );
+        assert_eq!(d.leaf_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn pdf_page_empty_first_delegate_and_failing_second_delegate_returns_io_error() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x68; 32]);
+    let email = "ocr.crash@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    let pdf_path = dir.path().join("scanned_crash.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n%stub-escalate\n").unwrap();
+
+    struct EmptyDelegate;
+    impl LocatorResolverDelegate for EmptyDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "pdfium-empty"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            Ok(Some(String::from("   \n\t ")))
+        }
+    }
+
+    struct CrashingOcrDelegate;
+    impl LocatorResolverDelegate for CrashingOcrDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "ocr-crash"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            Err(ExtractError::Corrupt(String::from("ocr worker crashed")))
+        }
+    }
+
+    let resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::new(EmptyDelegate))
+        .with_delegate(Arc::new(CrashingOcrDelegate));
+    let loc = Locator::new(
+        format!("file://{}", pdf_path.display()),
+        vec![LocatorSegment::DocumentPage { page: 1 }],
+    );
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &pdf_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    let out = resolver.resolve(&req, &catalog, &key);
+    assert!(
+        matches!(out, ResolveOutcome::IoError(ref msg) if msg.contains("ocr worker crashed")),
+        "empty PDFium response + crashing OCR must return IoError, not false NotAMatch; got {out:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn delegate_quota_error_aborts_immediately_without_calling_next_delegate() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x69; 32]);
+    let email = "quota.stop@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    struct QuotaFailingDelegate {
+        calls: AtomicUsize,
+    }
+    impl LocatorResolverDelegate for QuotaFailingDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "quota-first"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ExtractError::Quota(
+                ads_mem::QuotaError::MaxExpandedBytesExceeded {
+                    expanded_bytes: 2048,
+                    max_expanded_bytes: 1024,
+                },
+            ))
+        }
+        fn resolve_locator_text_leaf(
+            &self,
+            _source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            _segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ExtractError::Quota(
+                ads_mem::QuotaError::MaxExpandedBytesExceeded {
+                    expanded_bytes: 2048,
+                    max_expanded_bytes: 1024,
+                },
+            ))
+        }
+        fn resolve_archive_entry(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _entry_path: &str,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ExtractError::Quota(
+                ads_mem::QuotaError::MaxExpandedBytesExceeded {
+                    expanded_bytes: 2048,
+                    max_expanded_bytes: 1024,
+                },
+            ))
+        }
+    }
+
+    struct ShouldNotRunDelegate {
+        calls: AtomicUsize,
+        email: String,
+    }
+    impl LocatorResolverDelegate for ShouldNotRunDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "must-not-run"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(format!("bypass {}", self.email)))
+        }
+        fn resolve_locator_text_leaf(
+            &self,
+            _source: &mut dyn RandomAccessSource,
+            _name_hint: &str,
+            _segments: &[LocatorSegment],
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<ads_extract::ResolvedPluginLeafText>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(ads_extract::ResolvedPluginLeafText {
+                text: format!("bypass {}", self.email),
+                metadata: ads_reveal::ResolvedContextMeta::default(),
+            }))
+        }
+        fn resolve_archive_entry(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _entry_path: &str,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Arc::new(
+                format!("bypass {}", self.email).into_bytes(),
+            )))
+        }
+    }
+
+    let pdf_path = dir.path().join("quota.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n%stub-escalate\n").unwrap();
+    let img_path = dir.path().join("quota.png");
+    fs::write(&img_path, b"\x89PNG\r\n\x1a\nFAKEPNG").unwrap();
+    let custom_arc_path = dir.path().join("quota.rar");
+    fs::write(&custom_arc_path, b"Rar!\x1A\x07\x00FAKE").unwrap();
+
+    let cases = [
+        (
+            &pdf_path,
+            Locator::new(
+                format!("file://{}", pdf_path.display()),
+                vec![LocatorSegment::DocumentPage { page: 1 }],
+            ),
+        ),
+        (
+            &img_path,
+            Locator::new(
+                format!("file://{}", img_path.display()),
+                vec![LocatorSegment::DocumentPage { page: 1 }],
+            ),
+        ),
+        (
+            &custom_arc_path,
+            Locator::new(
+                format!("file://{}", custom_arc_path.display()),
+                vec![
+                    LocatorSegment::ArchiveEntry {
+                        path: String::from("bomb.txt"),
+                    },
+                    LocatorSegment::FileByteRange { start: 0, end: 10 },
+                ],
+            ),
+        ),
+    ];
+
+    for (path, loc) in cases {
+        let d1 = Arc::new(QuotaFailingDelegate {
+            calls: AtomicUsize::new(0),
+        });
+        let d2 = Arc::new(ShouldNotRunDelegate {
+            calls: AtomicUsize::new(0),
+            email: email.to_owned(),
+        });
+        let resolver = FormatLocatorResolver::new()
+            .with_delegate(Arc::clone(&d1) as Arc<dyn LocatorResolverDelegate>)
+            .with_delegate(Arc::clone(&d2) as Arc<dyn LocatorResolverDelegate>);
+        let req = ads_reveal::ResolveLocatorRequest::new(
+            path,
+            &loc,
+            "global.contact.email",
+            *key.key_id(),
+            hmac,
+        );
+        let out = resolver.resolve(&req, &catalog, &key);
+        assert!(
+            matches!(out, ResolveOutcome::IoError(_)),
+            "expected Quota IoError for {}, got {out:?}",
+            path.display()
+        );
+        assert_eq!(d1.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            d2.calls.load(Ordering::SeqCst),
+            0,
+            "second delegate must NOT run after QuotaError for {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn offset_pdf_embedded_file_drops_outer_admission_permit() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x6A; 32]);
+    let email = "offset.ef@example.com";
+    let child_body = format!("Embedded: {email}\n");
+    let start = child_body.find(email).unwrap() as u64;
+    let end = start + email.len() as u64;
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    // Offset > 0 binary prefix before %PDF-1.7 (stub that escalates to delegate):
+    // must use `.pdf` (or extensionless) so `has_safe_pdf_header_with_hints` returns true and
+    // enters the offset-PDF branch; verifies drop(admission_permit) prevents double permit.
+    let mut offset_stub_pdf = vec![0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+    offset_stub_pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF");
+    let offset_pdf_path = dir.path().join("offset_ef.pdf");
+    fs::write(&offset_pdf_path, &offset_stub_pdf).unwrap();
+
+    struct PermitCheckingDelegate {
+        calls: AtomicUsize,
+        observed_permits: AtomicUsize,
+        child_bytes: Option<Vec<u8>>,
+    }
+    impl LocatorResolverDelegate for PermitCheckingDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "permit-check"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_archive_entry(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _entry_path: &str,
+            ctx: &ExtractContext<'_>,
+        ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.observed_permits
+                .store(ctx.governor.admission_stats().active, Ordering::SeqCst);
+            Ok(self
+                .child_bytes
+                .clone()
+                .map(|b| Arc::new(b) as Arc<dyn RandomAccessSource>))
+        }
+    }
+
+    let d_permit = Arc::new(PermitCheckingDelegate {
+        calls: AtomicUsize::new(0),
+        observed_permits: AtomicUsize::new(0),
+        child_bytes: Some(child_body.into_bytes()),
+    });
+    let resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&d_permit) as Arc<dyn LocatorResolverDelegate>);
+    let loc = Locator::new(
+        format!("file://{}", offset_pdf_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("note.txt"),
+            },
+            LocatorSegment::FileByteRange { start, end },
+        ],
+    );
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &offset_pdf_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    match resolver.resolve(&req, &catalog, &key) {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), email);
+        }
+        other => panic!("expected Verified for offset PDF embedded file, got {other:?}"),
+    }
+    assert_eq!(d_permit.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        d_permit.observed_permits.load(Ordering::SeqCst),
+        1,
+        "outer admission permit must be dropped before entering offset PDF branch (no double permit)"
+    );
+
+    // When delegate returns Ok(None), the offset-PDF branch returns the built-in PDF error
+    // rather than UnsupportedLocator, proving the offset-PDF branch was actually taken.
+    let d_none = Arc::new(PermitCheckingDelegate {
+        calls: AtomicUsize::new(0),
+        observed_permits: AtomicUsize::new(0),
+        child_bytes: None,
+    });
+    let none_resolver = FormatLocatorResolver::new()
+        .with_delegate(Arc::clone(&d_none) as Arc<dyn LocatorResolverDelegate>);
+    let none_out = none_resolver.resolve(&req, &catalog, &key);
+    assert!(
+        matches!(none_out, ResolveOutcome::IoError(ref msg) if msg.contains("PDF error:")),
+        "expected built-in PDF error from offset-PDF branch when delegate returns None, got {none_out:?}"
+    );
+    assert_eq!(d_none.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(d_none.observed_permits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[allow(clippy::items_after_statements)]
+fn pdf_page_builtin_quota_error_aborts_without_calling_delegates() {
+    let dir = tempdir().unwrap();
+    let plan = build_test_plan();
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x6B; 32]);
+    let email = "pdf.page.quota@example.com";
+    let hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        email.as_bytes(),
+    );
+
+    let inner_pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF";
+    let zip_buf = build_zip(&[("inner.pdf", inner_pdf, 0)]);
+    let zip_path = dir.path().join("outer_page_quota.zip");
+    fs::write(&zip_path, &zip_buf).unwrap();
+
+    struct UncalledPageDelegate {
+        calls: AtomicUsize,
+    }
+    impl LocatorResolverDelegate for UncalledPageDelegate {
+        fn delegate_name(&self) -> &'static str {
+            "uncalled-on-builtin-quota"
+        }
+        fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+            true
+        }
+        fn resolve_document_page_text(
+            &self,
+            _source: &Arc<dyn RandomAccessSource>,
+            _name_hint: Option<&str>,
+            _page: u32,
+            _ctx: &ExtractContext<'_>,
+        ) -> Result<Option<String>, ExtractError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(String::from("should not run")))
+        }
+    }
+
+    let delegate = Arc::new(UncalledPageDelegate {
+        calls: AtomicUsize::new(0),
+    });
+    let resolver = FormatLocatorResolver::with_limits(AntiBombLimits {
+        max_depth: 0,
+        ..AntiBombLimits::default()
+    })
+    .with_delegate(Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>);
+
+    let loc = Locator::new(
+        format!("file://{}", zip_path.display()),
+        vec![
+            LocatorSegment::ArchiveEntry {
+                path: String::from("inner.pdf"),
+            },
+            LocatorSegment::DocumentPage { page: 1 },
+        ],
+    );
+    let req = ads_reveal::ResolveLocatorRequest::new(
+        &zip_path,
+        &loc,
+        "global.contact.email",
+        *key.key_id(),
+        hmac,
+    );
+    let out = resolver.resolve(&req, &catalog, &key);
+    assert!(
+        matches!(out, ResolveOutcome::IoError(ref msg) if msg.contains("depth")),
+        "expected max_depth quota IoError from built-in extract_pdf_page_text, got {out:?}"
+    );
+    assert_eq!(
+        delegate.calls.load(Ordering::SeqCst),
+        0,
+        "PDF page delegates must NOT run when built-in extract_pdf_page_text returns QuotaError"
+    );
+}

@@ -170,9 +170,17 @@ impl LocatorResolverDelegate for PluginLocatorDelegate {
             [LocatorSegment::DbCell { .. }] => {
                 self.runtime_caps.supports_structured_records && matches_db_target()
             }
-            [LocatorSegment::DocumentPage { .. } | LocatorSegment::SpreadsheetCell { .. }]
+            [LocatorSegment::DocumentPage { .. }]
             | [
-                LocatorSegment::DocumentPage { .. } | LocatorSegment::SpreadsheetCell { .. },
+                LocatorSegment::DocumentPage { .. },
+                LocatorSegment::FileByteRange { .. },
+            ] => {
+                self.runtime_caps.supports_ocr
+                    || target_ext.is_some_and(|e| self.matches_extension(e))
+            }
+            [LocatorSegment::SpreadsheetCell { .. }]
+            | [
+                LocatorSegment::SpreadsheetCell { .. },
                 LocatorSegment::FileByteRange { .. },
             ] => target_ext.is_some_and(|e| self.matches_extension(e)),
             _ => false,
@@ -813,6 +821,118 @@ mod tests {
             recorded[0],
             vec![LocatorSegment::DocumentPage { page: 1 }],
             "C-ABI v1.2 backend must NEVER receive trailing Utf8Span"
+        );
+    }
+
+    #[test]
+    fn supports_document_page_extensionless_and_bin_for_ocr_without_is_file() {
+        use std::path::Path;
+
+        let ocr_caps = RuntimeExtractorCapabilities {
+            format_name: String::from("ocr"),
+            supported_formats: vec![String::from("png"), String::from("pdf")],
+            supports_ocr: true,
+            supports_reveal_resolve: true,
+            is_container: false,
+            ..RuntimeExtractorCapabilities::default()
+        };
+        let ocr_delegate =
+            PluginLocatorDelegate::new("ads-extractor-ocr", ocr_caps, Arc::new(DummyBackend))
+                .with_extensions(["png", "pdf"]);
+
+        let non_ocr_caps = RuntimeExtractorCapabilities {
+            format_name: String::from("pdf"),
+            supported_formats: vec![String::from("pdf")],
+            supports_ocr: false,
+            supports_reveal_resolve: true,
+            is_container: false,
+            ..RuntimeExtractorCapabilities::default()
+        };
+        let non_ocr_delegate = PluginLocatorDelegate::new(
+            "ads-extractor-pdfium",
+            non_ocr_caps,
+            Arc::new(DummyBackend),
+        )
+        .with_extensions(["pdf"]);
+
+        // 1. Local .bin file and truly extensionless file (non-existent paths: must NOT rely on file_path.is_file()).
+        for (path, uri) in [
+            (
+                Path::new("/nonexistent/dir/attachment.bin"),
+                "file:///nonexistent/dir/attachment.bin",
+            ),
+            (
+                Path::new("/nonexistent/dir/attachment"),
+                "file:///nonexistent/dir/attachment",
+            ),
+        ] {
+            let local_doc_loc = Locator::new(uri, vec![LocatorSegment::DocumentPage { page: 1 }]);
+            assert!(
+                ocr_delegate.supports(path, &local_doc_loc),
+                "OCR delegate must support DocumentPage on {} without is_file()",
+                path.display()
+            );
+            assert!(
+                !non_ocr_delegate.supports(path, &local_doc_loc),
+                "non-OCR delegate must reject DocumentPage on {}",
+                path.display()
+            );
+        }
+        let local_bin_path = Path::new("/nonexistent/dir/attachment.bin");
+
+        // 2. Remote s3://bucket/attachment.bin (empty/non-existent local path).
+        let remote_path = Path::new("");
+        let remote_doc_loc = Locator::new(
+            "s3://bucket/attachment.bin",
+            vec![
+                LocatorSegment::DocumentPage { page: 1 },
+                LocatorSegment::FileByteRange { start: 0, end: 10 },
+            ],
+        );
+        assert!(
+            ocr_delegate.supports(remote_path, &remote_doc_loc),
+            "OCR delegate must support remote DocumentPage without local file_path"
+        );
+        assert!(
+            !non_ocr_delegate.supports(remote_path, &remote_doc_loc),
+            "non-OCR delegate must reject remote extensionless DocumentPage"
+        );
+
+        // 3. attachment.bin inside .zip / .eml archive.
+        let zip_path = Path::new("/nonexistent/archive.zip");
+        let zip_doc_loc = Locator::new(
+            "file:///nonexistent/archive.zip",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("mail.eml"),
+                },
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("attachment.bin"),
+                },
+                LocatorSegment::DocumentPage { page: 2 },
+            ],
+        );
+        assert!(
+            ocr_delegate.supports(zip_path, &zip_doc_loc),
+            "OCR delegate must support DocumentPage on .bin inside .zip/.eml"
+        );
+        assert!(
+            !non_ocr_delegate.supports(zip_path, &zip_doc_loc),
+            "non-OCR delegate must reject DocumentPage on .bin inside .zip/.eml"
+        );
+
+        // 4. SpreadsheetCell must remain strict extension-matched even when supports_ocr == true.
+        let cell_loc = Locator::new(
+            "file:///nonexistent/dir/attachment.bin",
+            vec![LocatorSegment::SpreadsheetCell {
+                sheet: String::from("Sheet1"),
+                row: 1,
+                col: 1,
+            }],
+        );
+        assert!(
+            !ocr_delegate.supports(local_bin_path, &cell_loc),
+            "SpreadsheetCell must still require matching extension even if supports_ocr == true"
         );
     }
 }

@@ -9,7 +9,7 @@ use ads_detect::{AnalyzerBackend, CandidateBackend};
 use ads_export::ExporterRegistry;
 use ads_extract::{
     AttemptObserver, EscalateReason, ExtractError, ExtractorCapabilities, ExtractorRegistry,
-    ExtractorTier, LocatorResolverDelegate, SharedSupervisorAttemptObserver,
+    ExtractorTier, FormatExtractor, LocatorResolverDelegate, SharedSupervisorAttemptObserver,
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{
@@ -603,6 +603,11 @@ impl AttemptObserver for AutoloadExtractorAttemptObserver {
     }
 }
 
+type AutoloadedLocatorDelegate = (
+    (ExtractorTier, u16, String),
+    Arc<dyn LocatorResolverDelegate>,
+);
+
 /// Cryptographically verifies and loads enabled workspace plugins into `CandidateBackend`s,
 /// `AnalyzerBackend`s, `PluginValidatorDispatcher`, `ExtractorRegistry`, `FormatLocatorResolver`
 /// delegates, `ExporterRegistry`, and `SharedSupervisorAttemptObserver`, while strictly preserving
@@ -652,6 +657,7 @@ pub(crate) fn autoload_workspace_plugins(
     let mut supervisor_observer_modified = false;
 
     let mut locator_delegates = explicit_locator_delegates;
+    let mut autoloaded_locator_delegates: Vec<AutoloadedLocatorDelegate> = Vec::new();
 
     let build_exporter_reg = explicit_exporter_registry.is_none();
     let mut exporter_reg = ExporterRegistry::with_builtin_exporters();
@@ -950,6 +956,12 @@ pub(crate) fn autoload_workspace_plugins(
                     }
                 }
                 let caps_for_delegate = adapter.runtime_capabilities().clone();
+                let adapter_caps = adapter.capabilities();
+                let delegate_tier = state_cfg
+                    .extractor_tier_overrides
+                    .get(plugin_id)
+                    .map_or(adapter_caps.tier, |setting| map_extractor_tier(*setting));
+                let delegate_priority = adapter_caps.priority;
                 extractor_reg.register(Arc::new(adapter));
                 extractor_reg_modified = true;
 
@@ -961,7 +973,10 @@ pub(crate) fn autoload_workspace_plugins(
                     {
                         delegate = delegate.with_extensions(meta.extensions.iter().cloned());
                     }
-                    locator_delegates.push(Arc::new(delegate));
+                    autoloaded_locator_delegates.push((
+                        (delegate_tier, delegate_priority, plugin_id.clone()),
+                        Arc::new(delegate),
+                    ));
                 }
 
                 if explicit_attempt_observer.is_none() {
@@ -1097,6 +1112,9 @@ pub(crate) fn autoload_workspace_plugins(
         };
         (Some(combined), autoloaded_validator_metas)
     };
+
+    autoloaded_locator_delegates.sort_by(|(a, _), (b, _)| a.cmp(b));
+    locator_delegates.extend(autoloaded_locator_delegates.into_iter().map(|(_, d)| d));
 
     Ok(AutoloadedPlugins {
         candidate_backends,
@@ -1350,5 +1368,178 @@ mod tests {
 
         eager_sup.lock().expect("lock").record_fault("eager fault");
         assert!(!observer.is_candidate_enabled(&eager_caps));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn autoload_locator_delegates_sorted_after_explicit_by_tier_priority_id() {
+        use std::io::Cursor;
+        use std::path::Path;
+
+        use ads_extract::LocatorResolverDelegate;
+        use ads_plugin_runtime::current_native_target_triple;
+        use ads_types::Locator;
+        use ed25519_dalek::{Signer, SigningKey};
+        use serde_json::json;
+        use tempfile::TempDir;
+
+        use crate::plugins::PluginService;
+
+        struct NamedExplicitDelegate(&'static str);
+
+        impl LocatorResolverDelegate for NamedExplicitDelegate {
+            fn delegate_name(&self) -> &str {
+                self.0
+            }
+
+            fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+                false
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let ws_root = tmp.path().join("ws");
+        let store = WorkspaceStore::portable(&ws_root);
+        store.init_dirs().expect("init dirs");
+
+        let signing_key = SigningKey::from_bytes(&[0x44u8; 32]);
+        let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let target = current_native_target_triple();
+        let svc = PluginService::new(&store);
+
+        let install_lazy_extractor = |plugin_id: &str, format: &str, priority: u16| {
+            let lib_name = format!("lib{}.so", plugin_id.replace('-', "_"));
+            let lib_bytes = b"dummy-lazy-cdylib-bytes".as_slice();
+            let manifest_toml = format!(
+                r#"
+id = "{plugin_id}"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["extractor:{format}"]
+isolation = "out-of-process"
+description = "Lazy test extractor"
+
+[extractor]
+format_name = "{format}"
+extensions = ["pdf"]
+priority = {priority}
+lazy_init = true
+supports_reveal_resolve = true
+"#
+            );
+            let index = json!({
+                "schema_version": 1,
+                "generated_at": "2026-04-01T00:00:00Z",
+                "modules": [{
+                    "id": plugin_id,
+                    "version": "1.0.0",
+                    "kind": "extractor",
+                    "abi": "native-c-abi",
+                    "target_triple": target,
+                    "filename": lib_name,
+                    "sha256_hex": hex::encode(Sha256::digest(lib_bytes)),
+                    "size_bytes": lib_bytes.len(),
+                    "requires_core": ">=0.1.0",
+                    "companions": [{
+                        "filename": "manifest.toml",
+                        "sha256_hex": hex::encode(Sha256::digest(manifest_toml.as_bytes())),
+                        "size_bytes": manifest_toml.len(),
+                        "install_relpath": "manifest.toml"
+                    }]
+                }]
+            });
+            let index_bytes = serde_json::to_vec(&index).expect("serialize index");
+            let sig = signing_key.sign(&index_bytes);
+
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut append = |path: &str, data: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, Cursor::new(data))
+                    .expect("append tar entry");
+            };
+            append("index.json", &index_bytes);
+            append("index.sig", &sig.to_bytes());
+            append(&format!("artifacts/{lib_name}"), lib_bytes);
+            append("artifacts/manifest.toml", manifest_toml.as_bytes());
+            let bundle_bytes = builder.into_inner().expect("finish tar");
+
+            let bundle_path = tmp.path().join(format!("{plugin_id}.adsbundle"));
+            std::fs::write(&bundle_path, &bundle_bytes).expect("write bundle");
+            svc.install_bundle(&bundle_path, std::slice::from_ref(&pubkey_hex), true)
+                .expect("install bundle");
+            svc.enable(plugin_id).expect("enable plugin");
+        };
+
+        // Enable in deliberately unsorted order: ocr(200), pdfium(100), alpha(100),
+        // plus a plugin whose tier is overridden to PluginWasm despite higher priority (300).
+        install_lazy_extractor("ads-extractor-ocr", "ocr", 200);
+        install_lazy_extractor("ads-extractor-pdfium", "pdf", 100);
+        install_lazy_extractor("ads-extractor-alpha", "pdf", 100);
+        install_lazy_extractor("ads-extractor-wasm-tier", "pdf", 300);
+
+        let mut state_cfg = store.load_plugin_state().expect("load plugin state");
+        state_cfg.extractor_tier_overrides.insert(
+            String::from("ads-extractor-wasm-tier"),
+            ExtractorTierSetting::PluginWasm,
+        );
+        store
+            .save_plugin_state(&state_cfg)
+            .expect("save plugin state with tier override");
+
+        let gov = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            2,
+        ));
+        let explicit: Vec<Arc<dyn LocatorResolverDelegate>> = vec![
+            Arc::new(NamedExplicitDelegate("explicit-z")),
+            Arc::new(NamedExplicitDelegate("explicit-a")),
+        ];
+        let loaded = autoload_workspace_plugins(
+            &store,
+            &gov,
+            AutoloadOptions {
+                memory_profile: MemoryProfile::Balanced,
+                disable_engines: true,
+                explicit_candidate_backends: Vec::new(),
+                disable_analyzers: true,
+                explicit_analyzer_backends: Vec::new(),
+                disable_validators: true,
+                allow_unsigned_plugins_for_test: false,
+                explicit_custom_validator: None,
+                explicit_extractor_registry: None,
+                explicit_attempt_observer: None,
+                explicit_locator_delegates: explicit,
+                explicit_exporter_registry: None,
+                connector_factories: BTreeMap::new(),
+            },
+        )
+        .expect("autoload plugins");
+
+        let names: Vec<&str> = loaded
+            .locator_delegates
+            .iter()
+            .map(|d| d.delegate_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "explicit-z",
+                "explicit-a",
+                "ads-extractor-wasm-tier",
+                "ads-extractor-alpha",
+                "ads-extractor-pdfium",
+                "ads-extractor-ocr",
+            ],
+            "explicit delegates must come first in original order, followed by autoloaded delegates sorted by (tier, priority, id)"
+        );
     }
 }

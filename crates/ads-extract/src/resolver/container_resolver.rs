@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ads_reveal::{
     DetectorCatalog, KeyLookup, LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome,
-    ResolvedContextMeta,
+    ResolvedContextMeta, SpanVerifyStatus,
 };
 use ads_types::LocatorSegment;
 use bzip2_rs::DecoderReader as Bzip2DecoderReader;
@@ -173,14 +173,52 @@ fn try_delegates_archive_entry(
     entry_path: &str,
     ctx: &ExtractContext<'_>,
 ) -> Option<Result<Arc<dyn RandomAccessSource>, ExtractError>> {
+    let mut last_err = None;
     for delegate in delegates {
         match delegate.resolve_archive_entry(source, name_hint, entry_path, ctx) {
             Ok(Some(child)) => return Some(Ok(child)),
             Ok(None) => {}
-            Err(err) => return Some(Err(err)),
+            Err(err @ (ExtractError::Cancelled | ExtractError::Quota(_))) => {
+                return Some(Err(err));
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
         }
     }
-    None
+    last_err.map(Err)
+}
+
+fn resolve_pdf_embedded_file_with_fallback(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    entry_path: &str,
+    ctx: &ExtractContext<'_>,
+    delegates: &[Arc<dyn LocatorResolverDelegate>],
+) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
+    let mut input = ExtractInput::from_random_access(Arc::clone(source));
+    // `extract_pdf_embedded_file` acquires root admission (when `ctx.depth == 0`) and initializes
+    // `ContainerQuotaState::from_context(ctx)` itself, so callers must NOT hold an outer admission
+    // permit when invoking this helper.
+    let builtin_err = match extract_pdf_embedded_file(&mut input, ctx, entry_path) {
+        Ok(Some(data)) => return Ok(child_data_to_source(data)),
+        Err(PdfFail::Hard(ExtractError::Cancelled)) => return Err(ExtractError::Cancelled),
+        Err(PdfFail::Hard(ExtractError::Quota(e))) => return Err(ExtractError::Quota(e)),
+        Ok(None) => ExtractError::Corrupt(format!("PDF embedded file not found: {entry_path}")),
+        Err(PdfFail::Escalate(r)) => ExtractError::Corrupt(format!("PDF error: {r:?}")),
+        Err(PdfFail::Hard(e)) => e,
+    };
+
+    if !delegates.is_empty() {
+        let _admission_permit = acquire_root_admission_if_needed(ctx)?;
+        let _quota = ContainerQuotaState::from_context(ctx)?;
+        if let Some(delegated) =
+            try_delegates_archive_entry(delegates, source, name_hint, entry_path, ctx)
+        {
+            return delegated;
+        }
+    }
+    Err(builtin_err)
 }
 
 fn advance_to_child_entry(
@@ -264,37 +302,10 @@ fn resolve_archive_entry_step(
         Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
 
-    let child_source = if head.starts_with(b"%PDF-") {
-        let delegated = {
-            let _admission_permit = match acquire_root_admission_if_needed(ctx) {
-                Ok(p) => p,
-                Err(e) => return ResolveOutcome::IoError(e.to_string()),
-            };
-            if let Err(e) = ContainerQuotaState::from_context(ctx) {
-                return ResolveOutcome::IoError(e.to_string());
-            }
-            try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
-        };
-        if let Some(delegated) = delegated {
-            delegated
-        } else {
-            let mut input = ExtractInput::from_random_access(Arc::clone(source));
-            // `extract_pdf_embedded_file` acquires root admission (when `ctx.depth == 0`) and initializes
-            // `ContainerQuotaState::from_context(ctx)` itself, so the delegate permit above is dropped
-            // before fallback to avoid double admission permits.
-            match extract_pdf_embedded_file(&mut input, ctx, entry_path) {
-                Ok(Some(data)) => Ok(child_data_to_source(data)),
-                Ok(None) => Err(ExtractError::Corrupt(format!(
-                    "PDF embedded file not found: {entry_path}"
-                ))),
-                Err(PdfFail::Escalate(r)) => {
-                    Err(ExtractError::Corrupt(format!("PDF error: {r:?}")))
-                }
-                Err(PdfFail::Hard(e)) => Err(e),
-            }
-        }
+    let child_source = if head.starts_with(b"%PDF-") && crate::has_safe_pdf_header(&head) {
+        resolve_pdf_embedded_file_with_fallback(source, name_hint, entry_path, ctx, env.delegates)
     } else {
-        let _admission_permit = match acquire_root_admission_if_needed(ctx) {
+        let admission_permit = match acquire_root_admission_if_needed(ctx) {
             Ok(p) => p,
             Err(e) => return ResolveOutcome::IoError(e.to_string()),
         };
@@ -349,6 +360,19 @@ fn resolve_archive_entry_step(
             extract_mbox_message_by_name(&**source, entry_path, &quota, ctx)
         } else if is_eml_magic(&head) || ext_lower(name_hint).as_deref() == Some("eml") {
             extract_eml_part_by_name(&**source, entry_path, &quota, ctx)
+        } else if crate::has_safe_pdf_header_with_hints(
+            &head,
+            ext_lower(name_hint).as_deref(),
+            ctx.mime_hint.as_deref(),
+        ) {
+            drop(admission_permit);
+            resolve_pdf_embedded_file_with_fallback(
+                source,
+                name_hint,
+                entry_path,
+                ctx,
+                env.delegates,
+            )
         } else if let Some(delegated) =
             try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
         {
@@ -943,7 +967,7 @@ fn resolve_leaf_segments(
                     base_segments,
                     utf8_span,
                     false,
-                    archive_path,
+                    archive_path.as_deref(),
                     ctx,
                     env,
                 )
@@ -975,7 +999,7 @@ fn resolve_leaf_segments(
                     base_segments,
                     effective_range,
                     false,
-                    archive_path,
+                    archive_path.as_deref(),
                     ctx,
                     env,
                 )
@@ -1009,7 +1033,7 @@ fn resolve_leaf_segments(
             base_segments,
             utf8_span.or(Some((*start, *end))),
             true,
-            archive_path,
+            archive_path.as_deref(),
             ctx,
             env,
         )
@@ -1048,7 +1072,7 @@ fn resolve_leaf_segments(
                     base_segments,
                     utf8_span,
                     true,
-                    archive_path.clone(),
+                    archive_path.as_deref(),
                     ctx,
                     env,
                 )
@@ -1108,7 +1132,7 @@ fn resolve_leaf_segments(
             base_segments,
             utf8_span.or(*byte_range),
             true,
-            archive_path,
+            archive_path.as_deref(),
             ctx,
             env,
         )
@@ -1119,7 +1143,7 @@ fn resolve_leaf_segments(
             base_segments,
             utf8_span,
             true,
-            archive_path,
+            archive_path.as_deref(),
             ctx,
             env,
         )
@@ -1156,11 +1180,13 @@ fn resolve_leaf_segments(
 }
 
 fn source_has_pdf_magic(source: &dyn RandomAccessSource) -> bool {
-    if source.len() < 5 {
+    let head_len = usize::try_from(source.len().min(PROBE_HEAD_MAX_BYTES as u64))
+        .unwrap_or(PROBE_HEAD_MAX_BYTES);
+    if head_len < 5 {
         return false;
     }
-    let mut head = [0u8; 5];
-    source.read_exact_at(0, &mut head).is_ok() && &head == b"%PDF-"
+    let mut head = vec![0u8; head_len];
+    source.read_exact_at(0, &mut head).is_ok() && crate::has_safe_pdf_header(&head)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1170,20 +1196,22 @@ fn try_resolve_leaf_via_delegates(
     segments: &[LocatorSegment],
     byte_range: Option<(u64, u64)>,
     is_cell: bool,
-    archive_path: Option<String>,
+    archive_path: Option<&str>,
     ctx: &ExtractContext<'_>,
     env: ResolveEnv<'_>,
 ) -> Option<ResolveOutcome> {
     let hint = name_hint.unwrap_or("");
+    let mut first_resolved_fallback: Option<ResolveOutcome> = None;
+    let mut last_err: Option<String> = None;
     for delegate in env.delegates {
         let mut src_handle = Arc::clone(source);
         match delegate.resolve_locator_text_leaf(&mut src_handle, hint, segments, ctx) {
             Ok(Some(ResolvedPluginLeafText { text, mut metadata })) => {
                 if metadata.archive_path.is_none() {
-                    metadata.archive_path = archive_path;
+                    metadata.archive_path = archive_path.map(str::to_owned);
                 }
                 enrich_leaf_meta_from_segments(&mut metadata, segments);
-                return Some(verify_leaf_text_with_optional_range(
+                let outcome = verify_leaf_text_with_optional_range(
                     &text,
                     byte_range,
                     is_cell,
@@ -1191,13 +1219,29 @@ fn try_resolve_leaf_via_delegates(
                     env.rule,
                     env.master_key,
                     metadata,
-                ));
+                );
+                if matches!(
+                    &outcome,
+                    ResolveOutcome::Resolved(span) if span.status == SpanVerifyStatus::Verified
+                ) {
+                    return Some(outcome);
+                }
+                if matches!(&outcome, ResolveOutcome::Resolved(_)) {
+                    first_resolved_fallback.get_or_insert(outcome);
+                } else if let ResolveOutcome::IoError(msg) = outcome {
+                    last_err = Some(msg);
+                }
             }
             Ok(None) => {}
-            Err(err) => return Some(ResolveOutcome::IoError(err.to_string())),
+            Err(err @ (ExtractError::Cancelled | ExtractError::Quota(_))) => {
+                return Some(ResolveOutcome::IoError(err.to_string()));
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+            }
         }
     }
-    None
+    first_resolved_fallback.or_else(|| last_err.map(ResolveOutcome::IoError))
 }
 
 fn enrich_leaf_meta_from_segments(meta: &mut ResolvedContextMeta, segments: &[LocatorSegment]) {
@@ -1714,5 +1758,188 @@ mod tests {
             other => panic!("expected Verified span via 7z delegate fallback, got: {other:?}"),
         }
         assert_eq!(delegate.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn resolve_pdf_embedded_file_with_fallback_skips_delegates_on_cancelled() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use ads_mem::{MemoryGovernor, MemoryProfile};
+        use ads_types::Locator;
+
+        struct CountingDelegate(AtomicUsize);
+        impl LocatorResolverDelegate for CountingDelegate {
+            fn delegate_name(&self) -> &'static str {
+                "must-not-run-on-cancel"
+            }
+            fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+                true
+            }
+            fn resolve_archive_entry(
+                &self,
+                _source: &Arc<dyn RandomAccessSource>,
+                _name_hint: Option<&str>,
+                _entry_path: &str,
+                _ctx: &ExtractContext<'_>,
+            ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(Arc::new(b"should-not-happen".to_vec())))
+            }
+        }
+
+        let gov = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            1,
+        ));
+        let cancelled = AtomicBool::new(true);
+        let ctx = ExtractContext::new(gov).with_cancel_flag(&cancelled);
+        let source: Arc<dyn RandomAccessSource> =
+            Arc::new(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF".to_vec());
+        let delegate = Arc::new(CountingDelegate(AtomicUsize::new(0)));
+        let delegates: Vec<Arc<dyn LocatorResolverDelegate>> =
+            vec![Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>];
+
+        let res = resolve_pdf_embedded_file_with_fallback(
+            &source,
+            Some("doc.pdf"),
+            "note.txt",
+            &ctx,
+            &delegates,
+        );
+        let err = res.err();
+        assert!(
+            matches!(err, Some(ExtractError::Cancelled)),
+            "expected ExtractError::Cancelled, got {err:?}"
+        );
+        assert_eq!(
+            delegate.0.load(Ordering::SeqCst),
+            0,
+            "delegates must NOT be called when extract_pdf_embedded_file returns Cancelled"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn offset_pdf_embedded_file_does_not_deadlock_with_single_admission_slot() {
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use ads_mask::MaskConfig;
+        use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
+        use ads_reveal::{
+            InMemoryDetectorCatalog, LedgerMasterKey, ResolveLocatorRequest, UserSigBoundary,
+            UserSignatureSpec,
+        };
+        use ads_types::{Hmac256, Locator};
+
+        struct NoneDelegate {
+            calls: AtomicUsize,
+            observed_active: AtomicUsize,
+        }
+        impl LocatorResolverDelegate for NoneDelegate {
+            fn delegate_name(&self) -> &'static str {
+                "offset-single-slot-none"
+            }
+            fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+                true
+            }
+            fn resolve_archive_entry(
+                &self,
+                _source: &Arc<dyn RandomAccessSource>,
+                _name_hint: Option<&str>,
+                _entry_path: &str,
+                ctx: &ExtractContext<'_>,
+            ) -> Result<Option<Arc<dyn RandomAccessSource>>, ExtractError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.observed_active
+                    .store(ctx.governor.admission_stats().active, Ordering::SeqCst);
+                Ok(None)
+            }
+        }
+
+        let plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 8 * 1024 * 1024,
+            pools: PoolCapacities {
+                compute_scratch: 1024 * 1024,
+                chunk_slab_arena: 2 * 1024 * 1024,
+                container_state: 4 * 1024 * 1024,
+                findings_stream: 1024 * 1024,
+            },
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 1,
+        };
+        let governor = Arc::new(MemoryGovernor::from_plan(plan));
+        let ctx = ExtractContext::new(Arc::clone(&governor));
+
+        let sig = UserSignatureSpec {
+            key: String::from("user.sig.offset"),
+            literal: String::from("SECRET"),
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact_label(),
+        };
+        let mut catalog = InMemoryDetectorCatalog::new();
+        catalog.insert_user_signature(sig.clone());
+        let key = LedgerMasterKey::from_bytes([0x45u8; 32]);
+
+        let loc = Locator::new(
+            "file:///offset_doc.pdf",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("missing.txt"),
+                },
+                LocatorSegment::FileByteRange { start: 0, end: 6 },
+            ],
+        );
+        let req = ResolveLocatorRequest::new(
+            Path::new("offset_doc.pdf"),
+            &loc,
+            &sig.key,
+            *key.key_id(),
+            Hmac256([0u8; 32]),
+        );
+
+        let delegate = Arc::new(NoneDelegate {
+            calls: AtomicUsize::new(0),
+            observed_active: AtomicUsize::new(0),
+        });
+        let delegates: Vec<Arc<dyn LocatorResolverDelegate>> =
+            vec![Arc::clone(&delegate) as Arc<dyn LocatorResolverDelegate>];
+        let env = ResolveEnv {
+            req: &req,
+            rule: CatalogRule::UserSignature(&sig),
+            master_key: &key,
+            delegates: &delegates,
+            catalog: &catalog,
+            keys: &key,
+        };
+
+        let mut offset_stub_pdf = vec![0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        offset_stub_pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF");
+        let source: Arc<dyn RandomAccessSource> = Arc::new(offset_stub_pdf);
+
+        let outcome = resolve_segments_recursive(
+            &source,
+            Some("offset_doc.pdf"),
+            &loc.segments,
+            Vec::new(),
+            &ctx,
+            env,
+        );
+        assert!(
+            matches!(outcome, ResolveOutcome::IoError(ref msg) if msg.contains("PDF error:")),
+            "expected built-in PDF error from offset-PDF branch without single-slot deadlock, got {outcome:?}"
+        );
+        assert_eq!(delegate.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(delegate.observed_active.load(Ordering::SeqCst), 1);
+        assert_eq!(governor.admission_stats().active, 0);
     }
 }

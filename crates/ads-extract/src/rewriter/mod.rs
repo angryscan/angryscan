@@ -37,7 +37,7 @@ const NON_GOAL_EXTENSIONS: &[&str] = &[
     "xml", "zip", "tar", "gz", "bz2", "zst", "tgz", "tbz2", "tzst", "pptx", "pptm", "potx", "potm",
     "xlsx", "xlsm", "xltx", "xltm", "docx", "docm", "dotx", "dotm", "csv", "tsv", "tab", "eml",
     "mbox", "rtf", "7z", "rar", "cab", "iso", "cpio", "epub", "sqlite", "sqlite3", "db", "parquet",
-    "doc", "xls", "ppt", "msg", "ole2",
+    "doc", "xls", "ppt", "msg", "ole2", "png", "tif", "tiff", "jpg", "jpeg", "bmp", "webp",
 ];
 
 #[derive(Debug, Clone, Copy, Default)]

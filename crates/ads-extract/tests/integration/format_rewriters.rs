@@ -4602,3 +4602,36 @@ fn non_goal_extensions_m3a_rejected_without_modification() {
         assert_eq!(after, content, "file .{ext} must not be modified");
     }
 }
+
+#[test]
+fn non_goal_extensions_raster_m3d_rejected_without_modification() {
+    let dir = tempdir().unwrap();
+    let catalog = build_catalog();
+    let keys = SingleKeyStore::new();
+    let dispatcher = default_mask_dispatcher();
+    let card = "4276-3800-1234-5679";
+    let h_card = value_hmac(&keys.key, &catalog, "global.payment.card", card);
+    let content = format!("prefix {card} suffix\n");
+    let start = 7u64;
+    let end = start + card.len() as u64;
+
+    let raster_exts = ["png", "PNG", "tif", "tiff", "jpg", "jpeg", "bmp", "webp"];
+    for ext in raster_exts {
+        let path = dir.path().join(format!("scan.{ext}"));
+        fs::write(&path, content.as_bytes()).unwrap();
+        let item = MaskItem::new(
+            loc(vec![LocatorSegment::FileByteRange { start, end }]),
+            "global.payment.card",
+            keys.key_id,
+            h_card,
+        );
+        let outcome =
+            dispatcher.mask_single(&path, &item, &catalog, &keys, &MaskOptions::default());
+        assert!(
+            matches!(outcome, MaskOutcome::UnsupportedLocator),
+            "expected UnsupportedLocator for raster .{ext}, got {outcome:?}"
+        );
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(after, content, "raster file .{ext} must not be modified");
+    }
+}

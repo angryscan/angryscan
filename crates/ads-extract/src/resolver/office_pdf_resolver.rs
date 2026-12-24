@@ -1281,24 +1281,31 @@ fn merge_pdf_leaf_meta(base: &mut ResolvedContextMeta, extra: ResolvedContextMet
     }
 }
 
+enum PdfDelegateSearchOutcome {
+    Verified(Box<ResolveOutcome>),
+    Abort(String),
+    Fallback {
+        first_resolved: Option<Box<ResolveOutcome>>,
+        first_empty_resolved: Option<Box<ResolveOutcome>>,
+        last_err: Option<String>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_pdf_page_via_delegates(
     source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     page: u32,
     range_opt: Option<(u64, u64)>,
+    delegate_range: Option<(u64, u64)>,
+    base_meta: &ResolvedContextMeta,
     ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
     delegates: &[Arc<dyn LocatorResolverDelegate>],
-) -> Result<Option<(String, Option<ResolvedContextMeta>)>, String> {
-    // 1. Try delegate `resolve_document_page_text`.
-    for delegate in delegates {
-        match delegate.resolve_document_page_text(source, name_hint, page, ctx) {
-            Ok(Some(text)) => return Ok(Some((text, None))),
-            Ok(None) => {}
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    // 2. Fall back to v1.2 `resolve_locator_text_leaf`.
-    let leaf_segments: Vec<ads_types::LocatorSegment> = match range_opt {
+) -> PdfDelegateSearchOutcome {
+    let leaf_segments: Vec<ads_types::LocatorSegment> = match delegate_range {
         Some((start, end)) => vec![
             ads_types::LocatorSegment::DocumentPage { page },
             ads_types::LocatorSegment::FileByteRange { start, end },
@@ -1306,15 +1313,94 @@ fn resolve_pdf_page_via_delegates(
         None => vec![ads_types::LocatorSegment::DocumentPage { page }],
     };
     let hint = name_hint.unwrap_or("");
+
+    let mut first_resolved: Option<ResolveOutcome> = None;
+    let mut first_empty_resolved: Option<ResolveOutcome> = None;
+    let mut last_err: Option<String> = None;
+
     for delegate in delegates {
-        let mut src_handle = Arc::clone(source);
-        match delegate.resolve_locator_text_leaf(&mut src_handle, hint, &leaf_segments, ctx) {
-            Ok(Some(leaf)) => return Ok(Some((leaf.text, Some(leaf.metadata)))),
-            Ok(None) => {}
-            Err(err) => return Err(err.to_string()),
+        let candidate = match delegate.resolve_document_page_text(source, name_hint, page, ctx) {
+            Ok(Some(text)) => Some((text, None)),
+            Ok(None) => {
+                let mut src_handle = Arc::clone(source);
+                match delegate.resolve_locator_text_leaf(&mut src_handle, hint, &leaf_segments, ctx)
+                {
+                    Ok(Some(leaf)) => Some((leaf.text, Some(leaf.metadata))),
+                    Ok(None) => None,
+                    Err(err @ (ExtractError::Cancelled | ExtractError::Quota(_))) => {
+                        return PdfDelegateSearchOutcome::Abort(err.to_string());
+                    }
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                        None
+                    }
+                }
+            }
+            Err(err @ (ExtractError::Cancelled | ExtractError::Quota(_))) => {
+                return PdfDelegateSearchOutcome::Abort(err.to_string());
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+                None
+            }
+        };
+
+        let Some((text, opt_meta)) = candidate else {
+            continue;
+        };
+
+        let mut delegate_meta = base_meta.clone();
+        if let Some(m) = opt_meta {
+            merge_pdf_leaf_meta(&mut delegate_meta, m);
+        }
+
+        if text.trim().is_empty() {
+            if first_empty_resolved.is_none() {
+                let outcome = verify_leaf_text_with_optional_range(
+                    &text,
+                    range_opt,
+                    false,
+                    req,
+                    rule,
+                    master_key,
+                    delegate_meta,
+                );
+                if matches!(&outcome, ResolveOutcome::Resolved(_)) {
+                    first_empty_resolved = Some(outcome);
+                } else if let ResolveOutcome::IoError(msg) = outcome {
+                    last_err = Some(msg);
+                }
+            }
+            continue;
+        }
+
+        let outcome = verify_leaf_text_with_optional_range(
+            &text,
+            range_opt,
+            false,
+            req,
+            rule,
+            master_key,
+            delegate_meta,
+        );
+        if matches!(
+            &outcome,
+            ResolveOutcome::Resolved(span) if span.status == SpanVerifyStatus::Verified
+        ) {
+            return PdfDelegateSearchOutcome::Verified(Box::new(outcome));
+        }
+        if first_resolved.is_none() && matches!(&outcome, ResolveOutcome::Resolved(_)) {
+            first_resolved = Some(outcome);
+        } else if let ResolveOutcome::IoError(msg) = outcome {
+            last_err = Some(msg);
         }
     }
-    Ok(None)
+
+    PdfDelegateSearchOutcome::Fallback {
+        first_resolved: first_resolved.map(Box::new),
+        first_empty_resolved: first_empty_resolved.map(Box::new),
+        last_err,
+    }
 }
 
 /// Resolves `PDF` `[DocumentPage { page }]` or `[DocumentPage { page }, FileByteRange { start, end }]`.
@@ -1335,7 +1421,7 @@ pub(crate) fn resolve_pdf_page_from_source(
     let mut input = ExtractInput::from_random_access(Arc::clone(source));
     let builtin_res = extract_pdf_page_text(&mut input, ctx, page);
 
-    let mut leaf_meta = ResolvedContextMeta {
+    let leaf_meta = ResolvedContextMeta {
         format: Some(String::from("pdf")),
         part_path: Some(format!("page/{page}")),
         archive_path,
@@ -1365,79 +1451,80 @@ pub(crate) fn resolve_pdf_page_from_source(
             }
             // Built-in PDF text did not verify (e.g. scan ran with PDFium-first or escalated
             // on another page); try delegates and prefer a verified delegate span.
-            if let Ok(Some((delegate_text, opt_meta))) = resolve_pdf_page_via_delegates(
+            match resolve_pdf_page_via_delegates(
                 source,
                 name_hint,
                 page,
+                range_opt,
                 delegate_range,
+                &leaf_meta,
                 ctx,
+                req,
+                rule,
+                master_key,
                 delegates,
             ) {
-                let mut delegate_meta = leaf_meta;
-                if let Some(m) = opt_meta {
-                    merge_pdf_leaf_meta(&mut delegate_meta, m);
-                }
-                let fallback = verify_leaf_text_with_optional_range(
-                    &delegate_text,
-                    range_opt,
-                    false,
-                    req,
-                    rule,
-                    master_key,
-                    delegate_meta,
-                );
-                if matches!(
-                    &fallback,
-                    ResolveOutcome::Resolved(span) if span.status == SpanVerifyStatus::Verified
-                ) {
-                    return fallback;
-                }
+                PdfDelegateSearchOutcome::Verified(outcome) => *outcome,
+                PdfDelegateSearchOutcome::Abort(err) => ResolveOutcome::IoError(err),
+                PdfDelegateSearchOutcome::Fallback { .. } => primary,
             }
-            primary
         }
         other => {
-            if matches!(other, Err(PdfFail::Hard(ExtractError::Cancelled))) {
-                return ResolveOutcome::IoError(ExtractError::Cancelled.to_string());
+            if let Err(PdfFail::Hard(err @ (ExtractError::Cancelled | ExtractError::Quota(_)))) =
+                &other
+            {
+                return ResolveOutcome::IoError(err.to_string());
             }
-            let plugin_res = match resolve_pdf_page_via_delegates(
+            match resolve_pdf_page_via_delegates(
                 source,
                 name_hint,
                 page,
+                range_opt,
                 delegate_range,
+                &leaf_meta,
                 ctx,
+                req,
+                rule,
+                master_key,
                 delegates,
             ) {
-                Ok(res) => res,
-                Err(err) => return ResolveOutcome::IoError(err),
-            };
-            if let Some((text, opt_meta)) = plugin_res {
-                if let Some(m) = opt_meta {
-                    merge_pdf_leaf_meta(&mut leaf_meta, m);
-                }
-                verify_leaf_text_with_optional_range(
-                    &text, range_opt, false, req, rule, master_key, leaf_meta,
-                )
-            } else {
-                let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
-                match other {
-                    Ok(None) => ResolveOutcome::Resolved(ResolvedLocatorSpan {
-                        matched_value: Zeroizing::new(String::new()),
-                        status: if is_ext {
-                            SpanVerifyStatus::Unverifiable
-                        } else {
-                            SpanVerifyStatus::NotAMatch
-                        },
-                        context_window: Zeroizing::new(String::new()),
-                        match_range_in_window: 0..0,
-                        leaf_window_byte_offset: 0,
-                        leaf_coordinates_non_utf8: false,
-                        metadata: leaf_meta,
-                    }),
-                    Err(PdfFail::Escalate(reason)) => ResolveOutcome::IoError(format!(
-                        "PDF unsupported in fast resolver: {reason:?}"
-                    )),
-                    Err(PdfFail::Hard(err)) => ResolveOutcome::IoError(err.to_string()),
-                    Ok(Some(_)) => unreachable!(),
+                PdfDelegateSearchOutcome::Verified(outcome) => *outcome,
+                PdfDelegateSearchOutcome::Abort(err) => ResolveOutcome::IoError(err),
+                PdfDelegateSearchOutcome::Fallback {
+                    first_resolved,
+                    first_empty_resolved,
+                    last_err,
+                } => {
+                    if let Some(fallback) = first_resolved {
+                        return *fallback;
+                    }
+                    if let Some(err) = last_err {
+                        return ResolveOutcome::IoError(err);
+                    }
+                    if let Some(empty_fallback) = first_empty_resolved {
+                        return *empty_fallback;
+                    }
+                    let is_ext = is_external_analyzer_locator(req.finding_flags, req.locator);
+                    match other {
+                        Ok(None) => ResolveOutcome::Resolved(ResolvedLocatorSpan {
+                            matched_value: Zeroizing::new(String::new()),
+                            status: if is_ext {
+                                SpanVerifyStatus::Unverifiable
+                            } else {
+                                SpanVerifyStatus::NotAMatch
+                            },
+                            context_window: Zeroizing::new(String::new()),
+                            match_range_in_window: 0..0,
+                            leaf_window_byte_offset: 0,
+                            leaf_coordinates_non_utf8: false,
+                            metadata: leaf_meta,
+                        }),
+                        Err(PdfFail::Escalate(reason)) => ResolveOutcome::IoError(format!(
+                            "PDF unsupported in fast resolver: {reason:?}"
+                        )),
+                        Err(PdfFail::Hard(err)) => ResolveOutcome::IoError(err.to_string()),
+                        Ok(Some(_)) => unreachable!(),
+                    }
                 }
             }
         }
