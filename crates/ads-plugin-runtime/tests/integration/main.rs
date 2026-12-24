@@ -3,6 +3,7 @@ mod analyzer_adapter;
 mod c_fixtures;
 mod connector_adapter;
 mod engine_adapter;
+mod lazy_extractor;
 mod native_in_process;
 mod native_out_of_process;
 mod verify_module;

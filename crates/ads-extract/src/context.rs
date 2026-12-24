@@ -187,6 +187,8 @@ pub struct ExtractContext<'a> {
     pub extension: Option<String>,
     /// Optional MIME type hint from an upstream connector or OS metadata.
     pub mime_hint: Option<String>,
+    /// Whether an OCR-capable extractor is available in the active registry for escalation.
+    pub ocr_available: bool,
     custom_cpu_thread_limiter: bool,
 }
 
@@ -207,6 +209,7 @@ impl<'a> ExtractContext<'a> {
             cpu_thread_limiter: Some(Arc::new(CpuThreadLimiter::new(max_cpu_threads))),
             extension: None,
             mime_hint: None,
+            ocr_available: false,
             custom_cpu_thread_limiter: false,
         }
     }
@@ -309,6 +312,13 @@ impl<'a> ExtractContext<'a> {
         self
     }
 
+    /// Sets whether an OCR-capable extractor is available for escalation.
+    #[must_use]
+    pub const fn with_ocr_available(mut self, available: bool) -> Self {
+        self.ocr_available = available;
+        self
+    }
+
     /// Returns the optional normalized file extension hint.
     #[must_use]
     pub fn extension(&self) -> Option<&str> {
@@ -367,6 +377,7 @@ impl<'a> ExtractContext<'a> {
             } else {
                 None
             },
+            ocr_available: self.ocr_available,
             custom_cpu_thread_limiter: self.custom_cpu_thread_limiter,
         }
     }
@@ -385,6 +396,7 @@ impl fmt::Debug for ExtractContext<'_> {
             .field("has_cpu_thread_limiter", &self.cpu_thread_limiter.is_some())
             .field("extension", &self.extension)
             .field("mime_hint", &self.mime_hint)
+            .field("ocr_available", &self.ocr_available)
             .finish_non_exhaustive()
     }
 }
@@ -473,5 +485,23 @@ mod tests {
         let nested = ctx.child_context(1);
         assert_eq!(nested.extension(), None);
         assert_eq!(nested.mime_hint(), None);
+    }
+
+    #[test]
+    fn extract_context_ocr_available_defaults_false_and_propagates_to_child() {
+        let gov = Arc::new(MemoryGovernor::from_plan(MemoryPlan::compute(
+            MemoryProfile::Balanced,
+            1024 * 1024 * 1024,
+            None,
+            8,
+        )));
+        let default_ctx = ExtractContext::new(Arc::clone(&gov));
+        assert!(!default_ctx.ocr_available);
+        assert!(!default_ctx.child_context(1).ocr_available);
+
+        let ocr_ctx = ExtractContext::new(gov).with_ocr_available(true);
+        assert!(ocr_ctx.ocr_available);
+        assert!(ocr_ctx.child_context(0).ocr_available);
+        assert!(ocr_ctx.child_context(1).ocr_available);
     }
 }

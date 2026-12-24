@@ -18,9 +18,10 @@ use crate::contracts::{
 use crate::emitter::AttemptEmitter;
 use crate::office::{
     ByteCountingReader, CanonicalTextSink, CanonicalTextStreamEmitter, FastScanConfig,
-    MAX_PARAGRAPH_BUFFER_BYTES, MAX_XML_DEPTH, OoxmlKind, emit_zip_embeddings, find_zip_entry,
-    is_supported_zip_entry, natural_entry_cmp, open_office_zip, probe_ooxml_kind,
-    resolve_xml_text_event, select_fast_scan_indices,
+    MAX_PARAGRAPH_BUFFER_BYTES, MAX_XML_DEPTH, OoxmlKind, emit_zip_embeddings,
+    emit_zip_raster_media, find_zip_entry, has_zip_raster_media, is_supported_zip_entry,
+    natural_entry_cmp, open_office_zip, probe_ooxml_kind, resolve_xml_text_event,
+    select_fast_scan_indices,
 };
 use crate::source::{ExtractInput, ProbeInfo};
 use crate::zip::{ZipArchive, ZipEntryMeta};
@@ -133,7 +134,9 @@ impl FormatExtractor for DocxExtractor {
         }
 
         if let Some(0) = remaining_budget {
-            if !embeddings.is_empty() {
+            if !embeddings.is_empty()
+                || (ctx.ocr_available && has_zip_raster_media(archive, "word/media/"))
+            {
                 estimated = true;
             }
         } else if !estimated {
@@ -145,6 +148,7 @@ impl FormatExtractor for DocxExtractor {
                 emitter,
                 Some((StructuralUnit::Entries, done_count, total_entries)),
             )?;
+            estimated |= emit_zip_raster_media(archive, "word/media/", quota, ctx, emitter)?;
         }
 
         Ok(ExtractOutcome::Completed {
@@ -252,6 +256,13 @@ impl FormatExtractor for PptxExtractor {
 
         if !estimated {
             emit_zip_embeddings(archive, "ppt/embeddings/", quota, ctx, emitter, None)?;
+        }
+        if let Some(0) = remaining_budget {
+            if ctx.ocr_available && has_zip_raster_media(archive, "ppt/media/") {
+                estimated = true;
+            }
+        } else if !estimated {
+            estimated |= emit_zip_raster_media(archive, "ppt/media/", quota, ctx, emitter)?;
         }
 
         Ok(ExtractOutcome::Completed {

@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ads_plugin::{
-    AnalyzerManifestMetadata, ConfigSchema, EngineManifestMetadata, ExtractorManifestMetadata,
-    PluginAbi, PluginError, PluginIsolation, PluginKind, PluginLocales, PluginManifest, UiWidget,
+    AnalyzerManifestMetadata, BundleError, ConfigSchema, EngineManifestMetadata,
+    ExtractorManifestMetadata, PluginAbi, PluginError, PluginIsolation, PluginKind, PluginLocales,
+    PluginManifest, UiWidget,
 };
 use semver::Version;
 
@@ -640,6 +641,11 @@ supports_reveal_resolve = true
         supports_random_access_striping: false,
         requires_random_access: true,
         supports_reveal_resolve: true,
+        supports_ocr: false,
+        lazy_init: false,
+        max_oop_workers: None,
+        frame_deadline_ms: None,
+        init_deadline_ms: None,
     };
     assert_eq!(parsed.extractor, Some(expected_meta));
 
@@ -1291,4 +1297,221 @@ fn ui_field_descriptor_serializes_to_json() {
         .expect("secret_key field");
     assert_eq!(secret["widget"], "secret");
     assert_eq!(secret["required"], true);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn manifest_validates_extractor_ocr_and_oop_metadata_and_rejects_invalid_values() {
+    let host_v1 = Version::new(1, 0, 0);
+    let schema_json: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../spec/schema/module.schema.json"))
+            .expect("module.schema.json must parse");
+    let schema_validator =
+        jsonschema::draft202012::new(&schema_json).expect("module.schema.json must compile");
+
+    let valid_ocr_toml = r#"
+id = "ads-extractor-ocr"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0, <2.0.0"
+capabilities = ["ocr", "pdf", "image"]
+isolation = "out-of-process"
+
+[extractor]
+format_name = "image"
+additional_formats = ["pdf"]
+supported_formats = ["image", "pdf"]
+extensions = ["png", "jpg", "jpeg", "tiff", "pdf"]
+mime_types = ["image/png", "image/jpeg", "image/tiff", "application/pdf"]
+priority = 200
+is_container = false
+supports_fast_scan = false
+supports_structured_records = false
+supports_random_access_striping = false
+requires_random_access = false
+supports_reveal_resolve = false
+supports_ocr = true
+lazy_init = true
+max_oop_workers = 1
+frame_deadline_ms = 30000
+init_deadline_ms = 30000
+"#;
+
+    let valid_json =
+        serde_json::to_value(toml::from_str::<toml::Value>(valid_ocr_toml).expect("valid TOML"))
+            .expect("JSON conversion");
+    assert!(
+        schema_validator.is_valid(&valid_json),
+        "valid OCR extractor manifest must satisfy module.schema.json"
+    );
+
+    let parsed = PluginManifest::from_toml_str(valid_ocr_toml, &host_v1)
+        .expect("valid OCR extractor manifest must parse");
+    let ext = parsed.extractor.expect("extractor metadata must exist");
+    assert!(ext.supports_ocr);
+    assert!(ext.lazy_init);
+    assert_eq!(ext.max_oop_workers, Some(1));
+    assert_eq!(ext.frame_deadline_ms, Some(30_000));
+    assert_eq!(ext.init_deadline_ms, Some(30_000));
+
+    let invalid_cases = [
+        (
+            "max_oop_workers = 0",
+            r#"
+id = "ads-extractor-ocr"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ocr"]
+
+[extractor]
+format_name = "image"
+max_oop_workers = 0
+"#,
+        ),
+        (
+            "max_oop_workers = 65",
+            r#"
+id = "ads-extractor-ocr"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ocr"]
+
+[extractor]
+format_name = "image"
+max_oop_workers = 65
+"#,
+        ),
+        (
+            "frame_deadline_ms = 999",
+            r#"
+id = "ads-extractor-ocr"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ocr"]
+
+[extractor]
+format_name = "image"
+frame_deadline_ms = 999
+"#,
+        ),
+        (
+            "frame_deadline_ms = 300001",
+            r#"
+id = "ads-extractor-ocr"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ocr"]
+
+[extractor]
+format_name = "image"
+frame_deadline_ms = 300001
+"#,
+        ),
+        (
+            "init_deadline_ms = 999",
+            r#"
+id = "ads-extractor-ocr"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ocr"]
+
+[extractor]
+format_name = "image"
+init_deadline_ms = 999
+"#,
+        ),
+        (
+            "init_deadline_ms = 300001",
+            r#"
+id = "ads-extractor-ocr"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ocr"]
+
+[extractor]
+format_name = "image"
+init_deadline_ms = 300001
+"#,
+        ),
+        (
+            "[extractor] with kind = analyzer",
+            r#"
+id = "ads-not-extractor"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=1.0.0"
+capabilities = ["ner"]
+
+[extractor]
+format_name = "image"
+"#,
+        ),
+    ];
+
+    for (label, toml_str) in invalid_cases {
+        let json_val = serde_json::to_value(
+            toml::from_str::<toml::Value>(toml_str).expect("invalid case must be valid TOML"),
+        )
+        .expect("JSON conversion");
+        assert!(
+            !schema_validator.is_valid(&json_val),
+            "module.schema.json must reject invalid case: {label}"
+        );
+        let err = PluginManifest::from_toml_str(toml_str, &host_v1)
+            .expect_err(&format!("PluginManifest must reject invalid case: {label}"));
+        assert!(
+            matches!(err, PluginError::InvalidManifest(_)),
+            "expected InvalidManifest for {label}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn plugin_error_bundle_preserves_typed_bundle_error_display_and_source() {
+    let bundle_err = BundleError::ArtifactDigestMismatch {
+        filename: String::from("ads-extractor-ocr.so"),
+        expected: String::from("aaaa"),
+        actual: String::from("bbbb"),
+    };
+    let plugin_err: PluginError = bundle_err.into();
+    assert!(matches!(
+        &plugin_err,
+        PluginError::Bundle(BundleError::ArtifactDigestMismatch {
+            filename,
+            expected,
+            actual,
+        }) if filename == "ads-extractor-ocr.so" && expected == "aaaa" && actual == "bbbb"
+    ));
+    let display = plugin_err.to_string();
+    assert!(
+        display.contains("ads-extractor-ocr.so")
+            && display.contains("aaaa")
+            && display.contains("bbbb"),
+        "unexpected Display output: {display}"
+    );
+    let source =
+        std::error::Error::source(&plugin_err).expect("PluginError::Bundle must expose source()");
+    assert!(source.to_string().contains("ads-extractor-ocr.so"));
 }

@@ -756,3 +756,172 @@ fn register_oop_validator_dispatches_and_trips_disabled_faulted() {
     assert!(summary.disabled_faulted);
     assert_eq!(summary.fault_count, 3);
 }
+
+#[test]
+fn oop_pool_max_oop_workers_one_spawns_at_most_one_worker_for_four_parallel_files() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 8,
+        max_oop_workers: 1,
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool = Arc::new(
+        OutOfProcessPool::new(
+            "test.extractor.single-worker",
+            PluginKind::Extractor,
+            c_fixtures::extractor_cdylib_path().to_path_buf(),
+            tmp.path().to_path_buf(),
+            b"{}".to_vec(),
+            governor,
+            cfg,
+        )
+        .expect("create single-worker pool"),
+    );
+    assert_eq!(pool.pool_size(), 1);
+    assert_eq!(pool.spawned_worker_count(), 0);
+
+    let mut handles = Vec::new();
+    for idx in 0..4 {
+        let p = Arc::clone(&pool);
+        handles.push(thread::spawn(move || {
+            let mut src = MemSource::new(format!("payload-{idx}").into_bytes());
+            let mut sink = RecordingSink::default();
+            let ctx = RuntimeExtractContext {
+                file_name: Some(String::from("sleep_then_ok")),
+                ..RuntimeExtractContext::default()
+            };
+            let out = p
+                .extract_stream(&mut src, &ctx, &mut sink, None)
+                .expect("parallel extract must succeed");
+            assert!(matches!(out, RuntimeExtractOutcome::Completed { .. }));
+            assert_eq!(sink.chunks.len(), 1);
+            assert_eq!(sink.chunks[0].0, "queue-ok");
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread join");
+    }
+    assert!(
+        pool.spawned_worker_count() <= 1,
+        "expected <= 1 spawned worker, got {}",
+        pool.spawned_worker_count()
+    );
+    assert_eq!(pool.spawned_worker_count(), 1);
+}
+
+#[test]
+fn oop_pool_configurable_deadlines_allow_over_5s_init_and_resolve_locator_text() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 2,
+        max_oop_workers: 1,
+        frame_deadline: Duration::from_secs(12),
+        init_deadline: None, // inherits frame_deadline = 12s
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool = OutOfProcessPool::new(
+        "test.extractor.long-deadline",
+        PluginKind::Extractor,
+        c_fixtures::extractor_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        br#"{"init_sleep_ms":5200}"#.to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create pool");
+    assert_eq!(pool.frame_deadline(), Duration::from_secs(12));
+    assert_eq!(pool.init_deadline(), Duration::from_secs(12));
+
+    // Init takes 5200ms (> 5000ms legacy default) and must succeed under 12s inherited init_deadline.
+    pool.warmup()
+        .expect("init > 5000ms must succeed when frame_deadline = 12s and init_deadline = None");
+
+    // ResolveLocatorText takes 5200ms (> 5000ms legacy default) and must succeed under 12s frame_deadline.
+    let mut src = MemSource::new(b"TESTFMT payload");
+    let segs = vec![LocatorSegment::JsonPath {
+        path: String::from("$.sleep:5200"),
+    }];
+    let resolved = pool
+        .resolve_locator_text(&mut src, &segs, None)
+        .expect("resolve_locator_text > 5000ms must succeed under 12s frame_deadline")
+        .expect("resolved text");
+    assert_eq!(resolved.text, "resolved-leaf");
+    assert_eq!(pool.fault_summary().fault_count, 0);
+}
+
+#[test]
+fn oop_pool_separate_init_deadline_succeeds_and_kills_on_exceed() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+
+    // 1. init_deadline > frame_deadline: Init (450ms) succeeds under init_deadline=2s even though frame_deadline=200ms,
+    //    while active RPC exceeding frame_deadline (500ms > 200ms) kills worker and increments supervisor fault count.
+    let cfg_ok_init = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        frame_deadline: Duration::from_millis(200),
+        init_deadline: Some(Duration::from_secs(2)),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool_ok_init = OutOfProcessPool::new(
+        "test.extractor.separate-init",
+        PluginKind::Extractor,
+        c_fixtures::extractor_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        br#"{"init_sleep_ms":450}"#.to_vec(),
+        Arc::clone(&governor),
+        cfg_ok_init,
+    )
+    .expect("create pool");
+    assert_eq!(pool_ok_init.frame_deadline(), Duration::from_millis(200));
+    assert_eq!(pool_ok_init.init_deadline(), Duration::from_secs(2));
+    pool_ok_init
+        .warmup()
+        .expect("init 450ms must succeed when init_deadline=2s > frame_deadline=200ms");
+
+    let mut src = MemSource::new(b"TESTFMT payload");
+    let slow_segs = vec![LocatorSegment::JsonPath {
+        path: String::from("$.sleep:500"),
+    }];
+    let err = pool_ok_init
+        .resolve_locator_text(&mut src, &slow_segs, None)
+        .expect_err("RPC exceeding frame_deadline=200ms must time out and kill worker");
+    assert!(
+        matches!(err, PluginError::Ipc(_)),
+        "expected IPC timeout error, got {err:?}"
+    );
+    assert_eq!(pool_ok_init.fault_summary().fault_count, 1);
+
+    // 2. Init exceeding init_deadline (800ms > 150ms) even when frame_deadline=2s kills worker and increments fault count.
+    let cfg_slow_init = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        frame_deadline: Duration::from_secs(2),
+        init_deadline: Some(Duration::from_millis(150)),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool_slow_init = OutOfProcessPool::new(
+        "test.extractor.init-timeout",
+        PluginKind::Extractor,
+        c_fixtures::extractor_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        br#"{"init_sleep_ms":800}"#.to_vec(),
+        governor,
+        cfg_slow_init,
+    )
+    .expect("create pool");
+    let init_err = pool_slow_init
+        .warmup()
+        .expect_err("init exceeding init_deadline=150ms must time out");
+    assert!(
+        matches!(init_err, PluginError::Ipc(_)),
+        "expected IPC timeout on init, got {init_err:?}"
+    );
+    assert_eq!(pool_slow_init.fault_summary().fault_count, 1);
+}

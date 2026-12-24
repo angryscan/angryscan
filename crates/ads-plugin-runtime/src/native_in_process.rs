@@ -29,8 +29,8 @@ use ads_plugin::{
     ADS_ERR_RESOURCE_LIMIT, ADS_ERR_UNSUPPORTED, ADS_EXPORT_DISTINCT_V1_2_STRUCT_SIZE,
     ADS_EXPORT_FINDING_V1_2_STRUCT_SIZE, ADS_EXPORT_OBJECT_V1_2_STRUCT_SIZE,
     ADS_EXPORT_SINK_V1_2_STRUCT_SIZE, ADS_EXPORTER_OPS_V1_2_STRUCT_SIZE,
-    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_COMPLETED,
-    ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
+    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE,
+    ADS_EXTRACT_OUTCOME_COMPLETED, ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
     ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
     ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE,
     ADS_LOCATOR_ARCHIVE_ENTRY, ADS_LOCATOR_DB_CELL, ADS_LOCATOR_DB_RECORD,
@@ -520,6 +520,7 @@ impl LoadedNativePlugin {
             supports_random_access_striping: raw.supports_random_access_striping != 0,
             requires_random_access: raw.requires_random_access != 0,
             supports_reveal_resolve: raw.supports_reveal_resolve != 0,
+            supports_ocr: false,
         }))
     }
 
@@ -665,7 +666,11 @@ impl LoadedNativePlugin {
                 min_ratio_check_bytes: ctx.limits.min_ratio_check_bytes,
                 max_expansion_ratio: ctx.limits.max_expansion_ratio,
                 max_cpu_threads: ctx.max_cpu_threads,
-                reserved: 0,
+                flags: if ctx.ocr_available {
+                    ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE
+                } else {
+                    0
+                },
                 file_name_utf8: fn_ptr,
                 file_name_len: fn_len,
                 extension_utf8: ext_ptr,

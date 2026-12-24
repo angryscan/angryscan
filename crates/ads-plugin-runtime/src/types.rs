@@ -33,6 +33,9 @@ pub struct RuntimeExtractorCapabilities {
     pub requires_random_access: bool,
     /// Whether on-demand Reveal (`resolve_locator_text` / `resolve_archive_entry`) is supported.
     pub supports_reveal_resolve: bool,
+    /// Whether this extractor performs optical character recognition (OCR).
+    #[serde(default)]
+    pub supports_ocr: bool,
 }
 
 /// Format detection metadata supplied to `probe`.
@@ -159,6 +162,9 @@ pub struct RuntimeExtractContext {
     pub limits: RuntimeAntiBombLimits,
     /// Maximum nested CPU threads permitted.
     pub max_cpu_threads: u32,
+    /// Whether an OCR-capable extractor is available in the active host registry.
+    #[serde(default)]
+    pub ocr_available: bool,
 }
 
 impl Default for RuntimeExtractContext {
@@ -170,6 +176,7 @@ impl Default for RuntimeExtractContext {
             read_plan: RuntimeReadPlan::Full,
             limits: RuntimeAntiBombLimits::default(),
             max_cpu_threads: 1,
+            ocr_available: false,
         }
     }
 }

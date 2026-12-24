@@ -399,6 +399,8 @@ enum {
     ADS_READ_PLAN_FAST_SCAN = 1
 };
 
+#define ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE (1u << 0)
+
 typedef struct ads_extract_context_v1_2_t {
     uint32_t struct_size;
     uint32_t read_plan_kind;
@@ -412,7 +414,7 @@ typedef struct ads_extract_context_v1_2_t {
     uint64_t min_ratio_check_bytes;
     uint64_t max_expansion_ratio;
     uint32_t max_cpu_threads;
-    uint32_t reserved;
+    uint32_t flags;
     const char* file_name_utf8;
     size_t file_name_len;
     const char* extension_utf8;

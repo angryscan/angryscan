@@ -340,15 +340,11 @@ impl RuntimeState {
 
         if summary.status.is_indexed() {
             let is_new_object = !self.completed_objects.contains_key(&summary.object_id);
-            let should_publish = if is_new_object {
-                if let Some(builder) = self.live_index.as_mut() {
-                    builder.push_object(&summary)?
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+            let should_publish = is_new_object
+                && match self.live_index.as_mut() {
+                    Some(builder) => builder.push_object(&summary)?,
+                    None => false,
+                };
             if is_new_object {
                 self.assign_row_id(&summary);
             }

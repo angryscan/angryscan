@@ -7,6 +7,7 @@ mod connector;
 mod engine;
 mod exporter;
 mod extractor;
+mod lazy_extractor;
 mod reveal;
 mod validator;
 
@@ -29,7 +30,7 @@ use ads_plugin::{
     PluginState,
 };
 use ads_sink::{ErrorKind, SkipReason, StructuralUnit};
-use ads_types::{LocatorSegment, ReadPlan};
+use ads_types::{LocatorSegment, PluginFaultSummary, ReadPlan};
 
 use crate::native_in_process::{LoadedNativePlugin, NativeExportSession};
 use crate::oop::{OutOfProcessExportSession, OutOfProcessPool};
@@ -57,6 +58,7 @@ pub use connector::{
 pub use engine::PluginEngineAdapter;
 pub use exporter::PluginExporterAdapter;
 pub use extractor::PluginExtractorAdapter;
+pub use lazy_extractor::{ExtractorLaunchMode, LazyExtractorBackend};
 pub use reveal::PluginLocatorDelegate;
 pub use validator::{
     PluginValidatorBackend, ValidatorRuntimeBackend, map_plugin_error_to_supervisor,
@@ -74,6 +76,22 @@ pub(crate) const ADS_ERR_CANCELLED_STATUS: i32 = ads_plugin::ADS_ERR_CANCELLED;
 pub trait ExtractorRuntimeBackend: Send + Sync {
     /// Returns `true` when the underlying plugin supervisor has tripped into `DisabledFaulted`.
     fn is_disabled_faulted(&self) -> bool {
+        false
+    }
+
+    /// Returns a fault summary from the underlying runtime supervisor when `DisabledFaulted`.
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        None
+    }
+
+    /// Records a host-verified application-level plugin invocation fault on the backend's
+    /// supervisor. Called strictly after the host adapter has ruled out cancellation and
+    /// host-side source/sink/child callback errors.
+    fn record_application_fault(&self, _reason: &str) {}
+
+    /// Returns `true` when host-side metadata probing should be used instead of invoking the
+    /// plugin backend's `probe()` (e.g. for lazily initialized out-of-process extractors).
+    fn uses_host_side_probe(&self) -> bool {
         false
     }
 
@@ -201,6 +219,11 @@ impl ExtractorRuntimeBackend for OutOfProcessPool {
         self.supervisor_state() == PluginState::DisabledFaulted
     }
 
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        let summary = self.fault_summary();
+        summary.disabled_faulted.then_some(summary)
+    }
+
     fn extractor_capabilities(
         &self,
         cancel: Option<&AtomicBool>,
@@ -283,6 +306,11 @@ impl ExtractorRuntimeBackend for OutOfProcessPool {
 impl ExtractorRuntimeBackend for WasmSandbox {
     fn is_disabled_faulted(&self) -> bool {
         self.supervisor_state() == PluginState::DisabledFaulted
+    }
+
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        let summary = self.fault_summary();
+        summary.disabled_faulted.then_some(summary)
     }
 
     fn extractor_capabilities(
@@ -381,6 +409,22 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
             Self::NativeInProcess(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
             Self::OutOfProcess(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
             Self::Wasm(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
+        }
+    }
+
+    fn runtime_fault_summary(&self) -> Option<PluginFaultSummary> {
+        match self {
+            Self::NativeInProcess(p) => ExtractorRuntimeBackend::runtime_fault_summary(&**p),
+            Self::OutOfProcess(p) => ExtractorRuntimeBackend::runtime_fault_summary(&**p),
+            Self::Wasm(p) => ExtractorRuntimeBackend::runtime_fault_summary(&**p),
+        }
+    }
+
+    fn uses_host_side_probe(&self) -> bool {
+        match self {
+            Self::NativeInProcess(p) => ExtractorRuntimeBackend::uses_host_side_probe(&**p),
+            Self::OutOfProcess(p) => ExtractorRuntimeBackend::uses_host_side_probe(&**p),
+            Self::Wasm(p) => ExtractorRuntimeBackend::uses_host_side_probe(&**p),
         }
     }
 
@@ -822,6 +866,7 @@ pub(crate) fn build_runtime_extract_context(ctx: &ExtractContext<'_>) -> Runtime
         read_plan,
         limits,
         max_cpu_threads: u32::try_from(ctx.max_cpu_threads).unwrap_or(1),
+        ocr_available: ctx.ocr_available,
     }
 }
 
@@ -930,5 +975,44 @@ pub(crate) const fn encode_reveal_status(status: Option<RevealExportStatus>) -> 
         Some(RevealExportStatus::KeyUnavailable) => 8,
         Some(RevealExportStatus::IoError) => 9,
         Some(RevealExportStatus::Unverifiable) => 10,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile};
+    use ads_plugin::BundleError;
+
+    fn test_governor() -> Arc<MemoryGovernor> {
+        Arc::new(MemoryGovernor::from_plan(MemoryPlan::compute(
+            MemoryProfile::Balanced,
+            256 * 1024 * 1024,
+            None,
+            4,
+        )))
+    }
+
+    #[test]
+    fn map_plugin_error_bundle_maps_to_aborted_plugin_error() {
+        let ctx = ExtractContext::new(test_governor());
+        let err = PluginError::Bundle(BundleError::ArtifactDigestMismatch {
+            filename: String::from("ads-extractor-ocr.so"),
+            expected: String::from("1111"),
+            actual: String::from("2222"),
+        });
+        assert_eq!(
+            map_plugin_error_to_extract_error(err, &ctx),
+            ExtractError::Aborted(ErrorKind::PluginError)
+        );
+    }
+
+    #[test]
+    fn build_runtime_extract_context_propagates_ocr_available() {
+        let ctx_false = ExtractContext::new(test_governor());
+        assert!(!build_runtime_extract_context(&ctx_false).ocr_available);
+
+        let ctx_true = ExtractContext::new(test_governor()).with_ocr_available(true);
+        assert!(build_runtime_extract_context(&ctx_true).ocr_available);
     }
 }

@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use tempfile::TempDir;
+use sha2::{Digest, Sha256};
 
+#[allow(clippy::struct_field_names)]
 struct CompiledFixtures {
-    _dir: TempDir,
     extractor_so: PathBuf,
     exporter_so: PathBuf,
     validator_so: PathBuf,
@@ -21,6 +22,7 @@ struct CompiledFixtures {
 }
 
 static FIXTURES: OnceLock<CompiledFixtures> = OnceLock::new();
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -31,10 +33,58 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn compile_c_cdylib(dir: &Path, name: &str, source: &str) -> PathBuf {
-    let src_path = dir.join(format!("{name}.c"));
-    std::fs::write(&src_path, source).expect("write c fixture");
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| repo_root().join("target"), PathBuf::from)
+}
 
+fn fixtures_cache_dir() -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b"\0");
+
+    if let Ok(out) = Command::new("cc").arg("--version").output() {
+        hasher.update(&out.stdout);
+        hasher.update(b"\0");
+        hasher.update(&out.stderr);
+        hasher.update(b"\0");
+    }
+
+    let header_path = repo_root().join("spec").join("c").join("ads_plugin.h");
+    let header_bytes = std::fs::read(&header_path).expect("read spec/c/ads_plugin.h");
+    hasher.update(&header_bytes);
+    hasher.update(b"\0");
+
+    for src in [
+        EXTRACTOR_C,
+        EXPORTER_C,
+        VALIDATOR_C,
+        ANALYZER_C,
+        ENGINE_V1_1_C,
+        ENGINE_V1_3_NULL_PROBE_C,
+        ENGINE_V1_3_NULL_INFO_C,
+        ENGINE_V1_3_C,
+        CONNECTOR_V1_1_C,
+        CONNECTOR_V1_4_MISSING_REQ_C,
+        CONNECTOR_V1_4_BAD_CAPS_C,
+        CONNECTOR_V1_4_FULL_C,
+    ] {
+        hasher.update((src.len() as u64).to_le_bytes());
+        hasher.update(src.as_bytes());
+    }
+
+    let digest = hasher.finalize();
+    let hash_hex = hex::encode(&digest[..16]);
+    target_dir()
+        .join("tmp")
+        .join("ads-c-fixtures")
+        .join(hash_hex)
+}
+
+fn compile_c_cdylib(cache_dir: &Path, name: &str, source: &str) -> PathBuf {
     let ext = if cfg!(target_os = "macos") {
         "dylib"
     } else if cfg!(windows) {
@@ -42,7 +92,22 @@ fn compile_c_cdylib(dir: &Path, name: &str, source: &str) -> PathBuf {
     } else {
         "so"
     };
-    let out_path = dir.join(format!("lib{name}.{ext}"));
+    let out_path = cache_dir.join(format!("lib{name}.{ext}"));
+    if out_path.is_file() {
+        return out_path;
+    }
+
+    std::fs::create_dir_all(cache_dir).expect("create c fixtures cache dir");
+
+    let unique = format!(
+        "{}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let src_path = cache_dir.join(format!("{name}.{unique}.c"));
+    let tmp_out = cache_dir.join(format!("{name}.{unique}.tmp.{ext}"));
+    std::fs::write(&src_path, source).expect("write c fixture");
+
     let include_dir = repo_root().join("spec").join("c");
 
     let mut cmd = Command::new("cc");
@@ -55,56 +120,65 @@ fn compile_c_cdylib(dir: &Path, name: &str, source: &str) -> PathBuf {
         .arg(&include_dir)
         .arg(&src_path)
         .arg("-o")
-        .arg(&out_path);
+        .arg(&tmp_out);
 
     let output = cmd.output().expect("invoke cc to compile C test plugin");
-    assert!(
-        output.status.success(),
-        "cc failed for {name}:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let _ = std::fs::remove_file(&src_path);
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_out);
+        panic!(
+            "cc failed for {name}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    match std::fs::rename(&tmp_out, &out_path) {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_out);
+            // Concurrent nextest processes may publish the same fixture first
+            // (notably on Windows where `rename` fails with `AlreadyExists`).
+            assert!(
+                out_path.is_file(),
+                "failed to publish compiled C fixture {name} to {}: {err}",
+                out_path.display()
+            );
+        }
+    }
     out_path
 }
 
 fn fixtures() -> &'static CompiledFixtures {
     FIXTURES.get_or_init(|| {
-        let dir = TempDir::new().expect("tempdir for C fixtures");
-        let extractor_so = compile_c_cdylib(dir.path(), "test_extractor_v1_2", EXTRACTOR_C);
-        let exporter_so = compile_c_cdylib(dir.path(), "test_exporter_v1_2", EXPORTER_C);
-        let validator_so = compile_c_cdylib(dir.path(), "test_validator_v1_1", VALIDATOR_C);
-        let analyzer_so = compile_c_cdylib(dir.path(), "test_analyzer_v1_1", ANALYZER_C);
-        let engine_v1_1_so = compile_c_cdylib(dir.path(), "test_engine_v1_1", ENGINE_V1_1_C);
+        let dir = fixtures_cache_dir();
+        let extractor_so = compile_c_cdylib(&dir, "test_extractor_v1_2", EXTRACTOR_C);
+        let exporter_so = compile_c_cdylib(&dir, "test_exporter_v1_2", EXPORTER_C);
+        let validator_so = compile_c_cdylib(&dir, "test_validator_v1_1", VALIDATOR_C);
+        let analyzer_so = compile_c_cdylib(&dir, "test_analyzer_v1_1", ANALYZER_C);
+        let engine_v1_1_so = compile_c_cdylib(&dir, "test_engine_v1_1", ENGINE_V1_1_C);
         let engine_v1_3_null_probe_so = compile_c_cdylib(
-            dir.path(),
+            &dir,
             "test_engine_v1_3_null_probe",
             ENGINE_V1_3_NULL_PROBE_C,
         );
-        let engine_v1_3_null_info_so = compile_c_cdylib(
-            dir.path(),
-            "test_engine_v1_3_null_info",
-            ENGINE_V1_3_NULL_INFO_C,
-        );
-        let engine_v1_3_so = compile_c_cdylib(dir.path(), "test_engine_v1_3", ENGINE_V1_3_C);
-        let connector_v1_1_so =
-            compile_c_cdylib(dir.path(), "test_connector_v1_1", CONNECTOR_V1_1_C);
+        let engine_v1_3_null_info_so =
+            compile_c_cdylib(&dir, "test_engine_v1_3_null_info", ENGINE_V1_3_NULL_INFO_C);
+        let engine_v1_3_so = compile_c_cdylib(&dir, "test_engine_v1_3", ENGINE_V1_3_C);
+        let connector_v1_1_so = compile_c_cdylib(&dir, "test_connector_v1_1", CONNECTOR_V1_1_C);
         let connector_v1_4_missing_req_so = compile_c_cdylib(
-            dir.path(),
+            &dir,
             "test_connector_v1_4_missing_req",
             CONNECTOR_V1_4_MISSING_REQ_C,
         );
         let connector_v1_4_bad_caps_so = compile_c_cdylib(
-            dir.path(),
+            &dir,
             "test_connector_v1_4_bad_caps",
             CONNECTOR_V1_4_BAD_CAPS_C,
         );
-        let connector_v1_4_full_so = compile_c_cdylib(
-            dir.path(),
-            "test_connector_v1_4_full",
-            CONNECTOR_V1_4_FULL_C,
-        );
+        let connector_v1_4_full_so =
+            compile_c_cdylib(&dir, "test_connector_v1_4_full", CONNECTOR_V1_4_FULL_C);
         CompiledFixtures {
-            _dir: dir,
             extractor_so,
             exporter_so,
             validator_so,
@@ -207,6 +281,18 @@ static void parse_marker_path(const uint8_t* cfg, size_t cfg_len, char* out, siz
     out[n] = '\0';
 }
 
+static long parse_json_long_field(const uint8_t* cfg, size_t cfg_len, const char* key) {
+    if (!cfg || cfg_len == 0 || cfg_len >= 900) return 0;
+    char buf[1024];
+    memcpy(buf, cfg, cfg_len);
+    buf[cfg_len] = '\0';
+    const char* p = strstr(buf, key);
+    if (!p) return 0;
+    p += strlen(key);
+    while (*p == ' ' || *p == ':' || *p == '\t') p++;
+    return strtol(p, NULL, 10);
+}
+
 static ads_status_t ext_init(
     const ads_host_api_v1_t* host,
     const uint8_t* cfg_json,
@@ -215,6 +301,17 @@ static ads_status_t ext_init(
 ) {
     extractor_state_t* st = (extractor_state_t*)calloc(1, sizeof(extractor_state_t));
     if (!st) return ADS_ERR_RESOURCE_LIMIT;
+
+    long init_fail = parse_json_long_field(cfg_json, cfg_len, "\"init_fail\"");
+    if (init_fail != 0) {
+        free(st);
+        return ADS_ERR_INVALID_ARGUMENT;
+    }
+
+    long init_sleep = parse_json_long_field(cfg_json, cfg_len, "\"init_sleep_ms\"");
+    if (init_sleep > 0) {
+        sleep_ms(init_sleep);
+    }
 
     if (host && host->struct_size >= ADS_HOST_API_V1_2_STRUCT_SIZE && host->module_dir_utf8 && host->module_dir_len > 0) {
         size_t n = host->module_dir_len;
@@ -336,6 +433,24 @@ static ads_status_t ext_extract_v2(
     if (name_eq(ctx, "crash")) {
         abort();
     }
+    if (ctx && ctx->extension_utf8 && ctx->extension_len == 14 &&
+        memcmp(ctx->extension_utf8, "ocr_flag_probe", 14) == 0) {
+        const char* txt = (ctx->flags & ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE)
+            ? "ocr_flag=1"
+            : "ocr_flag=0";
+        ads_status_t rc = sink->emit_chunk_v2(
+            sink->sink_ctx,
+            (const uint8_t*)txt,
+            strlen(txt),
+            0,
+            1,
+            "utf-8",
+            5,
+            NULL);
+        if (rc != ADS_OK) return rc;
+        out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
+        return ADS_OK;
+    }
     if (name_eq(ctx, "cancel_wait")) {
         for (int i = 0; i < 200; ++i) {
             if (sink->check_cancelled && sink->check_cancelled(sink->sink_ctx)) {
@@ -364,6 +479,14 @@ static ads_status_t ext_extract_v2(
     if (name_eq(ctx, "sleep_then_ok")) {
         sleep_ms(120);
         const char* txt = "queue-ok";
+        ads_status_t rc = sink->emit_chunk_v2(sink->sink_ctx, (const uint8_t*)txt, strlen(txt), 0, 1, "utf-8", 5, NULL);
+        if (rc != ADS_OK) return rc;
+        out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
+        return ADS_OK;
+    }
+    if (name_eq(ctx, "slow_ocr_400ms")) {
+        sleep_ms(400);
+        const char* txt = "ocr-slow-ok";
         ads_status_t rc = sink->emit_chunk_v2(sink->sink_ctx, (const uint8_t*)txt, strlen(txt), 0, 1, "utf-8", 5, NULL);
         if (rc != ADS_OK) return rc;
         out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
@@ -477,6 +600,19 @@ static ads_status_t ext_resolve_locator_text(
     (void)state;
     (void)host;
     (void)source;
+    if (segment_count > 0 && segments && segments[0].kind == ADS_LOCATOR_JSON_PATH
+        && segments[0].primary_utf8 && segments[0].primary_len > 8
+        && memcmp(segments[0].primary_utf8, "$.sleep:", 8) == 0) {
+        char num_buf[32];
+        size_t num_len = segments[0].primary_len - 8;
+        if (num_len >= sizeof(num_buf)) num_len = sizeof(num_buf) - 1;
+        memcpy(num_buf, segments[0].primary_utf8 + 8, num_len);
+        num_buf[num_len] = '\0';
+        long ms = strtol(num_buf, NULL, 10);
+        if (ms > 0) {
+            sleep_ms(ms);
+        }
+    }
     if (segment_count > 0 && segments && segments[0].kind == ADS_LOCATOR_JSON_PATH
         && segments[0].primary_utf8 && segments[0].primary_len == 7
         && memcmp(segments[0].primary_utf8, "$.large", 7) == 0) {

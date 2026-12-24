@@ -161,6 +161,9 @@ pub const ADS_READ_PLAN_FULL: u32 = 0;
 /// `ADS_READ_PLAN_FAST_SCAN = 1`
 pub const ADS_READ_PLAN_FAST_SCAN: u32 = 1;
 
+/// `ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE = 1 << 0`
+pub const ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE: u32 = 1 << 0;
+
 /// `ADS_EXTRACT_OUTCOME_COMPLETED = 1`
 pub const ADS_EXTRACT_OUTCOME_COMPLETED: u32 = 1;
 /// `ADS_EXTRACT_OUTCOME_SKIPPED = 2`
@@ -809,8 +812,8 @@ pub struct AdsExtractContextV1_2 {
     pub max_expansion_ratio: u64,
     /// Maximum nested CPU threads permitted.
     pub max_cpu_threads: u32,
-    /// Explicit alignment padding.
-    pub reserved: u32,
+    /// Bitflags controlling host-advertised extraction context capabilities (`ADS_EXTRACT_CTX_FLAG_*`).
+    pub flags: u32,
     /// Optional filename UTF-8 pointer.
     pub file_name_utf8: *const c_char,
     /// Byte length of `file_name_utf8`.
@@ -3275,4 +3278,21 @@ unsafe fn read_optional_cstr(ptr: *const c_char) -> Option<String> {
     // SAFETY: Caller guarantees `ptr` points to a valid NUL-terminated C string.
     let cstr = unsafe { CStr::from_ptr(ptr) };
     Some(cstr.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_context_v1_2_flags_layout_and_constant() {
+        assert_eq!(ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE, 1 << 0);
+        assert_eq!(offset_of!(AdsExtractContextV1_2, struct_size), 0);
+        assert_eq!(offset_of!(AdsExtractContextV1_2, flags), 76);
+        assert_eq!(offset_of!(AdsExtractContextV1_2, file_name_utf8), 80);
+        assert_eq!(
+            ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE as usize,
+            size_of::<AdsExtractContextV1_2>()
+        );
+    }
 }

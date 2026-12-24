@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 
 use tempfile::TempDir;
 
+#[allow(clippy::struct_field_names)]
 struct CompiledWasmFixtures {
-    _dir: TempDir,
     extractor_component: Vec<u8>,
     validator_component: Vec<u8>,
     analyzer_component: Vec<u8>,
@@ -103,7 +103,6 @@ fn wasm_fixtures() -> &'static CompiledWasmFixtures {
             ANALYZER_WASM_RS,
         );
         CompiledWasmFixtures {
-            _dir: dir,
             extractor_component,
             validator_component,
             analyzer_component,

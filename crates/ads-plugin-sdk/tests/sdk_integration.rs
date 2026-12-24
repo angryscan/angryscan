@@ -2968,7 +2968,7 @@ fn v12_extractor_works_with_v12_and_v11_hosts() {
         min_ratio_check_bytes: 1024,
         max_expansion_ratio: 100,
         max_cpu_threads: 1,
-        reserved: 0,
+        flags: 0,
         file_name_utf8: ptr::null(),
         file_name_len: 0,
         extension_utf8: ptr::null(),
@@ -3438,7 +3438,7 @@ fn v12_extractor_rejects_unknown_read_plan_kind() {
         min_ratio_check_bytes: 512,
         max_expansion_ratio: 100,
         max_cpu_threads: 1,
-        reserved: 0,
+        flags: 0,
         file_name_utf8: ptr::null(),
         file_name_len: 0,
         extension_utf8: ptr::null(),
@@ -4044,7 +4044,7 @@ fn v12_extractor_sink_dispatches_all_six_v12_callbacks_without_v11_fallback() {
         min_ratio_check_bytes: 1024,
         max_expansion_ratio: 100,
         max_cpu_threads: 1,
-        reserved: 0,
+        flags: 0,
         file_name_utf8: ptr::null(),
         file_name_len: 0,
         extension_utf8: ptr::null(),
@@ -6065,5 +6065,198 @@ fn connector_v1_4_ffi_trampolines_end_to_end_and_catch_unwind() {
     #[allow(unsafe_code)]
     unsafe {
         p_desc.shutdown.unwrap()(p_state);
+    }
+}
+
+struct OcrFlagInspectExtractor;
+
+impl NativePlugin for OcrFlagInspectExtractor {
+    fn init(_host: &HostContext<'_>, _cfg_json: &[u8]) -> SdkResult<Self> {
+        Ok(Self)
+    }
+}
+
+impl ExtractorPlugin for OcrFlagInspectExtractor {
+    fn probe(&self, _info: &ProbeInfo<'_>) -> SdkResult<ExtractorTierScore> {
+        Ok(ExtractorTierScore::supported(ProbeMatch::Magic, 100))
+    }
+
+    fn extract_stream(
+        &self,
+        _host: &HostContext<'_>,
+        _source: &mut ExtractorSource<'_>,
+        _sink: &mut ExtractorSink<'_>,
+    ) -> SdkResult<()> {
+        Ok(())
+    }
+
+    fn extract_stream_v2(
+        &self,
+        _host: &HostContext<'_>,
+        _source: &mut ExtractorSource<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut ExtractorSink<'_>,
+    ) -> SdkResult<ExtractOutcome> {
+        let text = if ctx.ocr_available {
+            "ocr=true"
+        } else {
+            "ocr=false"
+        };
+        sink.emit_chunk_v2(text, Some(0), Some("utf-8"), None)?;
+        Ok(ExtractOutcome::Completed {
+            estimated: false,
+            encoding: Some(String::from("utf-8")),
+            detected_format: None,
+        })
+    }
+}
+
+ads_plugin_sdk::export_native_plugin!(
+    entry: test_ocr_flag_extractor_entry_v1,
+    kind: extractor,
+    plugin: OcrFlagInspectExtractor,
+    id: "test.extractor.ocr-flag",
+    version: "1.2.0",
+    flags: ads_plugin_sdk::ADS_ABI_MINOR_V1_2,
+);
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn extractor_v1_2_decodes_ocr_available_flag_from_extract_context() {
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn capture_emit_chunk_v2(
+        ctx: *mut c_void,
+        utf8_ptr: *const u8,
+        utf8_len: usize,
+        _base_offset: u64,
+        _has_base_offset: u8,
+        _encoding_utf8: *const c_char,
+        _encoding_len: usize,
+        _offset_map: *const ads_plugin::AdsOffsetMapV1_2,
+    ) -> i32 {
+        let chunks = unsafe { &mut *(ctx.cast::<Vec<String>>()) };
+        let bytes = unsafe { std::slice::from_raw_parts(utf8_ptr, utf8_len) };
+        chunks.push(String::from_utf8(bytes.to_vec()).expect("utf-8"));
+        ADS_OK
+    }
+
+    let gov = governor_with_1mib_compute_scratch();
+    let host = AdsHostApi::for_kind(gov, PluginKind::Extractor);
+    let host_table = host.v1_table();
+
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let entry_st =
+        unsafe { test_ocr_flag_extractor_entry_v1(&raw const host_table, &raw mut desc) };
+    assert_eq!(entry_st, ADS_OK);
+    #[allow(unsafe_code)]
+    let AdsPluginOpsV1::Extractor(ops) =
+        // SAFETY: descriptor was populated by our own `export_native_plugin!`.
+        (unsafe { validate_plugin_descriptor_v1_2(&desc, PluginKind::Extractor) })
+            .expect("valid v1.2 extractor descriptor")
+    else {
+        panic!("expected extractor ops");
+    };
+
+    let mut state: *mut c_void = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let init_st =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    assert_eq!(init_st, ADS_OK);
+
+    let mut read_pos = 0usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let source = AdsExtractorSourceV1 {
+        struct_size: size_of::<AdsExtractorSourceV1>() as u32,
+        has_total_len: 1,
+        is_random_access: 1,
+        reserved: [0; 2],
+        source_ctx: (&raw mut read_pos).cast(),
+        total_len: 5,
+        read: Some(mock_read),
+        read_at: Some(mock_read_at),
+    };
+
+    for (flags, expected) in [
+        (0u32, "ocr=false"),
+        (
+            ads_plugin_sdk::ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE,
+            "ocr=true",
+        ),
+    ] {
+        let mut chunks: Vec<String> = Vec::new();
+        let sink = AdsExtractorSinkV1 {
+            struct_size: ADS_EXTRACTOR_SINK_V1_2_STRUCT_SIZE,
+            reserved: 0,
+            sink_ctx: (&raw mut chunks).cast(),
+            emit_chunk: Some(mock_emit_chunk),
+            push_locator: Some(mock_push_locator),
+            pop_locator: Some(mock_pop_locator),
+            open_child_stream: Some(mock_open_child_stream),
+            emit_record_batch: Some(mock_emit_record_batch),
+            escalate: Some(mock_escalate),
+            check_cancelled: Some(mock_check_cancelled),
+            emit_chunk_v2: Some(capture_emit_chunk_v2),
+            push_locator_v2: None,
+            open_child_stream_v2: None,
+            emit_record_batch_v2: None,
+            emit_progress: None,
+            skip: None,
+        };
+        let ctx = AdsExtractContextV1_2 {
+            struct_size: ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE,
+            read_plan_kind: ADS_READ_PLAN_FULL,
+            fast_scan_seed: 0,
+            fast_scan_num_windows: 0,
+            fast_scan_window_size: 0,
+            max_depth: 8,
+            current_depth: 0,
+            max_entries: 1000,
+            max_expanded_bytes: 1024 * 1024,
+            min_ratio_check_bytes: 1024,
+            max_expansion_ratio: 100,
+            max_cpu_threads: 1,
+            flags,
+            file_name_utf8: ptr::null(),
+            file_name_len: 0,
+            extension_utf8: ptr::null(),
+            extension_len: 0,
+            mime_hint_utf8: ptr::null(),
+            mime_hint_len: 0,
+        };
+        let mut outcome = AdsExtractOutcomeV1_2 {
+            struct_size: ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE,
+            kind: 0,
+            estimated: 0,
+            reserved: [0; 3],
+            skip_reason_code: 0,
+            escalate_reason_code: 0,
+            reserved2: 0,
+            encoding_utf8: ptr::null(),
+            encoding_len: 0,
+            detected_format_utf8: ptr::null(),
+            detected_format_len: 0,
+            detail_utf8: ptr::null(),
+            detail_len: 0,
+        };
+
+        #[allow(unsafe_code)]
+        let st = unsafe {
+            ops.extract_stream_v2.unwrap()(
+                state,
+                &raw const host_table,
+                &raw const source,
+                &raw const ctx,
+                &raw const sink,
+                &raw mut outcome,
+            )
+        };
+        assert_eq!(st, ADS_OK);
+        assert_eq!(chunks, vec![String::from(expected)]);
+    }
+
+    #[allow(unsafe_code)]
+    unsafe {
+        desc.shutdown.unwrap()(state);
     }
 }

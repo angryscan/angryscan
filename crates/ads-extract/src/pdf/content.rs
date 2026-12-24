@@ -1,7 +1,7 @@
 //! PDF content stream tokenizer and text extraction interpreter (`BT`/`ET`, `Tf`,
 //! `Tj`, `TJ` kerning, `'`, `"`, `Td`/`TD`/`T*`/`Tm`, `q`/`Q`, and `Do` Form `XObjects`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::archive::ContainerQuotaState;
@@ -30,11 +30,13 @@ pub(crate) struct FormXObject {
     pub(crate) resources: Option<PageResources>,
 }
 
-/// Validated fonts and Form `XObjects` available within a page or Form `XObject` scope.
+/// Validated fonts, Form `XObjects`, and Image `XObject` names available within a page
+/// or Form `XObject` scope.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PageResources {
     pub(crate) fonts: HashMap<Vec<u8>, Arc<FontDecoder>>,
     pub(crate) forms: HashMap<Vec<u8>, Arc<FormXObject>>,
+    pub(crate) image_xobjects: HashSet<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +53,7 @@ enum StreamToken<'a> {
     Operator(&'a [u8]),
     ArrayStart,
     ArrayEnd,
+    InlineImage,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +161,8 @@ pub(crate) struct ContentInterpreter {
     scratch: String,
     depth: usize,
     invocations_remaining: usize,
+    pub(crate) saw_drawn_image: bool,
+    pub(crate) saw_non_ws_text: bool,
 }
 
 impl ContentInterpreter {
@@ -184,6 +189,8 @@ impl ContentInterpreter {
             scratch: String::new(),
             depth,
             invocations_remaining,
+            saw_drawn_image: false,
+            saw_non_ws_text: false,
         }
     }
 
@@ -196,7 +203,7 @@ impl ContentInterpreter {
         ctx: &ExtractContext<'_>,
         out: &mut String,
     ) -> Result<(), PdfFail> {
-        self.feed_stream_inner(stream_bytes, resources, doc, quota, ctx, Some(out))
+        self.feed_stream_inner(stream_bytes, resources, doc, quota, ctx, Some(out), false)
     }
 
     pub(crate) fn preflight_stream(
@@ -206,10 +213,20 @@ impl ContentInterpreter {
         doc: &mut PdfDocument<'_, '_>,
         quota: &ContainerQuotaState,
         ctx: &ExtractContext<'_>,
+        check_non_ws_text: bool,
     ) -> Result<(), PdfFail> {
-        self.feed_stream_inner(stream_bytes, resources, doc, quota, ctx, None)
+        self.feed_stream_inner(
+            stream_bytes,
+            resources,
+            doc,
+            quota,
+            ctx,
+            None,
+            check_non_ws_text,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn feed_stream_inner(
         &mut self,
         stream_bytes: &[u8],
@@ -218,6 +235,7 @@ impl ContentInterpreter {
         quota: &ContainerQuotaState,
         ctx: &ExtractContext<'_>,
         mut out: Option<&mut String>,
+        check_non_ws_text: bool,
     ) -> Result<(), PdfFail> {
         ctx.check_cancelled()?;
         if self.depth > MAX_XOBJECT_DEPTH {
@@ -283,6 +301,13 @@ impl ContentInterpreter {
                         self.operands.push(operand);
                     }
                 }
+                StreamToken::InlineImage => {
+                    self.saw_drawn_image = true;
+                    if self.array_stack.is_empty() {
+                        self.operands.clear();
+                        self.array_elem_count = 0;
+                    }
+                }
                 StreamToken::Operator(op) => {
                     if self.array_stack.is_empty() {
                         execute_operator(
@@ -296,6 +321,9 @@ impl ContentInterpreter {
                             ctx,
                             self.depth,
                             &mut self.invocations_remaining,
+                            &mut self.saw_drawn_image,
+                            &mut self.saw_non_ws_text,
+                            check_non_ws_text,
                             out.as_deref_mut(),
                         )?;
                         self.operands.clear();
@@ -321,6 +349,9 @@ fn execute_operator(
     ctx: &ExtractContext<'_>,
     depth: usize,
     invocations_remaining: &mut usize,
+    saw_drawn_image: &mut bool,
+    saw_non_ws_text: &mut bool,
+    check_non_ws_text: bool,
     out: Option<&mut String>,
 ) -> Result<(), PdfFail> {
     match op {
@@ -401,15 +432,26 @@ fn execute_operator(
         }
         b"Tj" | b"'" | b"\"" => {
             check_effective_text_matrix(state)?;
-            if let Some(out) = out {
-                execute_show_string(op, operands, state, scratch, out);
-            }
+            execute_show_string(
+                op,
+                operands,
+                state,
+                scratch,
+                out,
+                saw_non_ws_text,
+                check_non_ws_text,
+            );
         }
         b"TJ" => {
             check_effective_text_matrix(state)?;
-            if let Some(out) = out {
-                execute_tj_array(operands, state, scratch, out);
-            }
+            execute_tj_array(
+                operands,
+                state,
+                scratch,
+                out,
+                saw_non_ws_text,
+                check_non_ws_text,
+            );
         }
         b"Do" => execute_do_xobject(
             operands,
@@ -420,6 +462,9 @@ fn execute_operator(
             ctx,
             depth,
             invocations_remaining,
+            saw_drawn_image,
+            saw_non_ws_text,
+            check_non_ws_text,
             out,
         )?,
         _ => {}
@@ -530,7 +575,9 @@ fn execute_show_string(
     operands: &[ContentOperand],
     state: &mut ContentExecState,
     scratch: &mut String,
-    out: &mut String,
+    mut out: Option<&mut String>,
+    saw_non_ws_text: &mut bool,
+    check_non_ws_text: bool,
 ) {
     if op == b"\""
         && operands.len() >= 3
@@ -545,13 +592,23 @@ fn execute_show_string(
         state.line_y -= state.gs.leading * state.tm.d;
         state.cur_x = state.line_x;
         state.cur_y = state.line_y;
-        push_newline_if_needed(out);
+        if let Some(out_ref) = out.as_deref_mut() {
+            push_newline_if_needed(out_ref);
+        }
+        if out.is_none() && (!check_non_ws_text || *saw_non_ws_text) {
+            return;
+        }
         if let Some(ContentOperand::String(raw)) = operands.last() {
             scratch.clear();
             if let Some(measure) = decode_with_font(state.gs.font.as_deref(), raw, scratch) {
                 let emitted = !scratch.is_empty();
                 if emitted {
-                    out.push_str(scratch);
+                    if !*saw_non_ws_text && scratch.chars().any(|c| !c.is_whitespace()) {
+                        *saw_non_ws_text = true;
+                    }
+                    if let Some(out_ref) = out.as_deref_mut() {
+                        out_ref.push_str(scratch);
+                    }
                 }
                 state.cur_x += compute_advance_user(&state.gs, state.tm.a, measure);
                 if emitted {
@@ -560,12 +617,20 @@ fn execute_show_string(
             }
         }
     } else if let Some(ContentOperand::String(raw)) = operands.last() {
+        if out.is_none() && (!check_non_ws_text || *saw_non_ws_text) {
+            return;
+        }
         scratch.clear();
         if let Some(measure) = decode_with_font(state.gs.font.as_deref(), raw, scratch) {
             let emitted = !scratch.is_empty();
             if emitted {
-                apply_position_separator(out, state, scratch);
-                out.push_str(scratch);
+                if !*saw_non_ws_text && scratch.chars().any(|c| !c.is_whitespace()) {
+                    *saw_non_ws_text = true;
+                }
+                if let Some(out_ref) = out {
+                    apply_position_separator(out_ref, state, scratch);
+                    out_ref.push_str(scratch);
+                }
             }
             state.cur_x += compute_advance_user(&state.gs, state.tm.a, measure);
             if emitted {
@@ -585,38 +650,53 @@ fn execute_do_xobject(
     ctx: &ExtractContext<'_>,
     depth: usize,
     invocations_remaining: &mut usize,
+    saw_drawn_image: &mut bool,
+    saw_non_ws_text: &mut bool,
+    check_non_ws_text: bool,
     mut out: Option<&mut String>,
 ) -> Result<(), PdfFail> {
-    if let Some(ContentOperand::Name(xobj_key)) = operands.last()
-        && let Some(form) = resources.forms.get(xobj_key).cloned()
-    {
-        if depth >= MAX_XOBJECT_DEPTH {
-            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
-                String::from("Form XObject depth exceeded"),
-            )));
-        }
-        if *invocations_remaining == 0 {
-            return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
-                String::from("Form XObject invocation limit exceeded"),
-            )));
-        }
-        *invocations_remaining -= 1;
+    if let Some(ContentOperand::Name(xobj_key)) = operands.last() {
+        if resources.image_xobjects.contains(xobj_key) {
+            *saw_drawn_image = true;
+        } else if let Some(form) = resources.forms.get(xobj_key).cloned() {
+            if depth >= MAX_XOBJECT_DEPTH {
+                return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+                    String::from("Form XObject depth exceeded"),
+                )));
+            }
+            if *invocations_remaining == 0 {
+                return Err(PdfFail::Escalate(EscalateReason::CorruptStructure(
+                    String::from("Form XObject invocation limit exceeded"),
+                )));
+            }
+            *invocations_remaining -= 1;
 
-        if let Some(out_ref) = out.as_deref_mut() {
-            push_newline_if_needed(out_ref);
+            if let Some(out_ref) = out.as_deref_mut() {
+                push_newline_if_needed(out_ref);
+            }
+            let form_bytes = doc.decode_stream_bytes(&form.dict, form.data_offset, quota, ctx)?;
+            let form_matrix = parse_form_matrix(&form.dict, doc, quota, ctx)?;
+            let nested_ctm = form_matrix.mul(state.gs.ctm);
+            let form_res = form.resources.as_ref().unwrap_or(resources);
+            let mut nested = ContentInterpreter::with_depth_invocations_and_ctm(
+                depth + 1,
+                *invocations_remaining,
+                nested_ctm,
+            );
+            nested.feed_stream_inner(
+                &form_bytes,
+                form_res,
+                doc,
+                quota,
+                ctx,
+                out,
+                check_non_ws_text && !*saw_non_ws_text,
+            )?;
+            *invocations_remaining = nested.invocations_remaining;
+            *saw_drawn_image |= nested.saw_drawn_image;
+            *saw_non_ws_text |= nested.saw_non_ws_text;
+            state.last_emitted_pos = None;
         }
-        let form_bytes = doc.decode_stream_bytes(&form.dict, form.data_offset, quota, ctx)?;
-        let form_matrix = parse_form_matrix(&form.dict, doc, quota, ctx)?;
-        let nested_ctm = form_matrix.mul(state.gs.ctm);
-        let form_res = form.resources.as_ref().unwrap_or(resources);
-        let mut nested = ContentInterpreter::with_depth_invocations_and_ctm(
-            depth + 1,
-            *invocations_remaining,
-            nested_ctm,
-        );
-        nested.feed_stream_inner(&form_bytes, form_res, doc, quota, ctx, out)?;
-        *invocations_remaining = nested.invocations_remaining;
-        state.last_emitted_pos = None;
     }
     Ok(())
 }
@@ -659,8 +739,13 @@ fn execute_tj_array(
     operands: &[ContentOperand],
     state: &mut ContentExecState,
     scratch: &mut String,
-    out: &mut String,
+    mut out: Option<&mut String>,
+    saw_non_ws_text: &mut bool,
+    check_non_ws_text: bool,
 ) {
+    if out.is_none() && (!check_non_ws_text || *saw_non_ws_text) {
+        return;
+    }
     let Some(ContentOperand::Array(items)) = operands.last() else {
         return;
     };
@@ -668,12 +753,20 @@ fn execute_tj_array(
     for item in items {
         match item {
             ContentOperand::String(raw) => {
+                if out.is_none() && (!check_non_ws_text || *saw_non_ws_text) {
+                    break;
+                }
                 scratch.clear();
                 if let Some(measure) = decode_with_font(state.gs.font.as_deref(), raw, scratch) {
                     let emitted = !scratch.is_empty();
                     if emitted {
-                        apply_position_separator(out, state, scratch);
-                        out.push_str(scratch);
+                        if !*saw_non_ws_text && scratch.chars().any(|c| !c.is_whitespace()) {
+                            *saw_non_ws_text = true;
+                        }
+                        if let Some(out_ref) = out.as_deref_mut() {
+                            apply_position_separator(out_ref, state, scratch);
+                            out_ref.push_str(scratch);
+                        }
                     }
                     state.cur_x += compute_advance_user(&state.gs, state.tm.a, measure);
                     if emitted {
@@ -813,7 +906,7 @@ fn next_content_token<'a>(
                 }
                 if word == b"BI" {
                     skip_inline_image(data, pos, ctx)?;
-                    continue;
+                    return Ok(Some(StreamToken::InlineImage));
                 }
                 if let Ok(s) = std::str::from_utf8(word)
                     && let Ok(num) = s.parse::<f64>()

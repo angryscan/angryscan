@@ -393,7 +393,7 @@ pub struct WasmSandbox {
     governor: Arc<MemoryGovernor>,
     config: WasmSandboxConfig,
     cfg_json: Mutex<Option<String>>,
-    supervisor: Mutex<PluginSupervisor>,
+    supervisor: Arc<Mutex<PluginSupervisor>>,
     _ticker: EpochTicker,
 }
 
@@ -424,6 +424,25 @@ impl WasmSandbox {
         )
     }
 
+    /// Compiles a verified installed WASM component into a [`WasmSandbox`] sharing an
+    /// external [`PluginSupervisor`] (eliminating supervisor split-brain).
+    pub fn from_verified_with_supervisor(
+        verified: &VerifiedInstalledModule,
+        governor: Arc<MemoryGovernor>,
+        config: WasmSandboxConfig,
+        supervisor: Arc<Mutex<PluginSupervisor>>,
+    ) -> Result<Self, PluginError> {
+        let bytes = std::fs::read(&verified.artifact_path)?;
+        Self::from_bytes_with_supervisor(
+            verified.module.id.clone(),
+            verified.module.kind,
+            &bytes,
+            governor,
+            config,
+            supervisor,
+        )
+    }
+
     /// Compiles raw WASM component bytes (`ads:plugin@1.2.0`) into a [`WasmSandbox`].
     pub fn from_bytes(
         plugin_id: impl Into<String>,
@@ -431,6 +450,33 @@ impl WasmSandbox {
         wasm_bytes: &[u8],
         governor: Arc<MemoryGovernor>,
         config: WasmSandboxConfig,
+    ) -> Result<Self, PluginError> {
+        let plugin_id_str = plugin_id.into();
+        let supervisor = Arc::new(Mutex::new(PluginSupervisor::new(
+            plugin_id_str.clone(),
+            kind,
+            Arc::clone(&governor),
+            config.max_consecutive_faults,
+        )));
+        Self::from_bytes_with_supervisor(
+            plugin_id_str,
+            kind,
+            wasm_bytes,
+            governor,
+            config,
+            supervisor,
+        )
+    }
+
+    /// Compiles raw WASM component bytes (`ads:plugin@1.2.0`) into a [`WasmSandbox`]
+    /// sharing an external [`PluginSupervisor`].
+    pub fn from_bytes_with_supervisor(
+        plugin_id: impl Into<String>,
+        kind: PluginKind,
+        wasm_bytes: &[u8],
+        governor: Arc<MemoryGovernor>,
+        config: WasmSandboxConfig,
+        supervisor: Arc<Mutex<PluginSupervisor>>,
     ) -> Result<Self, PluginError> {
         let mut wt_cfg = Config::new();
         wt_cfg.wasm_component_model(true);
@@ -447,12 +493,6 @@ impl WasmSandbox {
         })?;
         let ticker = EpochTicker::start(engine.clone(), config.epoch_tick_interval)?;
         let plugin_id_str = plugin_id.into();
-        let supervisor = PluginSupervisor::new(
-            plugin_id_str.clone(),
-            kind,
-            Arc::clone(&governor),
-            config.max_consecutive_faults,
-        );
         Ok(Self {
             plugin_id: plugin_id_str,
             kind,
@@ -462,7 +502,7 @@ impl WasmSandbox {
             governor,
             config,
             cfg_json: Mutex::new(None),
-            supervisor: Mutex::new(supervisor),
+            supervisor,
             _ticker: ticker,
         })
     }
@@ -513,6 +553,7 @@ impl WasmSandbox {
                 supports_random_access_striping: caps.supports_random_access_striping,
                 requires_random_access: caps.requires_random_access,
                 supports_reveal_resolve: caps.supports_reveal_resolve,
+                supports_ocr: false,
             })
         });
         self.finish_supervised(res, sig)
@@ -1006,10 +1047,13 @@ impl WasmSandbox {
             }
             Err(WasmCallError::Fault(err)) => {
                 if !cancel.is_some_and(CancelSignal::is_cancelled) {
-                    self.supervisor
+                    let mut sup = self
+                        .supervisor
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .record_fault(err.to_string());
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if sup.state() != PluginState::DisabledFaulted {
+                        sup.record_fault(err.to_string());
+                    }
                 }
                 Err(err)
             }

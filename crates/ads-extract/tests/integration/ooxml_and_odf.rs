@@ -3025,3 +3025,498 @@ fn headerless_xlsx_and_ods_emit_row1_with_empty_name_and_preserve_explicit_heade
     assert_eq!(ods_sink.records[1][0].name, "");
     assert_eq!(ods_sink.records[1][1].name, "");
 }
+
+#[test]
+fn office_raster_media_gating_magic_filtering_safety_cap_and_fast_scan_across_all_six_formats() {
+    type OdfRasterCase<'a> = (&'a str, &'a [u8], &'a [u8], &'a dyn FormatExtractor);
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-payload";
+    let jpg_bytes = b"\xFF\xD8\xFF\xE0fake-jpg";
+    let tiff_bytes = b"II*\0\x08\x00\x00\x00fake-tiff";
+    let mut bmp_bytes = vec![0u8; 24];
+    bmp_bytes[0..2].copy_from_slice(b"BM");
+    bmp_bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+    let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPfake-webp";
+    let svm_bytes = b"VCLMTF\x00\x01\x02\x03not-a-raster-image-at-all";
+
+    let gov = default_governor();
+    let ctx_off = ExtractContext::new(Arc::clone(&gov)).with_ocr_available(false);
+    let ctx_on = ExtractContext::new(Arc::clone(&gov)).with_ocr_available(true);
+
+    // 1. DOCX: filtering (.png/.jpg/.tiff/.bmp/.webp allowed; .svg/.wmf/unsafe ../ skipped),
+    //    ocr_available gating, total_entries structural integrity, and FastScan budget == 0.
+    let docx_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>DocxText</w:t></w:r></w:p></w:body>
+</w:document>"#;
+    let docx_bytes = build_zip(&[
+        ZipEntrySpec {
+            name: "word/document.xml",
+            data: docx_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/media/img1.png",
+            data: png_bytes,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/media/img2.JPG",
+            data: jpg_bytes,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/media/img3.tiff",
+            data: tiff_bytes,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/media/img4.bmp",
+            data: &bmp_bytes,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/media/img5.webp",
+            data: webp_bytes,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/media/vector.svg",
+            data: b"<svg/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/media/meta.wmf",
+            data: b"wmf-data",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/media/../evil.png",
+            data: png_bytes,
+            method: 8,
+        },
+    ]);
+
+    let docx_ext = DocxExtractor::new();
+    {
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = docx_ext
+            .extract(
+                &mut ExtractInput::from_slice(&docx_bytes),
+                &ctx_off,
+                &mut emitter,
+            )
+            .expect("docx ocr off");
+        assert!(matches!(
+            out,
+            ExtractOutcome::Completed {
+                estimated: false,
+                ..
+            }
+        ));
+        assert!(
+            sink.child_streams.is_empty(),
+            "no raster emitted when ocr_available = false"
+        );
+    }
+    {
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = docx_ext
+            .extract(
+                &mut ExtractInput::from_slice(&docx_bytes),
+                &ctx_on,
+                &mut emitter,
+            )
+            .expect("docx ocr on");
+        assert!(matches!(
+            out,
+            ExtractOutcome::Completed {
+                estimated: false,
+                ..
+            }
+        ));
+        let emitted_paths: Vec<&str> = sink.child_streams.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(
+            emitted_paths,
+            vec![
+                "word/media/img1.png",
+                "word/media/img2.JPG",
+                "word/media/img3.tiff",
+                "word/media/img4.bmp",
+                "word/media/img5.webp",
+            ]
+        );
+        // Verify DocxExtractor structural total_entries is not exceeded by raster media progress events.
+        for (_, structural) in &sink.progress {
+            if let Some((unit, cur, total)) = structural {
+                assert_eq!(*unit, StructuralUnit::Entries);
+                assert_eq!(*total, Some(1));
+                assert!(*cur <= 1);
+            }
+        }
+    }
+    // DOCX FastScan with budget exhausted exactly on word/document.xml -> skips raster & sets estimated = true
+    {
+        let exact_budget = u64::try_from(docx_xml.len()).unwrap();
+        let ctx_fast = ExtractContext::new(Arc::clone(&gov))
+            .with_ocr_available(true)
+            .with_read_plan(ReadPlan::FastScan {
+                window_size: exact_budget,
+                num_windows: 1,
+                seed: 1,
+            });
+        let mut sink = CapturingSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let out = docx_ext
+            .extract(
+                &mut ExtractInput::from_slice(&docx_bytes),
+                &ctx_fast,
+                &mut emitter,
+            )
+            .expect("docx fast scan");
+        assert!(
+            matches!(
+                out,
+                ExtractOutcome::Completed {
+                    estimated: true,
+                    ..
+                }
+            ),
+            "exhausted budget with pending raster media must set estimated = true, got {out:?}"
+        );
+        assert_eq!(sink.child_streams.len(), 0);
+    }
+
+    // 2. XLSX: xl/media/*
+    let xlsx_bytes = build_zip(&[
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet1.xml",
+            data: br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c></row></sheetData></worksheet>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/media/chart.png",
+            data: png_bytes,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/media/logo.svg",
+            data: b"<svg/>",
+            method: 8,
+        },
+    ]);
+    let xlsx_ext = XlsxExtractor::new();
+    {
+        let mut sink_off = CapturingSink::default();
+        let mut em_off = AttemptEmitter::new(&mut sink_off, None);
+        xlsx_ext
+            .extract(
+                &mut ExtractInput::from_slice(&xlsx_bytes),
+                &ctx_off,
+                &mut em_off,
+            )
+            .unwrap();
+        assert_eq!(sink_off.child_streams.len(), 0);
+
+        let mut sink_on = CapturingSink::default();
+        let mut em_on = AttemptEmitter::new(&mut sink_on, None);
+        xlsx_ext
+            .extract(
+                &mut ExtractInput::from_slice(&xlsx_bytes),
+                &ctx_on,
+                &mut em_on,
+            )
+            .unwrap();
+        assert_eq!(
+            sink_on
+                .child_streams
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["xl/media/chart.png"]
+        );
+    }
+
+    // 3. PPTX: ppt/media/*
+    let pptx_bytes = build_zip(&[
+        ZipEntrySpec {
+            name: "ppt/presentation.xml",
+            data: b"<p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "ppt/slides/slide1.xml",
+            data: b"<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide1</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "ppt/media/slide_img.jpg",
+            data: jpg_bytes,
+            method: 8,
+        },
+    ]);
+    let pptx_ext = PptxExtractor::new();
+    {
+        let mut sink_off = CapturingSink::default();
+        let mut em_off = AttemptEmitter::new(&mut sink_off, None);
+        pptx_ext
+            .extract(
+                &mut ExtractInput::from_slice(&pptx_bytes),
+                &ctx_off,
+                &mut em_off,
+            )
+            .unwrap();
+        assert_eq!(sink_off.child_streams.len(), 0);
+
+        let mut sink_on = CapturingSink::default();
+        let mut em_on = AttemptEmitter::new(&mut sink_on, None);
+        pptx_ext
+            .extract(
+                &mut ExtractInput::from_slice(&pptx_bytes),
+                &ctx_on,
+                &mut em_on,
+            )
+            .unwrap();
+        assert_eq!(
+            sink_on
+                .child_streams
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ppt/media/slide_img.jpg"]
+        );
+    }
+
+    // 4, 5, 6. ODT, ODS, ODP: Pictures/* including extensionless PNG magic vs extensionless SVM non-raster
+    let odf_text_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:text><text:p>OdfBody</text:p></office:text></office:body>
+</office:document-content>"#;
+    let odf_sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet><table:table table:name="S1"><table:table-row><table:table-cell><text:p>Cell</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body>
+</office:document-content>"#;
+
+    let odf_cases: [OdfRasterCase<'_>; 3] = [
+        (
+            "odt",
+            b"application/vnd.oasis.opendocument.text",
+            odf_text_xml,
+            &OdtExtractor::new(),
+        ),
+        (
+            "ods",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+            odf_sheet_xml,
+            &OdsExtractor::new(),
+        ),
+        (
+            "odp",
+            b"application/vnd.oasis.opendocument.presentation",
+            odf_text_xml,
+            &OdpExtractor::new(),
+        ),
+    ];
+
+    for (label, mime, content_xml, extractor) in odf_cases {
+        let zip = build_zip(&[
+            ZipEntrySpec {
+                name: "mimetype",
+                data: mime,
+                method: 0,
+            },
+            ZipEntrySpec {
+                name: "content.xml",
+                data: content_xml,
+                method: 8,
+            },
+            ZipEntrySpec {
+                name: "Pictures/pic1.png",
+                data: png_bytes,
+                method: 8,
+            },
+            ZipEntrySpec {
+                name: "Pictures/blob_no_ext",
+                data: png_bytes,
+                method: 8,
+            },
+            ZipEntrySpec {
+                name: "Pictures/svm_no_ext",
+                data: svm_bytes,
+                method: 8,
+            },
+            ZipEntrySpec {
+                name: "Pictures/vector.svg",
+                data: b"<svg/>",
+                method: 8,
+            },
+        ]);
+
+        let mut sink_off = CapturingSink::default();
+        let mut em_off = AttemptEmitter::new(&mut sink_off, None);
+        extractor
+            .extract(&mut ExtractInput::from_slice(&zip), &ctx_off, &mut em_off)
+            .unwrap();
+        assert!(
+            sink_off.child_streams.is_empty(),
+            "{label} ocr off must emit 0"
+        );
+
+        let mut sink_on = CapturingSink::default();
+        let mut em_on = AttemptEmitter::new(&mut sink_on, None);
+        extractor
+            .extract(&mut ExtractInput::from_slice(&zip), &ctx_on, &mut em_on)
+            .unwrap();
+        assert_eq!(
+            sink_on
+                .child_streams
+                .iter()
+                .map(|c| c.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Pictures/blob_no_ext", "Pictures/pic1.png"],
+            "{label} must emit valid extensionless PNG + .png and skip svm_no_ext/.svg"
+        );
+
+        // Verify extensionless PNG child stream payload is intact (18-byte magic prefix + remainder)
+        if label == "odt" {
+            struct PayloadSink {
+                payloads: Vec<(String, Vec<u8>)>,
+            }
+            impl ExtractSink for PayloadSink {
+                fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
+                    if let ExtractEvent::ChildStream {
+                        entry_path, data, ..
+                    } = event
+                    {
+                        let bytes = match data {
+                            ads_extract::ChildStreamData::Bytes(b) => b,
+                            ads_extract::ChildStreamData::RandomAccess(ra) => {
+                                let len = usize::try_from(ra.len()).unwrap();
+                                let mut buf = vec![0u8; len];
+                                ra.read_exact_at(0, &mut buf).unwrap();
+                                buf
+                            }
+                            ads_extract::ChildStreamData::Reader(mut r) => {
+                                let mut buf = Vec::new();
+                                r.read_to_end(&mut buf).unwrap();
+                                buf
+                            }
+                        };
+                        self.payloads.push((entry_path, bytes));
+                    }
+                    Ok(())
+                }
+            }
+            let mut p_sink = PayloadSink {
+                payloads: Vec::new(),
+            };
+            let mut p_em = AttemptEmitter::new(&mut p_sink, None);
+            extractor
+                .extract(&mut ExtractInput::from_slice(&zip), &ctx_on, &mut p_em)
+                .unwrap();
+            assert_eq!(p_sink.payloads.len(), 2);
+            assert_eq!(p_sink.payloads[0].0, "Pictures/blob_no_ext");
+            assert_eq!(p_sink.payloads[0].1.as_slice(), png_bytes);
+            assert_eq!(p_sink.payloads[1].0, "Pictures/pic1.png");
+            assert_eq!(p_sink.payloads[1].1.as_slice(), png_bytes);
+        }
+    }
+
+    // 7. Verify MAX_OFFICE_RASTER_MEDIA_ENTRIES = 256 cap sets estimated = true when exceeded,
+    //    and estimated = false when at or below 256 raster entries (even with trailing non-raster entries).
+    let mut at_cap_names: Vec<String> = Vec::with_capacity(256);
+    for i in 0..256 {
+        at_cap_names.push(format!("word/media/img_{i:03}.png"));
+    }
+    let mut at_cap_entries = vec![ZipEntrySpec {
+        name: "word/document.xml",
+        data: docx_xml,
+        method: 8,
+    }];
+    for name in &at_cap_names {
+        at_cap_entries.push(ZipEntrySpec {
+            name: name.as_str(),
+            data: png_bytes,
+            method: 0,
+        });
+    }
+    at_cap_entries.push(ZipEntrySpec {
+        name: "word/media/zz_vector.emf",
+        data: b"not-a-raster",
+        method: 0,
+    });
+    let at_cap_docx = build_zip(&at_cap_entries);
+    let mut at_cap_sink = CapturingSink::default();
+    let mut at_cap_em = AttemptEmitter::new(&mut at_cap_sink, None);
+    let at_cap_out = docx_ext
+        .extract(
+            &mut ExtractInput::from_slice(&at_cap_docx),
+            &ctx_on,
+            &mut at_cap_em,
+        )
+        .unwrap();
+    assert_eq!(at_cap_sink.child_streams.len(), 256);
+    assert!(
+        matches!(
+            at_cap_out,
+            ExtractOutcome::Completed {
+                estimated: false,
+                ..
+            }
+        ),
+        "exactly 256 raster entries (+ non-raster) must keep estimated = false, got {at_cap_out:?}"
+    );
+
+    let mut cap_names: Vec<String> = Vec::with_capacity(270);
+    for i in 0..270 {
+        cap_names.push(format!("word/media/img_{i:03}.png"));
+    }
+    let mut cap_entries = vec![ZipEntrySpec {
+        name: "word/document.xml",
+        data: docx_xml,
+        method: 8,
+    }];
+    for name in &cap_names {
+        cap_entries.push(ZipEntrySpec {
+            name: name.as_str(),
+            data: png_bytes,
+            method: 0,
+        });
+    }
+    let big_docx = build_zip(&cap_entries);
+    let mut cap_sink = CapturingSink::default();
+    let mut cap_em = AttemptEmitter::new(&mut cap_sink, None);
+    let cap_out = docx_ext
+        .extract(
+            &mut ExtractInput::from_slice(&big_docx),
+            &ctx_on,
+            &mut cap_em,
+        )
+        .unwrap();
+    assert_eq!(
+        cap_sink.child_streams.len(),
+        256,
+        "MAX_OFFICE_RASTER_MEDIA_ENTRIES must cap emitted raster media at 256"
+    );
+    assert!(
+        matches!(
+            cap_out,
+            ExtractOutcome::Completed {
+                estimated: true,
+                ..
+            }
+        ),
+        "exceeding MAX_OFFICE_RASTER_MEDIA_ENTRIES must report estimated = true, got {cap_out:?}"
+    );
+}

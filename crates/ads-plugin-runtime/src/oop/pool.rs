@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use ads_mem::{BufferLease, MemoryGovernor, MemoryProfile, PoolKind};
 use ads_plugin::{
-    ADS_SPAN_SIGNAL_BOOST_ONLY, DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_CONSECUTIVE_FAULTS,
-    DEFAULT_MAX_FRAME_PAYLOAD_BYTES, FrameStatus, IpcFault, PluginError, PluginKind, PluginState,
-    PluginSupervisor, ShmFrameCodec, pool_for_kind,
+    ADS_ERR_CANCELLED, ADS_SPAN_SIGNAL_BOOST_ONLY, DEFAULT_FRAME_DEADLINE_MS,
+    DEFAULT_MAX_CONSECUTIVE_FAULTS, DEFAULT_MAX_FRAME_PAYLOAD_BYTES, FrameStatus, IpcFault,
+    PluginError, PluginKind, PluginState, PluginSupervisor, ShmFrameCodec, pool_for_kind,
 };
 use ads_types::{LocatorSegment, PluginFaultSummary};
 use ads_validate::Verdict;
@@ -148,6 +148,8 @@ pub struct OutOfProcessPoolConfig {
     pub memory_profile: MemoryProfile,
     /// Active heartbeat frame deadline (default `5000 ms`).
     pub frame_deadline: Duration,
+    /// Optional worker initialization (`RpcOp::Init`) deadline. When `None`, inherits `frame_deadline`.
+    pub init_deadline: Option<Duration>,
     /// Maximum SHM frame payload size (default `4 MiB`).
     pub max_frame_payload_bytes: u32,
     /// Consecutive fault threshold before [`PluginState::DisabledFaulted`] (default `3`).
@@ -185,6 +187,7 @@ impl Default for OutOfProcessPoolConfig {
             max_oop_workers: DEFAULT_MAX_OOP_WORKERS,
             memory_profile: MemoryProfile::Balanced,
             frame_deadline: Duration::from_millis(DEFAULT_FRAME_DEADLINE_MS),
+            init_deadline: None,
             max_frame_payload_bytes: DEFAULT_MAX_FRAME_PAYLOAD_BYTES,
             max_consecutive_faults: DEFAULT_MAX_CONSECUTIVE_FAULTS,
             child_memory_limit_bytes: None,
@@ -250,15 +253,17 @@ pub struct OutOfProcessPool {
     cfg_json: Vec<u8>,
     host_binary: PathBuf,
     frame_deadline: Duration,
+    init_deadline: Duration,
     max_frame_payload_bytes: u32,
     child_memory_limit_bytes: Option<u64>,
     child_cpu_limit_secs: Option<u64>,
     pool_size: usize,
     governor: Arc<MemoryGovernor>,
-    supervisor: Mutex<PluginSupervisor>,
+    supervisor: Arc<Mutex<PluginSupervisor>>,
     slots: Mutex<PoolSlots>,
     slot_available: Condvar,
     next_call_id: AtomicU64,
+    spawned_workers: AtomicU64,
     // Dedicated spawner thread keeps Linux `PR_SET_PDEATHSIG(SIGKILL)` bound to the pool's
     // lifetime rather than ephemeral caller threads.
     spawner_tx: Mutex<Option<mpsc::Sender<SpawnJob>>>,
@@ -272,6 +277,7 @@ impl fmt::Debug for OutOfProcessPool {
             .field("kind", &self.kind)
             .field("pool_size", &self.pool_size)
             .field("frame_deadline", &self.frame_deadline)
+            .field("init_deadline", &self.init_deadline)
             .finish_non_exhaustive()
     }
 }
@@ -319,6 +325,27 @@ impl OutOfProcessPool {
         )
     }
 
+    /// Creates an out-of-process worker pool from a runtime-verified installed module,
+    /// sharing an external [`PluginSupervisor`] (eliminating supervisor split-brain).
+    pub fn from_verified_with_supervisor(
+        verified: &VerifiedInstalledModule,
+        cfg_json: Vec<u8>,
+        governor: Arc<MemoryGovernor>,
+        config: OutOfProcessPoolConfig,
+        supervisor: Arc<Mutex<PluginSupervisor>>,
+    ) -> Result<Self, PluginError> {
+        Self::new_with_supervisor(
+            verified.module.id.clone(),
+            verified.module.kind,
+            verified.artifact_path.clone(),
+            verified.module_dir.clone(),
+            cfg_json,
+            governor,
+            config,
+            supervisor,
+        )
+    }
+
     /// Creates a new out-of-process worker pool for a native `ADS_ABI_V1` library.
     pub fn new(
         plugin_id: impl Into<String>,
@@ -328,6 +355,37 @@ impl OutOfProcessPool {
         cfg_json: Vec<u8>,
         governor: Arc<MemoryGovernor>,
         config: OutOfProcessPoolConfig,
+    ) -> Result<Self, PluginError> {
+        let plugin_id_str = plugin_id.into();
+        let supervisor = Arc::new(Mutex::new(PluginSupervisor::new(
+            plugin_id_str.clone(),
+            kind,
+            Arc::clone(&governor),
+            config.max_consecutive_faults,
+        )));
+        Self::new_with_supervisor(
+            plugin_id_str,
+            kind,
+            library_path,
+            module_dir,
+            cfg_json,
+            governor,
+            config,
+            supervisor,
+        )
+    }
+
+    /// Creates a new out-of-process worker pool sharing an external [`PluginSupervisor`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_supervisor(
+        plugin_id: impl Into<String>,
+        kind: PluginKind,
+        library_path: PathBuf,
+        module_dir: PathBuf,
+        cfg_json: Vec<u8>,
+        governor: Arc<MemoryGovernor>,
+        config: OutOfProcessPoolConfig,
+        supervisor: Arc<Mutex<PluginSupervisor>>,
     ) -> Result<Self, PluginError> {
         let config = config.for_kind(kind);
         let host_binary = match config.host_binary_override {
@@ -340,12 +398,6 @@ impl OutOfProcessPool {
             config.memory_profile,
         );
         let plugin_id_str = plugin_id.into();
-        let supervisor = PluginSupervisor::new(
-            plugin_id_str.clone(),
-            kind,
-            Arc::clone(&governor),
-            config.max_consecutive_faults,
-        );
         let mut idle = VecDeque::with_capacity(pool_size);
         for _ in 0..pool_size {
             idle.push_back(None);
@@ -362,6 +414,8 @@ impl OutOfProcessPool {
             })
             .map_err(PluginError::Io)?;
 
+        let effective_init_deadline = config.init_deadline.unwrap_or(config.frame_deadline);
+
         Ok(Self {
             plugin_id: plugin_id_str,
             kind,
@@ -371,15 +425,17 @@ impl OutOfProcessPool {
             cfg_json,
             host_binary,
             frame_deadline: config.frame_deadline,
+            init_deadline: effective_init_deadline,
             max_frame_payload_bytes: config.max_frame_payload_bytes,
             child_memory_limit_bytes: config.child_memory_limit_bytes,
             child_cpu_limit_secs: config.child_cpu_limit_secs,
             pool_size,
             governor,
-            supervisor: Mutex::new(supervisor),
+            supervisor,
             slots: Mutex::new(PoolSlots { idle }),
             slot_available: Condvar::new(),
             next_call_id: AtomicU64::new(1),
+            spawned_workers: AtomicU64::new(0),
             spawner_tx: Mutex::new(Some(spawner_tx)),
             spawner_handle: Mutex::new(Some(spawner_handle)),
         })
@@ -389,6 +445,24 @@ impl OutOfProcessPool {
     #[must_use]
     pub const fn pool_size(&self) -> usize {
         self.pool_size
+    }
+
+    /// Returns the effective active heartbeat frame deadline.
+    #[must_use]
+    pub const fn frame_deadline(&self) -> Duration {
+        self.frame_deadline
+    }
+
+    /// Returns the effective worker initialization (`RpcOp::Init`) deadline.
+    #[must_use]
+    pub const fn init_deadline(&self) -> Duration {
+        self.init_deadline
+    }
+
+    /// Returns the total number of `ads-plugin-host` worker processes spawned by this pool.
+    #[must_use]
+    pub fn spawned_worker_count(&self) -> u64 {
+        self.spawned_workers.load(Ordering::Relaxed)
     }
 
     /// Returns the effective child OS memory limit (`None` for [`PluginKind::Analyzer`]).
@@ -773,7 +847,7 @@ impl OutOfProcessPool {
             loop {
                 if cancel.is_some_and(CancelSignal::is_cancelled) {
                     return Err(PluginError::PluginInvocationFailed {
-                        status: 12,
+                        status: ADS_ERR_CANCELLED,
                         message: String::from("cancelled while waiting for OOP worker"),
                     });
                 }
@@ -813,7 +887,10 @@ impl OutOfProcessPool {
         &self,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<OopWorker, PluginError> {
-        let codec = ShmFrameCodec::new(self.max_frame_payload_bytes, self.frame_deadline);
+        let codec = ShmFrameCodec::new(
+            self.max_frame_payload_bytes,
+            self.frame_deadline.max(self.init_deadline),
+        );
         let (mut channel, child_args, post_spawn) = ShmChannel::create_host(codec)?;
 
         let mut cmd = Command::new(&self.host_binary);
@@ -898,6 +975,7 @@ impl OutOfProcessPool {
             })?;
         // Close child-side pipe ends in parent immediately after spawn so EOF works on crash.
         drop(post_spawn);
+        self.spawned_workers.fetch_add(1, Ordering::Relaxed);
 
         #[cfg(windows)]
         let job = {
@@ -927,15 +1005,10 @@ impl OutOfProcessPool {
             let payload =
                 encode_rpc(call_id, 0, RpcOp::Init, &init_req).map_err(RpcCallError::Ipc)?;
             channel
-                .send_frame_with_cancel(
-                    FrameStatus::Ok,
-                    &payload,
-                    Some(self.frame_deadline),
-                    cancel,
-                )
+                .send_frame_with_cancel(FrameStatus::Ok, &payload, Some(self.init_deadline), cancel)
                 .map_err(RpcCallError::Ipc)?;
             let frame = channel
-                .recv_frame_with_cancel(Some(self.frame_deadline), cancel)
+                .recv_frame_with_cancel(Some(self.init_deadline), cancel)
                 .map_err(RpcCallError::Ipc)?;
             let raw = Zeroizing::new(frame.payload);
             let pkt = decode_rpc_packet(&raw).map_err(RpcCallError::Ipc)?;
@@ -1108,10 +1181,13 @@ impl OutOfProcessPool {
                 }
                 drop(guard);
                 if !was_cancelled {
-                    self.supervisor
+                    let mut sup = self
+                        .supervisor
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .record_ipc_fault(&fault);
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if sup.state() != PluginState::DisabledFaulted {
+                        sup.record_ipc_fault(&fault);
+                    }
                 }
                 PluginError::Ipc(fault)
             }
@@ -1123,6 +1199,9 @@ impl OutOfProcessPool {
             .supervisor
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if sup.state() == PluginState::DisabledFaulted {
+            return;
+        }
         match err {
             PluginError::Ipc(fault) => sup.record_ipc_fault(fault),
             other => sup.record_fault(other.to_string()),

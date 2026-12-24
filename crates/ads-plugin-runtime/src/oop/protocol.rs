@@ -537,3 +537,123 @@ pub struct RpcAnalyzeBatchReqRef<'a> {
 pub struct RpcAnalyzeBatchResp {
     pub findings: Vec<RuntimeSpanFinding>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{RuntimeAntiBombLimits, RuntimeReadPlan};
+
+    #[derive(Serialize)]
+    struct LegacyRuntimeExtractContext {
+        file_name: Option<String>,
+        extension: Option<String>,
+        mime_hint: Option<String>,
+        read_plan: RuntimeReadPlan,
+        limits: RuntimeAntiBombLimits,
+        max_cpu_threads: u32,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyRpcExtractReq {
+        total_len: Option<u64>,
+        is_random_access: bool,
+        ctx: LegacyRuntimeExtractContext,
+    }
+
+    #[derive(Serialize)]
+    #[allow(clippy::struct_excessive_bools)]
+    struct LegacyRuntimeExtractorCapabilities {
+        format_name: String,
+        supported_formats: Vec<String>,
+        is_container: bool,
+        supports_fast_scan: bool,
+        supports_structured_records: bool,
+        supports_random_access_striping: bool,
+        requires_random_access: bool,
+        supports_reveal_resolve: bool,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyRpcCapsResp {
+        capabilities: Option<LegacyRuntimeExtractorCapabilities>,
+    }
+
+    #[test]
+    fn cbor_roundtrip_and_backcompat_for_extract_req_and_caps_resp() {
+        let req = RpcExtractReq {
+            total_len: Some(1234),
+            is_random_access: true,
+            ctx: RuntimeExtractContext {
+                file_name: Some(String::from("scan.pdf")),
+                extension: Some(String::from("pdf")),
+                mime_hint: Some(String::from("application/pdf")),
+                read_plan: RuntimeReadPlan::Full,
+                limits: RuntimeAntiBombLimits::default(),
+                max_cpu_threads: 2,
+                ocr_available: true,
+            },
+        };
+        let encoded = encode_rpc(1, 0, RpcOp::ExtractStreamV2, &req).expect("encode RpcExtractReq");
+        let pkt = decode_rpc_packet(&encoded).expect("decode packet");
+        let decoded: RpcExtractReq = decode_rpc_body(&pkt.body).expect("decode RpcExtractReq");
+        assert!(decoded.ctx.ocr_available);
+        assert_eq!(decoded.ctx.file_name.as_deref(), Some("scan.pdf"));
+
+        // Legacy CBOR payload without `ocr_available` must deserialize with `ocr_available == false`.
+        let legacy_req = LegacyRpcExtractReq {
+            total_len: Some(42),
+            is_random_access: false,
+            ctx: LegacyRuntimeExtractContext {
+                file_name: None,
+                extension: Some(String::from("pdf")),
+                mime_hint: None,
+                read_plan: RuntimeReadPlan::Full,
+                limits: RuntimeAntiBombLimits::default(),
+                max_cpu_threads: 1,
+            },
+        };
+        let legacy_encoded =
+            encode_rpc(2, 0, RpcOp::ExtractStreamV2, &legacy_req).expect("encode legacy req");
+        let legacy_pkt = decode_rpc_packet(&legacy_encoded).expect("decode legacy packet");
+        let legacy_decoded: RpcExtractReq =
+            decode_rpc_body(&legacy_pkt.body).expect("decode legacy RpcExtractReq");
+        assert!(!legacy_decoded.ctx.ocr_available);
+
+        // RpcCapsResp roundtrip with `supports_ocr = true`.
+        let caps_resp = RpcCapsResp {
+            capabilities: Some(RuntimeExtractorCapabilities {
+                format_name: String::from("image"),
+                supported_formats: vec![String::from("image"), String::from("pdf")],
+                supports_ocr: true,
+                ..RuntimeExtractorCapabilities::default()
+            }),
+        };
+        let caps_encoded =
+            encode_rpc(3, 0, RpcOp::ResponseOk, &caps_resp).expect("encode RpcCapsResp");
+        let caps_pkt = decode_rpc_packet(&caps_encoded).expect("decode caps packet");
+        let caps_decoded: RpcCapsResp =
+            decode_rpc_body(&caps_pkt.body).expect("decode RpcCapsResp");
+        assert!(caps_decoded.capabilities.expect("caps").supports_ocr);
+
+        // Legacy CBOR payload without `supports_ocr` must deserialize with `supports_ocr == false`.
+        let legacy_caps = LegacyRpcCapsResp {
+            capabilities: Some(LegacyRuntimeExtractorCapabilities {
+                format_name: String::from("pdf"),
+                supported_formats: vec![String::from("pdf")],
+                is_container: false,
+                supports_fast_scan: false,
+                supports_structured_records: false,
+                supports_random_access_striping: false,
+                requires_random_access: true,
+                supports_reveal_resolve: true,
+            }),
+        };
+        let legacy_caps_encoded =
+            encode_rpc(4, 0, RpcOp::ResponseOk, &legacy_caps).expect("encode legacy caps");
+        let legacy_caps_pkt =
+            decode_rpc_packet(&legacy_caps_encoded).expect("decode legacy caps packet");
+        let legacy_caps_decoded: RpcCapsResp =
+            decode_rpc_body(&legacy_caps_pkt.body).expect("decode legacy RpcCapsResp");
+        assert!(!legacy_caps_decoded.capabilities.expect("caps").supports_ocr);
+    }
+}

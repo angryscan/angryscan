@@ -47,6 +47,12 @@ impl fmt::Debug for CandidateMatch {
 
 /// Lifecycle hook observing individual extractor attempts during tiered escalation.
 pub trait AttemptObserver {
+    /// Pure read-only check indicating whether a candidate is currently enabled
+    /// (for example, not `DisabledFaulted`). Must never have side effects or record events.
+    fn is_candidate_enabled(&self, _caps: &ExtractorCapabilities) -> bool {
+        true
+    }
+
     /// Called before running an attempt. Returning `false` skips the candidate.
     fn before_attempt(&self, _caps: &ExtractorCapabilities) -> bool {
         true
@@ -142,6 +148,11 @@ impl Default for SupervisorAttemptObserver<'_> {
 }
 
 impl AttemptObserver for SupervisorAttemptObserver<'_> {
+    fn is_candidate_enabled(&self, caps: &ExtractorCapabilities) -> bool {
+        self.find_supervisor(&caps.id)
+            .is_none_or(supervisor_before_attempt)
+    }
+
     fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
         self.find_supervisor(&caps.id)
             .is_none_or(supervisor_before_attempt)
@@ -222,6 +233,12 @@ impl SharedSupervisorAttemptObserver {
 }
 
 impl AttemptObserver for SharedSupervisorAttemptObserver {
+    fn is_candidate_enabled(&self, caps: &ExtractorCapabilities) -> bool {
+        self.supervisors
+            .get(&caps.id)
+            .is_none_or(|sup| supervisor_before_attempt(sup))
+    }
+
     fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
         self.supervisors
             .get(&caps.id)
@@ -376,6 +393,26 @@ impl ExtractorRegistry {
         self.extractors.is_empty()
     }
 
+    /// Returns `true` if at least one enabled, available OCR-capable extractor is registered.
+    #[must_use]
+    pub fn has_ocr_extractor(&self) -> bool {
+        self.extractors.values().any(|entry| {
+            entry.enabled && entry.capabilities.supports_ocr && entry.extractor.is_available()
+        })
+    }
+
+    /// Returns `true` if at least one enabled, available OCR-capable extractor is registered
+    /// and permitted by `observer` (pure read-only check via [`AttemptObserver::is_candidate_enabled`]).
+    #[must_use]
+    pub fn has_active_ocr_extractor(&self, observer: &dyn AttemptObserver) -> bool {
+        self.extractors.values().any(|entry| {
+            entry.enabled
+                && entry.capabilities.supports_ocr
+                && entry.extractor.is_available()
+                && observer.is_candidate_enabled(&entry.capabilities)
+        })
+    }
+
     /// Returns all matching extractors ordered by:
     /// `ProbeMatch` descending (`ContainerSpecialized > Magic > ExtensionOnly`),
     /// then `(tier, priority, id)` ascending.
@@ -520,6 +557,23 @@ impl ExtractorRegistry {
         self.extract_with_escalation_observed(info, input, ctx, sink, observer)
     }
 
+    fn ocr_available_for_chain(
+        &self,
+        winning_format: &str,
+        chain: &[CandidateMatch],
+        observer: &dyn AttemptObserver,
+    ) -> bool {
+        if winning_format.eq_ignore_ascii_case("pdf") {
+            chain.iter().any(|candidate| {
+                candidate.capabilities.supports_ocr
+                    && candidate.extractor.is_available()
+                    && observer.is_candidate_enabled(&candidate.capabilities)
+            })
+        } else {
+            self.has_active_ocr_extractor(observer)
+        }
+    }
+
     /// Routes and executes extraction with tiered escalation and an [`AttemptObserver`].
     pub fn extract_with_escalation_observed(
         &self,
@@ -546,7 +600,8 @@ impl ExtractorRegistry {
             None
         };
 
-        let effective_ctx = enrich_context_from_probe(ctx, info);
+        let ocr_available = self.ocr_available_for_chain(&winning_format, &chain, observer);
+        let effective_ctx = enrich_context_from_probe(ctx, info, ocr_available);
 
         if !input.is_random_access()
             && chain
@@ -642,10 +697,12 @@ impl ExtractorRegistry {
 fn enrich_context_from_probe<'a, 'c>(
     ctx: &'a ExtractContext<'c>,
     info: &ProbeInfo<'_>,
+    ocr_available: bool,
 ) -> Cow<'a, ExtractContext<'c>> {
     let need_ext = ctx.extension.is_none() && info.effective_extension().is_some();
     let need_mime = ctx.mime_hint.is_none() && info.mime_hint.is_some();
-    if !need_ext && !need_mime {
+    let need_ocr = ctx.ocr_available != ocr_available;
+    if !need_ext && !need_mime && !need_ocr {
         return Cow::Borrowed(ctx);
     }
     let mut cloned = ctx.clone();
@@ -654,6 +711,9 @@ fn enrich_context_from_probe<'a, 'c>(
     }
     if need_mime && let Some(mime) = info.mime_hint {
         cloned = cloned.with_mime_hint(mime);
+    }
+    if need_ocr {
+        cloned = cloned.with_ocr_available(ocr_available);
     }
     Cow::Owned(cloned)
 }

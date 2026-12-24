@@ -53,7 +53,9 @@ pub use json::JsonExtractor;
 pub use odf::{OdpExtractor, OdsExtractor, OdtExtractor};
 pub use ole2::Ole2Extractor;
 pub use ooxml::{DocxExtractor, PptxExtractor, SharedStringTable, XlsxExtractor};
-pub use pdf::PdfFastExtractor;
+pub use pdf::{
+    PdfFastExtractor, has_raster_magic, has_safe_pdf_header, has_safe_pdf_header_with_hints,
+};
 pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
     SharedSupervisorAttemptObserver, SupervisorAttemptObserver,

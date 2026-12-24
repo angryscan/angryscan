@@ -53,6 +53,47 @@ fn starts_with_container_magic(head: &[u8]) -> bool {
         || head.starts_with(&[0x1F, 0x8B])
         || head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
         || (head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]))
+        || head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C])
+        || head.starts_with(b"Rar!\x1A\x07\x00")
+        || head.starts_with(b"Rar!\x1A\x07\x01\x00")
+        || head.starts_with(b"070701")
+        || head.starts_with(b"070702")
+        || head.starts_with(b"070707")
+        || head.starts_with(&[0x71, 0xC7])
+        || head.starts_with(&[0xC7, 0x71])
+}
+
+/// Returns `true` when `head` begins with a recognized raster image magic signature
+/// (PNG, TIFF, JPEG, BMP with valid DIB header size, or WebP).
+#[must_use]
+pub fn has_raster_magic(head: &[u8]) -> bool {
+    head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(b"II*\0")
+        || head.starts_with(b"MM\0*")
+        || head.starts_with(b"II+\0")
+        || head.starts_with(b"MM\0+")
+        || head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (head.len() >= 18
+            && head.starts_with(b"BM")
+            && matches!(
+                u32::from_le_bytes([head[14], head[15], head[16], head[17]]),
+                12 | 40 | 52 | 56 | 108 | 124
+            ))
+        || (head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
+}
+
+fn starts_with_container_or_raster_magic(head: &[u8]) -> bool {
+    starts_with_container_magic(head) || has_raster_magic(head)
+}
+
+fn has_conflicting_pdf_hints(extension: Option<&str>, mime_hint: Option<&str>) -> bool {
+    let is_pdf_ext = ext_matches(extension, PDF_EXTENSIONS);
+    let is_pdf_mime = mime_matches(mime_hint, PDF_MIMES);
+    let has_conflicting_ext = extension.is_some() && !is_pdf_ext;
+    let has_conflicting_mime = mime_hint.is_some()
+        && !is_pdf_mime
+        && !mime_matches(mime_hint, &["application/octet-stream"]);
+    has_conflicting_ext || has_conflicting_mime
 }
 
 fn is_valid_pdf_version_at(head: &[u8], offset: usize) -> bool {
@@ -99,6 +140,41 @@ fn has_textual_or_markup_prefix(prefix: &[u8]) -> bool {
     }
     !is_binary_sample(prefix)
 }
+
+/// Returns `true` when `head` contains a safe `%PDF-X.Y` header within the first
+/// 1024 bytes, rejecting archive/container/raster magics at offset 0 as well as
+/// textual or markup prefixes before an offset `%PDF-X.Y` header.
+#[must_use]
+pub fn has_safe_pdf_header(head: &[u8]) -> bool {
+    has_safe_pdf_header_with_hints(head, None, None)
+}
+
+/// Returns `true` when `head` contains a safe `%PDF-X.Y` header (same checks as
+/// [`has_safe_pdf_header`]) and, when preceded by non-whitespace bytes (`offset > 0`),
+/// neither `extension` nor `mime_hint` conflicts with PDF.
+///
+/// Unlike [`PdfFastExtractor::probe`] (which allows a textual prefix when `.pdf` extension or
+/// `application/pdf` MIME is explicitly supplied so malformed PDFs can escalate), this function
+/// intentionally **always** rejects textual/markup prefixes at `offset > 0` so strict magic
+/// sniffers (e.g. lazy OCR extractors) never spawn workers on text/HTML files renamed to `.pdf`.
+#[must_use]
+pub fn has_safe_pdf_header_with_hints(
+    head: &[u8],
+    extension: Option<&str>,
+    mime_hint: Option<&str>,
+) -> bool {
+    if starts_with_container_or_raster_magic(head) {
+        return false;
+    }
+    let Some(offset) = find_valid_pdf_header_offset(head) else {
+        return false;
+    };
+    let prefix = &head[..offset];
+    if offset == 0 || prefix.iter().all(u8::is_ascii_whitespace) {
+        return true;
+    }
+    !has_conflicting_pdf_hints(extension, mime_hint) && !has_textual_or_markup_prefix(prefix)
+}
 const MAX_NAME_TREE_DEPTH: usize = 32;
 const MAX_PAGES: usize = 250_000;
 
@@ -125,7 +201,7 @@ impl FormatExtractor for PdfFastExtractor {
     }
 
     fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
-        if starts_with_container_magic(info.head) {
+        if starts_with_container_or_raster_magic(info.head) {
             return ProbeMatch::None;
         }
         let ext = info.effective_extension();
@@ -138,13 +214,9 @@ impl FormatExtractor for PdfFastExtractor {
             if offset == 0 || leading_ws_only {
                 return ProbeMatch::Magic;
             }
-            let has_conflicting_ext = ext.is_some() && !is_pdf_ext;
-            let has_conflicting_mime = info.mime_hint.is_some()
-                && !is_pdf_mime
-                && !mime_matches(info.mime_hint, &["application/octet-stream"]);
             let has_text_or_markup_prefix =
                 !is_pdf_ext && !is_pdf_mime && has_textual_or_markup_prefix(prefix);
-            if !has_conflicting_ext && !has_conflicting_mime && !has_text_or_markup_prefix {
+            if !has_conflicting_pdf_hints(ext, info.mime_hint) && !has_text_or_markup_prefix {
                 return ProbeMatch::Magic;
             }
         }
@@ -284,7 +356,7 @@ fn decode_pdf_page_text(
     page: &PreflightPage,
     quota: &ContainerQuotaState,
     ctx: &ExtractContext<'_>,
-) -> Result<(String, u64), PdfFail> {
+) -> Result<(String, u64, bool), PdfFail> {
     let mut page_text = String::new();
     let mut page_raw_bytes = 0u64;
     let mut interpreter = ContentInterpreter::new();
@@ -295,7 +367,8 @@ fn decode_pdf_page_text(
         let decoded = doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
         interpreter.feed_stream(&decoded, &page.resources, doc, quota, ctx, &mut page_text)?;
     }
-    Ok((page_text, page_raw_bytes))
+    let is_scanned_page = interpreter.saw_drawn_image && !interpreter.saw_non_ws_text;
+    Ok((page_text, page_raw_bytes, is_scanned_page))
 }
 
 /// Extracts the canonical UTF-8 text of a single 1-based PDF page using the exact same
@@ -321,7 +394,10 @@ pub(crate) fn extract_pdf_page_text(
     else {
         return Ok(None);
     };
-    let (text, _) = decode_pdf_page_text(&mut preflight.doc, page, &quota, ctx)?;
+    let (text, _, is_scanned_page) = decode_pdf_page_text(&mut preflight.doc, page, &quota, ctx)?;
+    if is_scanned_page {
+        return Err(PdfFail::Escalate(EscalateReason::ScannedImageOnly));
+    }
     Ok(Some(text))
 }
 
@@ -451,7 +527,17 @@ fn preflight_selected_pages_tm(
             ctx.check_cancelled()?;
             let decoded =
                 doc.decode_stream_bytes(&content.dict, content.data_offset, quota, ctx)?;
-            interpreter.preflight_stream(&decoded, &page.resources, doc, quota, ctx)?;
+            interpreter.preflight_stream(
+                &decoded,
+                &page.resources,
+                doc,
+                quota,
+                ctx,
+                ctx.ocr_available,
+            )?;
+        }
+        if ctx.ocr_available && interpreter.saw_drawn_image && !interpreter.saw_non_ws_text {
+            return Err(PdfFail::Escalate(EscalateReason::ScannedImageOnly));
         }
     }
     Ok(())
@@ -480,7 +566,7 @@ fn extract_selected_pages(
     for (step, &page_idx) in selected_indices.iter().enumerate() {
         ctx.check_cancelled()?;
         let page = &pages[page_idx];
-        let (page_text, page_raw_bytes) = decode_pdf_page_text(doc, page, quota, ctx)?;
+        let (page_text, page_raw_bytes, _) = decode_pdf_page_text(doc, page, quota, ctx)?;
 
         let non_ws = page_text.chars().filter(|c| !c.is_whitespace()).count();
         total_non_ws_chars = total_non_ws_chars.saturating_add(non_ws);
@@ -810,6 +896,7 @@ fn preflight_xobjects(
         match subtype.as_deref() {
             Some(b"Image") => {
                 cache.has_any_image = true;
+                out.image_xobjects.insert(xobj_key.clone());
             }
             Some(b"Form") => {
                 doc.validate_stream_filter(&dict, quota, ctx)?;
