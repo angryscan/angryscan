@@ -10,8 +10,8 @@ use std::slice;
 use std::sync::OnceLock;
 
 use ads_plugin::native_abi::{
-    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_OUTCOME_COMPLETED,
-    ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
+    ADS_EXTRACT_CONTEXT_V1_2_STRUCT_SIZE, ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE,
+    ADS_EXTRACT_OUTCOME_COMPLETED, ADS_EXTRACT_OUTCOME_ESCALATE, ADS_EXTRACT_OUTCOME_SKIPPED,
     ADS_EXTRACT_OUTCOME_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_CAPABILITIES_V1_2_STRUCT_SIZE,
     ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, ADS_EXTRACTOR_SINK_MIN_V1_1_STRUCT_SIZE,
     ADS_MAX_RESOLVE_LOCATOR_JSON_BYTES, ADS_OFFSET_MAP_IDENTITY, ADS_OFFSET_MAP_RUNS,
@@ -1079,6 +1079,7 @@ unsafe extern "C" fn extractor_extract_stream_v2<T: ExtractorPlugin>(
                 max_expansion_ratio: raw_ctx.max_expansion_ratio,
             },
             max_cpu_threads: raw_ctx.max_cpu_threads,
+            ocr_available: (raw_ctx.flags & ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE) != 0,
         };
 
         // SAFETY: `state` was created by `extractor_init_trampoline::<T>`.

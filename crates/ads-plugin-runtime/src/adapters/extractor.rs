@@ -119,6 +119,14 @@ impl PluginExtractorAdapter {
         self
     }
 
+    /// Sets whether this extractor supports OCR, updating both `runtime_capabilities()`
+    /// and `FormatExtractor::capabilities()`.
+    #[must_use]
+    pub const fn with_supports_ocr(mut self, supports_ocr: bool) -> Self {
+        self.runtime_caps.supports_ocr = supports_ocr;
+        self
+    }
+
     /// Returns the runtime capabilities cached from the plugin.
     #[must_use]
     pub const fn runtime_capabilities(&self) -> &RuntimeExtractorCapabilities {
@@ -162,6 +170,7 @@ impl FormatExtractor for PluginExtractorAdapter {
             .with_structured_records(self.runtime_caps.supports_structured_records)
             .with_random_access_striping(self.runtime_caps.supports_random_access_striping)
             .with_requires_random_access(self.runtime_caps.requires_random_access)
+            .with_supports_ocr(self.runtime_caps.supports_ocr)
             .with_additional_formats(additional)
             .with_extensions(self.extensions.iter().cloned())
             .with_mime_types(self.mime_types.iter().cloned())

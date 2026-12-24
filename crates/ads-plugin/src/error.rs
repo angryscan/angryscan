@@ -105,6 +105,8 @@ pub enum PluginError {
     QuotaExceeded(PoolError),
     /// Shared-memory IPC framing or timeout fault.
     Ipc(IpcFault),
+    /// Signed `.adsbundle` verification or installation error.
+    Bundle(BundleError),
     /// Filesystem I/O error.
     Io(io::Error),
 }
@@ -188,6 +190,7 @@ impl fmt::Display for PluginError {
             }
             Self::QuotaExceeded(err) => write!(f, "plugin memory quota exceeded: {err}"),
             Self::Ipc(fault) => write!(f, "IPC fault: {fault}"),
+            Self::Bundle(err) => write!(f, "plugin bundle error: {err}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
     }
@@ -198,6 +201,7 @@ impl std::error::Error for PluginError {
         match self {
             Self::QuotaExceeded(err) => Some(err),
             Self::Ipc(fault) => Some(fault),
+            Self::Bundle(err) => Some(err),
             Self::Io(err) => Some(err),
             _ => None,
         }
@@ -213,6 +217,12 @@ impl From<PoolError> for PluginError {
 impl From<IpcFault> for PluginError {
     fn from(fault: IpcFault) -> Self {
         Self::Ipc(fault)
+    }
+}
+
+impl From<BundleError> for PluginError {
+    fn from(err: BundleError) -> Self {
+        Self::Bundle(err)
     }
 }
 

@@ -116,6 +116,7 @@ _Static_assert(ADS_OFFSET_MAP_IDENTITY == 1, "ADS_OFFSET_MAP_IDENTITY must be 1"
 _Static_assert(ADS_OFFSET_MAP_RUNS == 2, "ADS_OFFSET_MAP_RUNS must be 2");
 _Static_assert(ADS_READ_PLAN_FULL == 0, "ADS_READ_PLAN_FULL must be 0");
 _Static_assert(ADS_READ_PLAN_FAST_SCAN == 1, "ADS_READ_PLAN_FAST_SCAN must be 1");
+_Static_assert(ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE == (1u << 0), "ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE must be 1 << 0");
 _Static_assert(ADS_EXTRACT_OUTCOME_COMPLETED == 1, "ADS_EXTRACT_OUTCOME_COMPLETED must be 1");
 _Static_assert(ADS_EXTRACT_OUTCOME_SKIPPED == 2, "ADS_EXTRACT_OUTCOME_SKIPPED must be 2");
 _Static_assert(ADS_EXTRACT_OUTCOME_ESCALATE == 3, "ADS_EXTRACT_OUTCOME_ESCALATE must be 3");
@@ -253,6 +254,7 @@ _Static_assert(offsetof(ads_locator_segment_v1_2_t, struct_size) == 0, "ads_loca
 _Static_assert(offsetof(ads_record_field_v1_2_t, struct_size) == 0, "ads_record_field_v1_2_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_extractor_capabilities_v1_2_t, struct_size) == 0, "ads_extractor_capabilities_v1_2_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_extract_context_v1_2_t, struct_size) == 0, "ads_extract_context_v1_2_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_extract_context_v1_2_t, flags) == 76, "ads_extract_context_v1_2_t.flags must be at offset 76");
 _Static_assert(offsetof(ads_extract_outcome_v1_2_t, struct_size) == 0, "ads_extract_outcome_v1_2_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_export_object_v1_2_t, struct_size) == 0, "ads_export_object_v1_2_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_export_finding_v1_2_t, struct_size) == 0, "ads_export_finding_v1_2_t.struct_size must be at offset 0");

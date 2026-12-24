@@ -336,6 +336,24 @@ static ads_status_t ext_extract_v2(
     if (name_eq(ctx, "crash")) {
         abort();
     }
+    if (ctx && ctx->extension_utf8 && ctx->extension_len == 14 &&
+        memcmp(ctx->extension_utf8, "ocr_flag_probe", 14) == 0) {
+        const char* txt = (ctx->flags & ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE)
+            ? "ocr_flag=1"
+            : "ocr_flag=0";
+        ads_status_t rc = sink->emit_chunk_v2(
+            sink->sink_ctx,
+            (const uint8_t*)txt,
+            strlen(txt),
+            0,
+            1,
+            "utf-8",
+            5,
+            NULL);
+        if (rc != ADS_OK) return rc;
+        out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
+        return ADS_OK;
+    }
     if (name_eq(ctx, "cancel_wait")) {
         for (int i = 0; i < 200; ++i) {
             if (sink->check_cancelled && sink->check_cancelled(sink->sink_ctx)) {

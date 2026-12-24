@@ -52,6 +52,8 @@ pub struct ExtractorCapabilities {
     /// Whether this extractor requires random-access (`read_at`) input, triggering
     /// bounded `Sequential` -> `RandomAccess` promotion before attempts run.
     pub requires_random_access: bool,
+    /// Whether this extractor performs optical character recognition (OCR).
+    pub supports_ocr: bool,
     /// Additional canonical format identifiers handled by this extractor (e.g. `libarchive`
     /// handling `"cab"`, `"iso"`, `"cpio"`, `"7z"` in addition to `"rar"`).
     pub additional_formats: Vec<String>,
@@ -75,6 +77,7 @@ impl ExtractorCapabilities {
             is_container: false,
             supports_structured_records: false,
             requires_random_access: false,
+            supports_ocr: false,
             additional_formats: Vec::new(),
             extensions: Vec::new(),
             mime_types: Vec::new(),
@@ -120,6 +123,13 @@ impl ExtractorCapabilities {
     #[must_use]
     pub const fn with_requires_random_access(mut self, required: bool) -> Self {
         self.requires_random_access = required;
+        self
+    }
+
+    /// Sets `supports_ocr`.
+    #[must_use]
+    pub const fn with_supports_ocr(mut self, supported: bool) -> Self {
+        self.supports_ocr = supported;
         self
     }
 
@@ -611,4 +621,19 @@ pub trait FormatExtractor: Send + Sync {
         ctx: &ExtractContext<'_>,
         emitter: &mut AttemptEmitter<'_>,
     ) -> Result<ExtractOutcome, ExtractError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extractor_capabilities_supports_ocr_defaults_false_and_builder_sets_it() {
+        let default_caps =
+            ExtractorCapabilities::new("test.extractor", "pdf", ExtractorTier::PluginNative);
+        assert!(!default_caps.supports_ocr);
+
+        let ocr_caps = default_caps.with_supports_ocr(true);
+        assert!(ocr_caps.supports_ocr);
+    }
 }

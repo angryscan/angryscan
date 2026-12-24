@@ -793,6 +793,21 @@ pub struct ExtractorManifestMetadata {
     /// Whether this extractor supports on-demand Reveal resolution.
     #[serde(default)]
     pub supports_reveal_resolve: bool,
+    /// Whether this extractor performs optical character recognition (OCR).
+    #[serde(default)]
+    pub supports_ocr: bool,
+    /// Whether this extractor should defer worker/runtime initialization until first use.
+    #[serde(default)]
+    pub lazy_init: bool,
+    /// Optional maximum number of out-of-process worker instances (`1..=64`).
+    #[serde(default)]
+    pub max_oop_workers: Option<usize>,
+    /// Optional per-frame IPC deadline in milliseconds (`1_000..=300_000`).
+    #[serde(default)]
+    pub frame_deadline_ms: Option<u64>,
+    /// Optional worker initialization deadline in milliseconds (`1_000..=300_000`).
+    #[serde(default)]
+    pub init_deadline_ms: Option<u64>,
 }
 
 impl ExtractorManifestMetadata {
@@ -1048,6 +1063,10 @@ impl PluginManifest {
             ))
         })?;
 
+        if let Some(ref extractor_meta) = raw.extractor {
+            validate_extractor_metadata(raw.kind, extractor_meta)?;
+        }
+
         if let Some(ref analyzer_meta) = raw.analyzer {
             validate_analyzer_metadata(raw.kind, analyzer_meta)?;
         }
@@ -1098,6 +1117,40 @@ impl PluginManifest {
     pub const fn pool(&self) -> PoolKind {
         self.kind.pool()
     }
+}
+
+fn validate_extractor_metadata(
+    kind: PluginKind,
+    extractor_meta: &ExtractorManifestMetadata,
+) -> Result<(), PluginError> {
+    if kind != PluginKind::Extractor {
+        return Err(PluginError::InvalidManifest(format!(
+            "[extractor] section is only allowed for kind = \"extractor\", got \"{}\"",
+            kind.as_str()
+        )));
+    }
+    if let Some(workers) = extractor_meta.max_oop_workers
+        && !(1..=64).contains(&workers)
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "[extractor].max_oop_workers must be in 1..=64, got {workers}"
+        )));
+    }
+    if let Some(ms) = extractor_meta.frame_deadline_ms
+        && !(1_000..=300_000).contains(&ms)
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "[extractor].frame_deadline_ms must be in 1000..=300000, got {ms}"
+        )));
+    }
+    if let Some(ms) = extractor_meta.init_deadline_ms
+        && !(1_000..=300_000).contains(&ms)
+    {
+        return Err(PluginError::InvalidManifest(format!(
+            "[extractor].init_deadline_ms must be in 1000..=300000, got {ms}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_analyzer_metadata(
@@ -1267,5 +1320,35 @@ mod tests {
             matches!(&err, PluginError::InvalidConfigSchema(msg) if msg.contains("''") && !msg.contains("'root'")),
             "expected '' (not 'root') in error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn validate_extractor_metadata_enforces_kind_and_bounds() {
+        let valid = ExtractorManifestMetadata {
+            format_name: String::from("image"),
+            supports_ocr: true,
+            lazy_init: true,
+            max_oop_workers: Some(1),
+            frame_deadline_ms: Some(1_000),
+            init_deadline_ms: Some(300_000),
+            ..ExtractorManifestMetadata::default()
+        };
+        assert!(validate_extractor_metadata(PluginKind::Extractor, &valid).is_ok());
+        assert!(validate_extractor_metadata(PluginKind::Analyzer, &valid).is_err());
+
+        for bad_workers in [0, 65] {
+            let mut m = valid.clone();
+            m.max_oop_workers = Some(bad_workers);
+            assert!(validate_extractor_metadata(PluginKind::Extractor, &m).is_err());
+        }
+        for bad_deadline in [999, 300_001] {
+            let mut m = valid.clone();
+            m.frame_deadline_ms = Some(bad_deadline);
+            assert!(validate_extractor_metadata(PluginKind::Extractor, &m).is_err());
+
+            let mut m2 = valid.clone();
+            m2.init_deadline_ms = Some(bad_deadline);
+            assert!(validate_extractor_metadata(PluginKind::Extractor, &m2).is_err());
+        }
     }
 }

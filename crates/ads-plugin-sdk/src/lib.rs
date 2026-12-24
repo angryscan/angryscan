@@ -28,14 +28,14 @@ pub use ads_plugin::native_abi::{
     ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE, ADS_ENGINE_MATCH_END_ONLY,
     ADS_ENGINE_OPS_V1_3_STRUCT_SIZE, ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE,
     ADS_ENGINE_RULE_STATUS_END_ONLY, ADS_ENGINE_RULE_STATUS_REJECTED,
-    ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_PLUGIN_KIND_ANALYZER, ADS_PLUGIN_KIND_CONNECTOR,
-    ADS_PLUGIN_KIND_ENGINE, ADS_PLUGIN_KIND_EXPORTER, ADS_PLUGIN_KIND_EXTRACTOR,
-    ADS_PLUGIN_KIND_VALIDATOR, ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_RECORD_ROW_V1_4_STRUCT_SIZE,
-    AdsAnalyzerOpsV1, AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4,
-    AdsConnectorObjectMetaV1_4, AdsConnectorOpenOptsV1_4, AdsConnectorOpsV1,
-    AdsConnectorWriteReqV1_4, AdsConnectorWriteResultV1_4, AdsEngineOpsV1, AdsEngineProgramInfoV1,
-    AdsExporterOpsV1, AdsExtractorOpsV1, AdsHostApiV1, AdsPluginDescriptorV1, AdsRecordRowV1_4,
-    AdsValidatorOpsV1,
+    ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE,
+    ADS_PLUGIN_KIND_ANALYZER, ADS_PLUGIN_KIND_CONNECTOR, ADS_PLUGIN_KIND_ENGINE,
+    ADS_PLUGIN_KIND_EXPORTER, ADS_PLUGIN_KIND_EXTRACTOR, ADS_PLUGIN_KIND_VALIDATOR,
+    ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_RECORD_ROW_V1_4_STRUCT_SIZE, AdsAnalyzerOpsV1,
+    AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4, AdsConnectorObjectMetaV1_4,
+    AdsConnectorOpenOptsV1_4, AdsConnectorOpsV1, AdsConnectorWriteReqV1_4,
+    AdsConnectorWriteResultV1_4, AdsEngineOpsV1, AdsEngineProgramInfoV1, AdsExporterOpsV1,
+    AdsExtractorOpsV1, AdsHostApiV1, AdsPluginDescriptorV1, AdsRecordRowV1_4, AdsValidatorOpsV1,
 };
 pub use ads_types::Severity;
 pub use ads_validate::Verdict;

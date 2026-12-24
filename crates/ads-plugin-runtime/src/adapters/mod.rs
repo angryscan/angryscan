@@ -77,6 +77,12 @@ pub trait ExtractorRuntimeBackend: Send + Sync {
         false
     }
 
+    /// Returns `true` when host-side metadata probing should be used instead of invoking the
+    /// plugin backend's `probe()` (e.g. for lazily initialized out-of-process extractors).
+    fn uses_host_side_probe(&self) -> bool {
+        false
+    }
+
     /// Queries v1.2 extractor capabilities (`Ok(None)` for v1.1 plugins).
     fn extractor_capabilities(
         &self,
@@ -381,6 +387,14 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
             Self::NativeInProcess(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
             Self::OutOfProcess(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
             Self::Wasm(p) => ExtractorRuntimeBackend::is_disabled_faulted(&**p),
+        }
+    }
+
+    fn uses_host_side_probe(&self) -> bool {
+        match self {
+            Self::NativeInProcess(p) => ExtractorRuntimeBackend::uses_host_side_probe(&**p),
+            Self::OutOfProcess(p) => ExtractorRuntimeBackend::uses_host_side_probe(&**p),
+            Self::Wasm(p) => ExtractorRuntimeBackend::uses_host_side_probe(&**p),
         }
     }
 
@@ -822,6 +836,7 @@ pub(crate) fn build_runtime_extract_context(ctx: &ExtractContext<'_>) -> Runtime
         read_plan,
         limits,
         max_cpu_threads: u32::try_from(ctx.max_cpu_threads).unwrap_or(1),
+        ocr_available: ctx.ocr_available,
     }
 }
 
@@ -930,5 +945,44 @@ pub(crate) const fn encode_reveal_status(status: Option<RevealExportStatus>) -> 
         Some(RevealExportStatus::KeyUnavailable) => 8,
         Some(RevealExportStatus::IoError) => 9,
         Some(RevealExportStatus::Unverifiable) => 10,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ads_mem::{MemoryGovernor, MemoryPlan, MemoryProfile};
+    use ads_plugin::BundleError;
+
+    fn test_governor() -> Arc<MemoryGovernor> {
+        Arc::new(MemoryGovernor::from_plan(MemoryPlan::compute(
+            MemoryProfile::Balanced,
+            256 * 1024 * 1024,
+            None,
+            4,
+        )))
+    }
+
+    #[test]
+    fn map_plugin_error_bundle_maps_to_aborted_plugin_error() {
+        let ctx = ExtractContext::new(test_governor());
+        let err = PluginError::Bundle(BundleError::ArtifactDigestMismatch {
+            filename: String::from("ads-extractor-ocr.so"),
+            expected: String::from("1111"),
+            actual: String::from("2222"),
+        });
+        assert_eq!(
+            map_plugin_error_to_extract_error(err, &ctx),
+            ExtractError::Aborted(ErrorKind::PluginError)
+        );
+    }
+
+    #[test]
+    fn build_runtime_extract_context_propagates_ocr_available() {
+        let ctx_false = ExtractContext::new(test_governor());
+        assert!(!build_runtime_extract_context(&ctx_false).ocr_available);
+
+        let ctx_true = ExtractContext::new(test_governor()).with_ocr_available(true);
+        assert!(build_runtime_extract_context(&ctx_true).ocr_available);
     }
 }

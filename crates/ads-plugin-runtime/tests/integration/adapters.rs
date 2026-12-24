@@ -212,6 +212,7 @@ impl ExtractorRuntimeBackend for MockArchiveBackend {
             supports_random_access_striping: false,
             requires_random_access: false,
             supports_reveal_resolve: true,
+            supports_ocr: false,
         }))
     }
 
@@ -456,6 +457,7 @@ impl ExtractorRuntimeBackend for MockParquetRevealBackend {
             supports_random_access_striping: false,
             requires_random_access: true,
             supports_reveal_resolve: true,
+            supports_ocr: false,
         }))
     }
 
@@ -2017,4 +2019,66 @@ fn metered_child_stream_write_observes_live_cancel_callback_without_source_or_si
         .extract(&mut input, &ctx, &mut emitter)
         .expect_err("live cancel callback must abort MeteredChildStream::write");
     assert!(matches!(err, ExtractError::Cancelled), "got: {err:?}");
+}
+
+#[test]
+fn plugin_extractor_adapter_with_supports_ocr_updates_runtime_and_extract_capabilities() {
+    let backend = Arc::new(MockParquetRevealBackend {
+        cell_text: String::new(),
+    });
+    assert!(!backend.uses_host_side_probe());
+    let adapter = PluginExtractorAdapter::new(
+        "ads-extractor-ocr",
+        ExtractorTier::PluginNative,
+        RuntimeExtractorCapabilities {
+            format_name: String::from("image"),
+            supported_formats: vec![String::from("image"), String::from("pdf")],
+            ..RuntimeExtractorCapabilities::default()
+        },
+        backend,
+    );
+    assert!(!adapter.runtime_capabilities().supports_ocr);
+    assert!(!adapter.capabilities().supports_ocr);
+
+    let ocr_adapter = adapter.with_supports_ocr(true);
+    assert!(ocr_adapter.runtime_capabilities().supports_ocr);
+    assert!(ocr_adapter.capabilities().supports_ocr);
+}
+
+#[test]
+fn plugin_extractor_adapter_propagates_ocr_available_to_native_c_abi_flags() {
+    let lib = crate::c_fixtures::extractor_cdylib_path();
+    let loaded = Arc::new(
+        ads_plugin_runtime::NativeInProcessRuntime::load_from_path(
+            lib,
+            lib.parent().expect("fixture dir"),
+            ads_plugin::PluginKind::Extractor,
+            b"{}",
+            test_governor(),
+        )
+        .expect("load extractor_v1_2 fixture"),
+    );
+    let adapter = PluginExtractorAdapter::from_backend(
+        "fixture.ocr_flag",
+        ExtractorTier::PluginNative,
+        "dummy",
+        Arc::new(ads_plugin_runtime::PluginExtractorBackend::NativeInProcess(
+            loaded,
+        )),
+    )
+    .expect("build adapter");
+
+    for (ocr_available, expected) in [(false, "ocr_flag=0"), (true, "ocr_flag=1")] {
+        let mut input = ExtractInput::from_slice(b"dummy");
+        let ctx = ExtractContext::new(test_governor())
+            .with_extension("ocr_flag_probe")
+            .with_ocr_available(ocr_available);
+        let mut sink = CaptureSink::default();
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        let outcome = adapter
+            .extract(&mut input, &ctx, &mut emitter)
+            .expect("extract must succeed");
+        assert!(matches!(outcome, ExtractOutcome::Completed { .. }));
+        assert_eq!(sink.chunks, vec![String::from(expected)]);
+    }
 }

@@ -112,6 +112,18 @@
     },
     {
       "if": {
+        "required": ["extractor"]
+      },
+      "then": {
+        "properties": {
+          "kind": {
+            "const": "extractor"
+          }
+        }
+      }
+    },
+    {
+      "if": {
         "required": ["analyzer"]
       },
       "then": {
@@ -213,6 +225,27 @@
         },
         "supports_reveal_resolve": {
           "type": "boolean"
+        },
+        "supports_ocr": {
+          "type": "boolean"
+        },
+        "lazy_init": {
+          "type": "boolean"
+        },
+        "max_oop_workers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "frame_deadline_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 300000
+        },
+        "init_deadline_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 300000
         }
       }
     },

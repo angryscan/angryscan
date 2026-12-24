@@ -513,6 +513,7 @@ impl WasmSandbox {
                 supports_random_access_striping: caps.supports_random_access_striping,
                 requires_random_access: caps.requires_random_access,
                 supports_reveal_resolve: caps.supports_reveal_resolve,
+                supports_ocr: false,
             })
         });
         self.finish_supervised(res, sig)

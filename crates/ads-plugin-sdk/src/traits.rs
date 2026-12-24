@@ -771,6 +771,8 @@ pub struct ExtractContext<'a> {
     pub limits: AntiBombLimits,
     /// Maximum nested CPU threads permitted.
     pub max_cpu_threads: u32,
+    /// Whether an OCR-capable extractor is available in the host registry (`ADS_EXTRACT_CTX_FLAG_OCR_AVAILABLE`).
+    pub ocr_available: bool,
 }
 
 /// Piecewise-linear run inside [`OffsetMap::Runs`].
