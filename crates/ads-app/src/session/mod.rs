@@ -32,8 +32,8 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::error::AppError;
 use crate::fingerprint::{
-    collect_active_analyzer_fingerprint_meta, compute_profile_plan_fingerprint_with_analyzers,
-    detector_manifest_from_plan,
+    ActiveValidatorFingerprintMeta, collect_active_analyzer_fingerprint_meta,
+    compute_profile_plan_fingerprint_with_plugins, detector_manifest_from_plan,
 };
 use crate::workspace::Workspace;
 
@@ -302,6 +302,7 @@ pub fn start_scan(
     )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.profile;
+    let has_session_custom_validator_override = options.custom_validator.is_some();
     let overrides = RuntimeScanOverrides::resolve(
         workspace,
         options.analyzer_backends.take(),
@@ -310,6 +311,12 @@ pub fn start_scan(
         options.attempt_observer.take(),
     );
     let active_analyzer_fp = collect_active_analyzer_fingerprint_meta(&overrides.analyzer_backends);
+    let active_validator_fp: &[ActiveValidatorFingerprintMeta] =
+        if has_session_custom_validator_override {
+            &[]
+        } else {
+            workspace.active_validators()
+        };
     let active_analyzers_store: Vec<ads_store::ActiveAnalyzerMeta> = active_analyzer_fp
         .iter()
         .map(|meta| ads_store::ActiveAnalyzerMeta {
@@ -319,11 +326,12 @@ pub fn start_scan(
             companion_digest_sha256: meta.companion_digest_sha256.clone(),
         })
         .collect();
-    let plan_fingerprint = compute_profile_plan_fingerprint_with_analyzers(
+    let plan_fingerprint = compute_profile_plan_fingerprint_with_plugins(
         &plan,
         &plan_state.plan_options,
         profile,
         &active_analyzer_fp,
+        active_validator_fp,
     );
 
     let (memory_profile, governor) =
@@ -450,6 +458,7 @@ pub fn resume_scan(
     )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.profile;
+    let has_session_custom_validator_override = options.custom_validator.is_some();
     let overrides = RuntimeScanOverrides::resolve(
         workspace,
         options.analyzer_backends.take(),
@@ -458,11 +467,18 @@ pub fn resume_scan(
         options.attempt_observer.take(),
     );
     let active_analyzer_fp = collect_active_analyzer_fingerprint_meta(&overrides.analyzer_backends);
-    let effective_plan_fingerprint = compute_profile_plan_fingerprint_with_analyzers(
+    let active_validator_fp: &[ActiveValidatorFingerprintMeta] =
+        if has_session_custom_validator_override {
+            &[]
+        } else {
+            workspace.active_validators()
+        };
+    let effective_plan_fingerprint = compute_profile_plan_fingerprint_with_plugins(
         &plan,
         &plan_state.plan_options,
         profile,
         &active_analyzer_fp,
+        active_validator_fp,
     );
 
     let pre_meta = ads_store::ScanMeta::read(&scan_dir)?;

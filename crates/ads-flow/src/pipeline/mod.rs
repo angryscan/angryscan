@@ -462,7 +462,12 @@ fn run_synchronous(
     source: &dyn DataSource,
     shared: &PipelineShared<'_>,
 ) -> Result<PipelineRunReport, PipelineError> {
-    let (mut scratch, _scratch_lease) = open_worker_scratch(&shared.plan, &shared.governor, 1)?;
+    let (mut scratch, _scratch_lease) = open_worker_scratch(
+        &shared.plan,
+        &shared.governor,
+        1,
+        shared.config.custom_validator.is_some(),
+    )?;
     let mut writer = shared.sink.open_worker_writer(0)?;
 
     let mut objects_processed = 0u64;
@@ -714,9 +719,12 @@ fn finalize_paused_multithreaded(
     if !unfinished.is_empty() {
         let mut drain_scratch = match shared.config.context_store_policy {
             ContextStorePolicy::Off => None,
-            ContextStorePolicy::SanitizedAllFindings { .. } => {
-                Some(open_worker_scratch(&shared.plan, &shared.governor, 1)?)
-            }
+            ContextStorePolicy::SanitizedAllFindings { .. } => Some(open_worker_scratch(
+                &shared.plan,
+                &shared.governor,
+                1,
+                shared.config.custom_validator.is_some(),
+            )?),
         };
         let mut drain_writer = shared.sink.open_worker_writer(0)?;
         for state in unfinished {

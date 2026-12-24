@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ads_detect::{
     DetectionPlan, DetectionScratch, Finding, ScanProfile, ScratchBudget, scan_text_with_profile,
@@ -22,7 +22,7 @@ use crate::resolver::{
 };
 use crate::source_provider::{SourceLocatorProvider, is_non_file_uri, parse_file_uri_to_path};
 use crate::verify::{
-    DetectorCatalog, SpanVerifyStatus, UserRegexSpec, UserSignatureSpec,
+    DetectorCatalog, SpanVerifyStatus, UserDictionarySpec, UserRegexSpec, UserSignatureSpec,
     extract_leaf_and_byte_range, lookup_catalog_rule,
 };
 
@@ -210,13 +210,14 @@ impl fmt::Debug for RevealContextOutcome {
     }
 }
 
-/// [`DetectorCatalog`] adapter backed by an `Arc<DetectionPlan>`, including its user signatures
-/// and user regexes.
+/// [`DetectorCatalog`] adapter backed by an `Arc<DetectionPlan>`, including its user signatures,
+/// user regexes, and lazily-initialized user dictionaries.
 #[derive(Debug, Clone)]
 pub struct DetectionPlanCatalog {
     plan: Arc<DetectionPlan>,
     user_signatures: BTreeMap<String, UserSignatureSpec>,
     user_regexes: BTreeMap<String, UserRegexSpec>,
+    user_dictionaries: BTreeMap<String, (usize, Arc<OnceLock<UserDictionarySpec>>)>,
 }
 
 impl DetectionPlanCatalog {
@@ -255,10 +256,17 @@ impl DetectionPlanCatalog {
                 )
             })
             .collect();
+        let user_dictionaries = plan
+            .user_dictionaries()
+            .iter()
+            .enumerate()
+            .map(|(idx, compiled)| (compiled.rule.key.clone(), (idx, Arc::new(OnceLock::new()))))
+            .collect();
         Self {
             plan,
             user_signatures,
             user_regexes,
+            user_dictionaries,
         }
     }
 
@@ -292,6 +300,20 @@ impl DetectorCatalog for DetectionPlanCatalog {
     fn get_user_regex(&self, detector_key: &str) -> Option<&UserRegexSpec> {
         self.user_regexes.get(detector_key)
     }
+
+    fn get_user_dictionary(&self, detector_key: &str) -> Option<&UserDictionarySpec> {
+        let (idx, cell) = self.user_dictionaries.get(detector_key)?;
+        let compiled = self.plan.user_dictionaries().get(*idx)?;
+        Some(cell.get_or_init(|| {
+            UserDictionarySpec::new(
+                compiled.rule.key.clone(),
+                compiled.rule.entries.clone(),
+                compiled.rule.boundary_mode,
+                compiled.rule.case_insensitive,
+                compiled.rule.mask_default,
+            )
+        }))
+    }
 }
 
 /// Privacy-preserving On-Demand finding context coordinator.
@@ -321,7 +343,13 @@ impl RevealContextService {
     /// Creates a [`RevealContextService`] with [`FlatFileLocatorResolver`] as the default resolver.
     #[must_use]
     pub fn new(plan: Arc<DetectionPlan>) -> Self {
-        let catalog = DetectionPlanCatalog::new(Arc::clone(&plan));
+        Self::from_catalog(DetectionPlanCatalog::new(plan))
+    }
+
+    /// Creates a [`RevealContextService`] reusing a pre-built [`DetectionPlanCatalog`].
+    #[must_use]
+    pub fn from_catalog(catalog: DetectionPlanCatalog) -> Self {
+        let plan = Arc::clone(catalog.plan());
         Self {
             plan,
             catalog,
@@ -641,6 +669,8 @@ fn mask_config_and_key_for_detector(
         (sig.mask_default, sig.key.as_str())
     } else if let Some(regex) = plan.user_regex(detector_id) {
         (regex.rule.mask_default, regex.rule.key.as_str())
+    } else if let Some(dict) = plan.user_dictionary(detector_id) {
+        (dict.mask_default, dict.key.as_str())
     } else {
         (MaskConfig::default(), "")
     }

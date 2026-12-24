@@ -1,9 +1,14 @@
 //! Strict `TOML` configuration models (`schema_version = 1`, `#[serde(deny_unknown_fields)]`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
-use ads_detect::{ScanProfile, UserRegexRule, UserSigBoundary, UserSignature};
+use ads_detect::{
+    MAX_USER_DICTIONARY_ENTRIES, MAX_USER_DICTIONARY_ENTRY_BYTES, ScanProfile, UserDictionaryRule,
+    UserRegexRule, UserSigBoundary, UserSignature,
+};
 use ads_mem::MemoryProfile;
 use ads_pack::{MaskConfig, TrustStore, parse_pubkey_hex};
 use ads_pattern::LinearPattern;
@@ -20,6 +25,9 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Default scan profile identifier referenced by [`WorkspaceConfig`].
 pub const DEFAULT_SCAN_PROFILE_ID: &str = "default";
+
+/// Maximum allowed byte size of an external user dictionary file (`16 MiB`).
+pub const MAX_USER_DICTIONARY_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 const fn default_true() -> bool {
     true
@@ -366,6 +374,31 @@ impl UserRegexConfig {
     }
 }
 
+/// User-defined dictionary matcher persisted inside [`ScanProfileConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserDictionaryConfig {
+    /// Unique canonical key (must be non-empty and not collide with pack or other user keys).
+    pub key: String,
+    /// Inline dictionary entries (mutually exclusive with `path`; entries are kept verbatim).
+    #[serde(default)]
+    pub entries: Option<Vec<String>>,
+    /// Path to a UTF-8 newline-delimited dictionary file (mutually exclusive with `entries`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Finding severity level.
+    pub severity: Severity,
+    /// Word/substring boundary requirement around matched spans.
+    #[serde(default)]
+    pub boundary_mode: UserSigBoundarySetting,
+    /// Enables ASCII + Cyrillic case-folding during matching.
+    #[serde(default)]
+    pub case_insensitive: bool,
+    /// Default masking configuration for findings produced by this dictionary.
+    #[serde(default = "default_mask_config")]
+    pub mask_default: MaskConfig,
+}
+
 /// Scan profile configuration persisted in `profiles/<id>.toml` or an external `.toml` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -419,6 +452,9 @@ pub struct ScanProfileConfig {
     /// Dynamic user-defined linear regex matchers included with this profile.
     #[serde(default)]
     pub user_regexes: Vec<UserRegexConfig>,
+    /// Dynamic user-defined dictionary matchers included with this profile.
+    #[serde(default)]
+    pub user_dictionaries: Vec<UserDictionaryConfig>,
 }
 
 impl Default for ScanProfileConfig {
@@ -441,6 +477,7 @@ impl Default for ScanProfileConfig {
             stall_timeout_secs: None,
             user_signatures: Vec::new(),
             user_regexes: Vec::new(),
+            user_dictionaries: Vec::new(),
         }
     }
 }
@@ -661,7 +698,269 @@ pub(crate) fn validate_profile_config(
             })?;
         }
     }
+    for dict in &profile.user_dictionaries {
+        validate_user_dictionary_config(dict, &mut seen_keys)?;
+    }
     Ok(())
+}
+
+fn validate_user_dictionary_config<'a>(
+    dict: &'a UserDictionaryConfig,
+    seen_keys: &mut BTreeSet<&'a str>,
+) -> Result<(), ConfigError> {
+    if dict.key.trim().is_empty() {
+        return Err(ConfigError::InvalidConfig {
+            reason: String::from("user_dictionaries.key must not be empty"),
+        });
+    }
+    if !seen_keys.insert(dict.key.as_str()) {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("duplicate or colliding user dictionary key '{}'", dict.key),
+        });
+    }
+    if dict.mask_default.mask_char == '\0' || dict.mask_default.mask_char.is_control() {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!(
+                "user dictionary '{}' mask_default.mask_char must not be NUL or control character",
+                dict.key
+            ),
+        });
+    }
+    match (&dict.entries, &dict.path) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "user dictionary '{}' cannot specify both 'entries' and 'path'",
+                    dict.key
+                ),
+            });
+        }
+        (None, None) => {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "user dictionary '{}' must specify either 'entries' or 'path'",
+                    dict.key
+                ),
+            });
+        }
+        (Some(list), None) => {
+            validate_inline_dictionary_entries(&dict.key, list)?;
+        }
+        (None, Some(raw_path)) => {
+            validate_user_dictionary_path_syntax(Some(&dict.key), raw_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_inline_dictionary_entries(key: &str, entries: &[String]) -> Result<(), ConfigError> {
+    if entries.is_empty() {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("user dictionary '{key}' entries must not be empty"),
+        });
+    }
+    if entries.len() > MAX_USER_DICTIONARY_ENTRIES {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!(
+                "user dictionary '{key}' has {} entries (max {MAX_USER_DICTIONARY_ENTRIES})",
+                entries.len()
+            ),
+        });
+    }
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.is_empty() {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!("user dictionary '{key}' entry[{idx}] must not be empty"),
+            });
+        }
+        if entry.len() > MAX_USER_DICTIONARY_ENTRY_BYTES {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "user dictionary '{key}' entry[{idx}] length {} exceeds max {MAX_USER_DICTIONARY_ENTRY_BYTES} bytes",
+                    entry.len()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn format_dict_label(key: Option<&str>) -> String {
+    match key {
+        Some(k) => format!("user dictionary '{k}'"),
+        None => String::from("user dictionary"),
+    }
+}
+
+fn validate_user_dictionary_path_syntax(
+    key: Option<&str>,
+    raw_path: &str,
+) -> Result<(), ConfigError> {
+    let label = format_dict_label(key);
+    if raw_path.trim().is_empty() {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("{label} path must not be empty"),
+        });
+    }
+    if raw_path.contains('\0') {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("{label} path must not contain NUL bytes"),
+        });
+    }
+    let p = Path::new(raw_path);
+    if !p.is_absolute() && p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("{label} relative path '{raw_path}' must not contain '..'"),
+        });
+    }
+    Ok(())
+}
+
+/// Loads and parses UTF-8 newline-delimited dictionary entries from `path`.
+///
+/// Relative paths are resolved strictly under `config_dir` (rejecting `..` and symlink escapes).
+/// Strips a leading UTF-8 BOM, trims lines, skips empty and `#`-comment lines, and enforces
+/// `MAX_USER_DICTIONARY_FILE_BYTES`, `MAX_USER_DICTIONARY_ENTRIES` (before deduplication),
+/// and `MAX_USER_DICTIONARY_ENTRY_BYTES`.
+pub fn load_user_dictionary_entries(
+    path: &str,
+    config_dir: Option<&Path>,
+) -> Result<Vec<String>, ConfigError> {
+    load_user_dictionary_entries_for_key(None, path, config_dir)
+}
+
+fn load_user_dictionary_entries_for_key(
+    key: Option<&str>,
+    path: &str,
+    config_dir: Option<&Path>,
+) -> Result<Vec<String>, ConfigError> {
+    validate_user_dictionary_path_syntax(key, path)?;
+    let label = format_dict_label(key);
+    let raw = Path::new(path);
+    let resolved_path = if raw.is_absolute() {
+        let meta = fs::metadata(raw).map_err(|err| ConfigError::io(raw, err))?;
+        if !meta.is_file() {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!("{label} path '{}' is not a regular file", raw.display()),
+            });
+        }
+        raw.to_path_buf()
+    } else {
+        let Some(base_dir) = config_dir else {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "cannot resolve relative {label} path '{path}' without workspace config_dir"
+                ),
+            });
+        };
+        let canonical_base =
+            fs::canonicalize(base_dir).map_err(|err| ConfigError::io(base_dir, err))?;
+        let candidate = base_dir.join(raw);
+        let canonical_file =
+            fs::canonicalize(&candidate).map_err(|err| ConfigError::io(&candidate, err))?;
+        if !canonical_file.starts_with(&canonical_base) {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "{label} path '{path}' escapes workspace config_dir '{}'",
+                    canonical_base.display()
+                ),
+            });
+        }
+        if !canonical_file.is_file() {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "{label} path '{}' is not a regular file",
+                    canonical_file.display()
+                ),
+            });
+        }
+        canonical_file
+    };
+
+    let file =
+        fs::File::open(&resolved_path).map_err(|err| ConfigError::io(&resolved_path, err))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_USER_DICTIONARY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| ConfigError::io(&resolved_path, err))?;
+    if bytes.len() > MAX_USER_DICTIONARY_FILE_BYTES {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!(
+                "{label} file '{}' exceeds maximum size of {MAX_USER_DICTIONARY_FILE_BYTES} bytes",
+                resolved_path.display()
+            ),
+        });
+    }
+
+    let content = String::from_utf8(bytes).map_err(|err| ConfigError::InvalidConfig {
+        reason: format!(
+            "{label} file '{}' is not valid UTF-8: {err}",
+            resolved_path.display()
+        ),
+    })?;
+    let text = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+
+    let mut entries = Vec::new();
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.len() > MAX_USER_DICTIONARY_ENTRY_BYTES {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "{label} file '{}' line {} length {} exceeds max {MAX_USER_DICTIONARY_ENTRY_BYTES} bytes",
+                    resolved_path.display(),
+                    line_idx + 1,
+                    trimmed.len()
+                ),
+            });
+        }
+        entries.push(trimmed.to_owned());
+        if entries.len() > MAX_USER_DICTIONARY_ENTRIES {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "{label} file '{}' exceeds maximum of {MAX_USER_DICTIONARY_ENTRIES} non-empty entries",
+                    resolved_path.display()
+                ),
+            });
+        }
+    }
+
+    if entries.is_empty() {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!(
+                "{label} file '{}' contains no non-empty entries",
+                resolved_path.display()
+            ),
+        });
+    }
+
+    Ok(entries)
+}
+
+/// Resolves a [`UserDictionaryConfig`] (inline `entries` or external `path`) into a [`UserDictionaryRule`].
+pub fn resolve_user_dictionary_rule(
+    dict: &UserDictionaryConfig,
+    config_dir: Option<&Path>,
+) -> Result<UserDictionaryRule, ConfigError> {
+    let mut seen_keys = BTreeSet::new();
+    validate_user_dictionary_config(dict, &mut seen_keys)?;
+    let entries = match (&dict.entries, &dict.path) {
+        (Some(inline), None) => inline.clone(),
+        (None, Some(path)) => {
+            load_user_dictionary_entries_for_key(Some(&dict.key), path, config_dir)?
+        }
+        _ => unreachable!("validated above"),
+    };
+    Ok(UserDictionaryRule {
+        key: dict.key.clone(),
+        entries,
+        severity: dict.severity,
+        boundary_mode: dict.boundary_mode.into(),
+        case_insensitive: dict.case_insensitive,
+        mask_default: dict.mask_default,
+    })
 }
 
 pub(crate) fn validate_job_config(job: &JobConfig, strict_id: bool) -> Result<(), ConfigError> {

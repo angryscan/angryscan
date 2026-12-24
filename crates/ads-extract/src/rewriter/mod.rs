@@ -13,14 +13,14 @@ use std::sync::Arc;
 
 use ads_engine_rust::{
     DEFAULT_SCRATCH_MAX_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext,
-    UserSignatureInput,
+    UserDictionaryInput, UserSignatureInput,
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_pack::Detector;
 use ads_reveal::{
     DetectorCatalog, FormatRewriter, KeyLookup, LedgerMasterKey, MaskConfig, MaskDispatcher,
-    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserRegexSpec, UserSignatureSpec,
-    apply_mask_for_detector,
+    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserDictionarySpec, UserRegexSpec,
+    UserSignatureSpec, apply_mask_for_detector,
 };
 use ads_types::{FindingFlags, Hmac256};
 use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
@@ -268,6 +268,7 @@ struct CompiledTextMatcher<'a> {
     _phantom: std::marker::PhantomData<&'a ()>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn compile_text_matcher<'a>(
     targets: &[&PreparedTarget<'a>],
 ) -> RewriteResult<CompiledTextMatcher<'a>> {
@@ -277,6 +278,8 @@ fn compile_text_matcher<'a>(
     let mut regex_entries: Vec<(&UserRegexSpec, Vec<usize>)> = Vec::new();
     let mut sig_slots: BTreeMap<&str, usize> = BTreeMap::new();
     let mut sig_entries: Vec<(&UserSignatureSpec, Vec<usize>)> = Vec::new();
+    let mut dict_slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut dict_entries: Vec<(&UserDictionarySpec, Vec<usize>)> = Vec::new();
 
     for (slot_idx, target) in targets.iter().enumerate() {
         match target.rule {
@@ -310,6 +313,15 @@ fn compile_text_matcher<'a>(
                     sig_entries.push((sig, vec![slot_idx]));
                 }
             }
+            CatalogRule::UserDictionary(dict) => {
+                if let Some(&idx) = dict_slots.get(dict.key.as_str()) {
+                    dict_entries[idx].1.push(slot_idx);
+                } else {
+                    let idx = dict_entries.len();
+                    dict_slots.insert(dict.key.as_str(), idx);
+                    dict_entries.push((dict, vec![slot_idx]));
+                }
+            }
         }
     }
 
@@ -340,9 +352,18 @@ fn compile_text_matcher<'a>(
             case_insensitive: sig.case_insensitive,
         })
         .collect();
+    let dict_inputs: Vec<UserDictionaryInput<'_>> = dict_entries
+        .iter()
+        .map(|&(dict, _)| UserDictionaryInput {
+            entries: dict.entries(),
+            boundary_mode: dict.boundary_mode,
+            case_insensitive: dict.case_insensitive,
+        })
+        .collect();
 
-    let mut rule_to_target_slots =
-        Vec::with_capacity(det_entries.len() + regex_entries.len() + sig_entries.len());
+    let mut rule_to_target_slots = Vec::with_capacity(
+        det_entries.len() + regex_entries.len() + sig_entries.len() + dict_entries.len(),
+    );
     for (_, _, slots) in det_entries {
         rule_to_target_slots.push(slots);
     }
@@ -352,8 +373,11 @@ fn compile_text_matcher<'a>(
     for (_, slots) in sig_entries {
         rule_to_target_slots.push(slots);
     }
+    for (_, slots) in dict_entries {
+        rule_to_target_slots.push(slots);
+    }
 
-    let program = EngineProgram::compile(&rule_inputs, &sig_inputs)
+    let program = EngineProgram::compile_with_dictionaries(&rule_inputs, &sig_inputs, &dict_inputs)
         .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
 
     Ok(CompiledTextMatcher {

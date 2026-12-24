@@ -699,3 +699,60 @@ fn oop_pool_propagates_max_frame_payload_bytes_and_handles_oversized_response() 
         .expect("resolved text");
     assert_eq!(resolved.text, "resolved-leaf");
 }
+
+#[test]
+fn register_oop_validator_dispatches_and_trips_disabled_faulted() {
+    use ads_plugin::{PluginSupervisor, PluginValidatorDispatcher};
+    use ads_plugin_runtime::register_oop_validator;
+    use ads_validate::CustomValidator;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Quiet));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        memory_profile: MemoryProfile::Quiet,
+        frame_deadline: Duration::from_secs(2),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool = Arc::new(
+        OutOfProcessPool::new(
+            "test.validator",
+            PluginKind::Validator,
+            c_fixtures::validator_cdylib_path().to_path_buf(),
+            tmp.path().to_path_buf(),
+            b"{}".to_vec(),
+            Arc::clone(&governor),
+            cfg,
+        )
+        .expect("create validator oop pool"),
+    );
+
+    let mut dispatcher = PluginValidatorDispatcher::new();
+    let supervisor =
+        PluginSupervisor::with_default_threshold("test.validator", PluginKind::Validator, governor);
+    register_oop_validator(&mut dispatcher, pool, supervisor, 0);
+
+    assert!(dispatcher.handles_plugin("test.validator"));
+    let mut out = [Verdict::Unknown; 2];
+    dispatcher.validate_batch(
+        "test.validator",
+        "ru.inn",
+        &[b"OK:123", b"NO:456"],
+        &mut out,
+    );
+    assert_eq!(out, [Verdict::Pass, Verdict::Fail]);
+
+    // 3 consecutive faults must trip DisabledFaulted with fail-open Verdict::Unknown.
+    for _ in 0..3 {
+        let mut bad = [Verdict::Fail; 1];
+        dispatcher.validate_batch("test.validator", "ru.inn", &[b"BAD_VERDICT"], &mut bad);
+        assert_eq!(bad, [Verdict::Unknown]);
+    }
+    let summary = dispatcher
+        .fault_summary("test.validator")
+        .expect("fault summary");
+    assert!(summary.disabled_faulted);
+    assert_eq!(summary.fault_count, 3);
+}

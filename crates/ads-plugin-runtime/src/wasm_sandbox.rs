@@ -20,7 +20,7 @@ use ads_plugin::{
     ADS_SKIP_REASON_ESCALATION_UNAVAILABLE, ADS_SKIP_REASON_NONE,
     ADS_SKIP_REASON_PRE_SCAN_FILTERED, ADS_SKIP_REASON_UNCHANGED_INCREMENTAL,
     DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginError, PluginKind,
-    PluginState, PluginSupervisor, PluginValidatorDispatcher, SupervisorCallError, pool_for_kind,
+    PluginState, PluginSupervisor, PluginValidatorDispatcher, pool_for_kind,
 };
 use ads_types::{LocatorSegment, PluginFaultSummary};
 use ads_validate::Verdict;
@@ -1250,7 +1250,7 @@ pub fn register_wasm_validator(
         move |_plugin_id, detector_key, candidates, _lease| {
             sandbox
                 .validate_batch(detector_key, candidates, None)
-                .map_err(|err| SupervisorCallError::PluginError(err.to_string()))
+                .map_err(crate::adapters::map_plugin_error_to_supervisor)
         },
     );
 }
@@ -1268,7 +1268,7 @@ pub fn register_native_validator(
         move |_plugin_id, detector_key, candidates, _lease| {
             plugin
                 .validate_batch(detector_key, candidates)
-                .map_err(|err| SupervisorCallError::PluginError(err.to_string()))
+                .map_err(crate::adapters::map_plugin_error_to_supervisor)
         },
     );
 }

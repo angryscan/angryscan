@@ -43,6 +43,14 @@ pub enum AppError {
     #[error(transparent)]
     Bundle(#[from] ads_plugin::BundleError),
 
+    /// TUF v1.0.x repository metadata verification or transport error.
+    #[error(transparent)]
+    Tuf(#[from] ads_plugin::tuf::TufError),
+
+    /// Requested registry transport scheme is unsupported or disabled at compile time.
+    #[error("unsupported registry transport: {0}")]
+    UnsupportedTransport(String),
+
     /// Post-scan or streaming export error.
     #[error(transparent)]
     Export(#[from] ads_export::ExportError),

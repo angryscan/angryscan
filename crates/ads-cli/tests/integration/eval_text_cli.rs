@@ -11,10 +11,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-fn angryscan_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_angryscan"))
-}
-
 fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
@@ -94,7 +90,7 @@ tests:
     let pk_out_path = dir.join("pack.pub");
     fs::write(&sk_path, hex::encode(signing_key.to_bytes())).expect("write pack.key");
 
-    let output = Command::new(angryscan_bin())
+    let output = crate::angryscan_cmd()
         .args([
             "pack",
             "build",
@@ -305,7 +301,7 @@ estimated_rss_mib = 64
 }
 
 fn run_eval_text(cwd: &Path, args: &[&str], stdin_jsonl: &str) -> std::process::Output {
-    let mut child = Command::new(angryscan_bin())
+    let mut child = crate::angryscan_cmd()
         .current_dir(cwd)
         .arg("eval-text")
         .args(args)
@@ -326,7 +322,7 @@ fn run_eval_text(cwd: &Path, args: &[&str], stdin_jsonl: &str) -> std::process::
 #[test]
 fn eval_text_is_hidden_ephemeral_and_supports_text_record_scores_and_security_gates() {
     // 0. Hidden from top-level --help.
-    let help = Command::new(angryscan_bin())
+    let help = crate::angryscan_cmd()
         .arg("--help")
         .output()
         .expect("run --help");
@@ -607,7 +603,7 @@ fn eval_text_flushes_each_line_persistently_handles_chunk_fallback_and_multitarg
     fs::write(custom_dir.join("bundle-index.sig"), multi_sig.to_bytes()).unwrap();
 
     // 2. Persistent line-by-line JSONL exchange (stdin stays open while reading each response line).
-    let mut child = Command::new(angryscan_bin())
+    let mut child = crate::angryscan_cmd()
         .current_dir(&clean_cwd)
         .args([
             "eval-text",

@@ -17,19 +17,23 @@ use clap::{CommandFactory, Parser};
 use serde_json::Value;
 use tempfile::TempDir;
 
-fn angryscan_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_angryscan")
+fn open_portable_isolated(ws: &Path) -> Workspace {
+    Workspace::open_with_keystore(
+        WorkspaceOpenOptions::portable(ws),
+        Box::new(ads_app::InMemoryKeystoreBackend::unavailable()),
+    )
+    .unwrap()
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(angryscan_bin())
+    crate::angryscan_cmd()
         .args(args)
         .output()
         .expect("failed to execute angryscan binary")
 }
 
 fn run_cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(angryscan_bin());
+    let mut cmd = crate::angryscan_cmd();
     cmd.args(args);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -38,7 +42,7 @@ fn run_cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
 }
 
 fn run_cli_with_stdin(args: &[&str], stdin_bytes: &[u8]) -> Output {
-    let mut child = Command::new(angryscan_bin())
+    let mut child = crate::angryscan_cmd()
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1204,8 +1208,7 @@ fn export_all_five_formats_group_by_reveal_and_paused_hint() {
     );
 
     // 8. Paused scan export --group-by value fails with cli-hint-resume-scan
-    let ws_opts = WorkspaceOpenOptions::portable(&ws);
-    let facade_ws = Workspace::open(ws_opts).unwrap();
+    let facade_ws = open_portable_isolated(&ws);
     let big_file = data.join("big.txt");
     write_file(&big_file, &"ИНН 500100732259\n".repeat(4096).into_bytes());
     let session = start_scan(
@@ -1667,7 +1670,7 @@ fn facade_resume_and_cli_resume_completes_paused_scan() {
     let data = tmp.path().join("resume_data");
     write_file(&data.join("a.txt"), "ИНН 500100732259\n".as_bytes());
 
-    let facade_ws = Workspace::open(WorkspaceOpenOptions::portable(&ws)).unwrap();
+    let facade_ws = open_portable_isolated(&ws);
     let big_file = data.join("big.txt");
     write_file(&big_file, &"ИНН 500100732259\n".repeat(4096).into_bytes());
     let session = start_scan(
@@ -1821,7 +1824,7 @@ fn scan_stall_timeout_zero_canonical_status_and_job_trigger() {
             );
         }
 
-        let child = Command::new(angryscan_bin())
+        let child = crate::angryscan_cmd()
             .args([
                 "--workspace",
                 ws.to_str().unwrap(),
@@ -1935,7 +1938,7 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
         .to_owned();
 
     // Create a crashed Running scan (lock released) and a terminal Failed scan
-    let facade_ws = Workspace::open(WorkspaceOpenOptions::portable(&ws)).unwrap();
+    let facade_ws = open_portable_isolated(&ws);
     let crashed_ulid = "01ARZ3NDEKTSV4RRFFQ69CRASH1";
     let crashed_store = ScanStore::create(
         facade_ws.paths().data_dir(),
@@ -2457,7 +2460,7 @@ fn mask_dry_run_hardlink_mask_char_preserve_format_and_redact_label() {
 fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_uri() {
     use ads_app::{
         FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ReadPlan, ResultSink,
-        ScanLifecycleState, Severity, Workspace, WorkspaceOpenOptions,
+        ScanLifecycleState, Severity,
     };
     use ads_store::{ScanStore, ScanStoreConfig};
     use ads_types::{
@@ -2475,7 +2478,7 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
     let a_text = "card 4276 3800 1234 5679 ok\n";
     fs::write(&a_path, a_text.as_bytes()).unwrap();
 
-    let ws = Workspace::open(WorkspaceOpenOptions::portable(&ws_dir)).unwrap();
+    let ws = open_portable_isolated(&ws_dir);
     let key = ws.active_key();
     let key_id = *key.key_id();
     let plan = ws.plan();
@@ -2891,7 +2894,6 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
     use ads_app::{
         ContextDisplayMode, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus, ReadPlan,
         ResultSink, RevealContextOptions, RevealContextOutcome, ScanLifecycleState, Severity,
-        Workspace, WorkspaceOpenOptions,
     };
     use ads_reveal::CONTEXT_REDACTED_ML_LEDGER_UNAVAILABLE;
     use ads_store::{ActiveAnalyzerMeta, ScanStore, ScanStoreConfig};
@@ -2915,7 +2917,7 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
     fs::write(&txt_path, line).unwrap();
     let file_uri = format!("file://{}", txt_path.display());
 
-    let ws = Workspace::open(WorkspaceOpenOptions::portable(&ws_dir)).unwrap();
+    let ws = open_portable_isolated(&ws_dir);
     let plan = ws.plan();
     let det_id = plan.find_detector("card.pan").unwrap();
     let key = ws.active_key();

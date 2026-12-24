@@ -160,8 +160,9 @@ impl<'a> RevealContextService<'a> {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        let plan = self.workspace.plan();
-        let siblings = build_sibling_findings(&all_findings, &meta, &plan);
+        let plan_state = self.workspace.plan_state();
+        let plan = &plan_state.plan;
+        let siblings = build_sibling_findings(&all_findings, &meta, plan);
         let ledger_truncated = summary
             .object_flags
             .contains(ObjectFlags::LOCATORS_TRUNCATED);
@@ -173,8 +174,8 @@ impl<'a> RevealContextService<'a> {
         };
         let file_path = parsed_path.as_deref().unwrap_or_else(|| Path::new(""));
         let resolver = self.workspace.build_format_resolver();
-        let service =
-            CoreRevealContextService::new(Arc::clone(&plan)).with_resolver(Box::new(resolver));
+        let service = CoreRevealContextService::from_catalog(plan_state.catalog().clone())
+            .with_resolver(Box::new(resolver));
         let effective_validator = options.custom_validator.or_else(|| {
             self.workspace
                 .custom_validator()
@@ -195,7 +196,7 @@ impl<'a> RevealContextService<'a> {
                 &finding.detector_key,
                 finding.detector_id,
                 &meta.detector_manifest,
-                &plan,
+                plan,
             );
             let scan_had_analyzers = options.scan_had_analyzers.unwrap_or_else(|| {
                 !meta.active_analyzers.is_empty()
@@ -256,16 +257,20 @@ impl<'a> RevealContextService<'a> {
         encoding: Option<String>,
         options: &RevealContextOptions<'_>,
     ) -> Result<RevealContextOutcome, AppError> {
-        let plan = self.workspace.plan();
-        let detector_key =
-            resolve_detector_key(&finding.detector_key, finding.detector_id, &[], &plan);
+        let plan_state = self.workspace.plan_state();
+        let detector_key = resolve_detector_key(
+            &finding.detector_key,
+            finding.detector_id,
+            &[],
+            &plan_state.plan,
+        );
         if detector_key.is_empty() {
             return Ok(RevealContextOutcome::DetectorNotFound);
         }
         let scan_had_analyzers = self.infer_direct_scan_had_analyzers(finding, options);
 
         Ok(self.execute_reveal_request(
-            &plan,
+            plan_state.catalog(),
             file_path,
             None,
             finding,
@@ -291,9 +296,13 @@ impl<'a> RevealContextService<'a> {
         encoding: Option<String>,
         options: &RevealContextOptions<'_>,
     ) -> Result<RevealContextOutcome, AppError> {
-        let plan = self.workspace.plan();
-        let detector_key =
-            resolve_detector_key(&finding.detector_key, finding.detector_id, &[], &plan);
+        let plan_state = self.workspace.plan_state();
+        let detector_key = resolve_detector_key(
+            &finding.detector_key,
+            finding.detector_id,
+            &[],
+            &plan_state.plan,
+        );
         if detector_key.is_empty() {
             return Ok(RevealContextOutcome::DetectorNotFound);
         }
@@ -301,7 +310,7 @@ impl<'a> RevealContextService<'a> {
 
         if is_non_file_uri(source_uri) {
             return Ok(self.execute_reveal_request(
-                &plan,
+                plan_state.catalog(),
                 Path::new(""),
                 Some(source_uri),
                 finding,
@@ -317,7 +326,7 @@ impl<'a> RevealContextService<'a> {
 
         let file_path = parse_file_uri_to_path(source_uri)?;
         Ok(self.execute_reveal_request(
-            &plan,
+            plan_state.catalog(),
             &file_path,
             Some(source_uri),
             finding,
@@ -405,14 +414,15 @@ impl<'a> RevealContextService<'a> {
         finding: &FindingRecord,
         options: &RevealContextOptions<'_>,
     ) -> Result<RevealContextOutcome, AppError> {
-        let plan = self.workspace.plan();
+        let plan_state = self.workspace.plan_state();
+        let plan = &plan_state.plan;
         let detector_key = resolve_detector_key(
             &finding.detector_key,
             finding.detector_id,
             &meta.detector_manifest,
-            &plan,
+            plan,
         );
-        let siblings = build_sibling_findings(all_findings, meta, &plan);
+        let siblings = build_sibling_findings(all_findings, meta, plan);
         let scan_had_analyzers = options.scan_had_analyzers.unwrap_or_else(|| {
             !meta.active_analyzers.is_empty()
                 || finding.flags.contains(FindingFlags::EXTERNAL_ANALYZER)
@@ -430,7 +440,7 @@ impl<'a> RevealContextService<'a> {
 
         if is_non_file_uri(&summary.uri) {
             return Ok(self.execute_reveal_request_with_provider(
-                &plan,
+                plan_state.catalog(),
                 Path::new(""),
                 Some(summary.uri.as_str()),
                 finding,
@@ -447,7 +457,7 @@ impl<'a> RevealContextService<'a> {
 
         let file_path = parse_file_uri_to_path(&summary.uri)?;
         Ok(self.execute_reveal_request_with_provider(
-            &plan,
+            plan_state.catalog(),
             &file_path,
             Some(summary.uri.as_str()),
             finding,
@@ -465,7 +475,7 @@ impl<'a> RevealContextService<'a> {
     #[allow(clippy::too_many_arguments)]
     fn execute_reveal_request(
         self,
-        plan: &Arc<ads_detect::DetectionPlan>,
+        catalog: &ads_reveal::DetectionPlanCatalog,
         file_path: &Path,
         source_uri: Option<&str>,
         finding: &FindingRecord,
@@ -482,7 +492,7 @@ impl<'a> RevealContextService<'a> {
             .clone()
             .or_else(|| self.workspace.composite_source_provider());
         self.execute_reveal_request_with_provider(
-            plan,
+            catalog,
             file_path,
             source_uri,
             finding,
@@ -500,7 +510,7 @@ impl<'a> RevealContextService<'a> {
     #[allow(clippy::too_many_arguments)]
     fn execute_reveal_request_with_provider(
         self,
-        plan: &Arc<ads_detect::DetectionPlan>,
+        catalog: &ads_reveal::DetectionPlanCatalog,
         file_path: &Path,
         source_uri: Option<&str>,
         finding: &FindingRecord,
@@ -514,8 +524,8 @@ impl<'a> RevealContextService<'a> {
         effective_provider: Option<Arc<dyn SourceLocatorProvider>>,
     ) -> RevealContextOutcome {
         let resolver = self.workspace.build_format_resolver();
-        let service =
-            CoreRevealContextService::new(Arc::clone(plan)).with_resolver(Box::new(resolver));
+        let service = CoreRevealContextService::from_catalog(catalog.clone())
+            .with_resolver(Box::new(resolver));
         let effective_validator = options.custom_validator.or_else(|| {
             self.workspace
                 .custom_validator()
@@ -570,6 +580,7 @@ fn build_sibling_findings(
                     .map(|d| d.detector.mask_default)
                     .or_else(|| plan.user_signature(det_id).map(|s| s.mask_default))
                     .or_else(|| plan.user_regex(det_id).map(|r| r.rule.mask_default))
+                    .or_else(|| plan.user_dictionary(det_id).map(|d| d.mask_default))
             })
             .unwrap_or_default();
         siblings.push(SiblingFindingSpan {

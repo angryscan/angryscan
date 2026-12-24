@@ -8,6 +8,7 @@ mod engine;
 mod exporter;
 mod extractor;
 mod reveal;
+mod validator;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -57,6 +58,10 @@ pub use engine::PluginEngineAdapter;
 pub use exporter::PluginExporterAdapter;
 pub use extractor::PluginExtractorAdapter;
 pub use reveal::PluginLocatorDelegate;
+pub use validator::{
+    PluginValidatorBackend, ValidatorRuntimeBackend, map_plugin_error_to_supervisor,
+    register_oop_validator,
+};
 
 pub(crate) const ADS_ERR_CANCELLED_STATUS: i32 = ads_plugin::ADS_ERR_CANCELLED;
 

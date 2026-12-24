@@ -20,20 +20,26 @@ pub use connections::{ConnectionService, ResolvedPluginConfig, zeroize_json_valu
 pub use error::AppError;
 pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{
-    compute_plan_fingerprint, compute_profile_plan_fingerprint,
-    compute_profile_plan_fingerprint_with_analyzers, detector_manifest_from_plan,
-    plan_options_for_sources, plan_options_from_profile,
+    ActiveValidatorFingerprintMeta, compute_plan_fingerprint, compute_profile_plan_fingerprint,
+    compute_profile_plan_fingerprint_with_analyzers, compute_profile_plan_fingerprint_with_plugins,
+    detector_manifest_from_plan, plan_options_for_sources, plan_options_for_sources_in_dir,
+    plan_options_from_profile,
 };
 pub use mask::{
     DEFAULT_MAX_REMOTE_STAGE_BYTES, MaskMode, MaskObjectDisposition, MaskObjectResult,
     MaskRequestOptions, MaskScanReport, MaskService, plan_batch_output_paths,
     resolve_single_out_path,
 };
+#[cfg(feature = "online-registry")]
+pub use plugins::HttpTufTransport;
 pub use plugins::{
-    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, ConnectorFactory,
-    ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors, LoadedWorkspaceEngines,
-    OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
-    autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless, map_compile_warning,
+    BundleInstallReport, BundleModuleSummary, BundleVerificationReport, CompositeCustomValidator,
+    ConnectorFactory, ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors,
+    LoadedWorkspaceEngines, OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
+    RegistryCatalogModule, RegistryInitReport, RegistryInstallReport, RegistryUpdateReport,
+    TufMetadataStore, autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless,
+    map_compile_warning, open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
+    try_registry_candidates,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use secrets::{
@@ -51,18 +57,19 @@ pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceO
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
     ConfigError, ConnectionConfig, ExtractorTierSetting, IsolationOverride, JobConfig, Localizer,
-    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, PluginStateConfig,
-    PluginTrustConfig, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry,
-    ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
-    UserRegexConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
-    validate_connection_config,
+    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, PluginRegistryConfig,
+    PluginStateConfig, PluginTrustConfig, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION,
+    ScanIndexEntry, ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef,
+    TrustConfig, UserDictionaryConfig, UserRegexConfig, WorkspaceConfig, WorkspaceMode,
+    WorkspacePaths, WorkspaceStore, validate_connection_config,
 };
 pub use ads_detect::{
     AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, BackendDiagnostics,
     BackendEngineMeta, CandidateBackend, CandidateCompileWarning, CandidateProgram, CandidateRule,
-    CandidateScratch, CompiledUserRegex, DEFAULT_SCRATCH_MAX_BYTES, DenseDfaStatus, DetectionPlan,
-    DetectionPlanDiagnostics, EngineTier, ExternalSpanSignal, PlanOptions, RuleEnginePlacement,
-    ScanProfile, ScratchBudget, UserRegexRule, UserRuleDiagnostic, UserSignature,
+    CandidateScratch, CompiledUserDictionary, CompiledUserRegex, DEFAULT_SCRATCH_MAX_BYTES,
+    DenseDfaStatus, DetectionPlan, DetectionPlanDiagnostics, EngineTier, ExternalSpanSignal,
+    PlanOptions, RuleEnginePlacement, ScanProfile, ScratchBudget, UserDictionaryRule,
+    UserRegexRule, UserRuleDiagnostic, UserSignature,
 };
 pub use ads_export::{
     ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry,

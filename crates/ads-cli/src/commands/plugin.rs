@@ -1,12 +1,13 @@
-//! `angryscan plugin <list|info|verify|install|enable|disable|config|trust>` command definitions
-//! and handlers running directly over `ads_app::PluginService` without unlocking the master key
-//! or loading `.adspack` files.
+//! `angryscan plugin <list|info|verify|install|enable|disable|config|trust|registry|update|search|fetch>`
+//! command definitions and handlers running directly over `ads_app::PluginService` without unlocking
+//! the master key or loading `.adspack` files.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use ads_app::{AppError, PluginService};
+use ads_app::{AppError, PluginService, RegistryCatalogModule};
 use clap::{Args, Subcommand};
+use semver::Version;
 use serde::Serialize;
 use serde_json::Map;
 
@@ -90,6 +91,84 @@ pub enum PluginCommand {
     },
     /// Manage trusted Ed25519 public keys in `plugins/trust.toml`.
     Trust(PluginTrustArgs),
+    /// Manage the local TUF plugin registry (`init`, `list`).
+    Registry(PluginRegistryArgs),
+    /// Refresh local TUF plugin registry metadata without installing or enabling plugins.
+    Update {
+        /// Override registry mirror URL for this refresh.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Allow plain `http://` registry URLs (not recommended outside local dev/test).
+        #[arg(long)]
+        allow_insecure_http: bool,
+    },
+    /// Search locally cached TUF registry modules by substring (offline).
+    Search {
+        /// Optional case-insensitive substring matching `id`, `kind`, or `target_triple`.
+        #[arg(value_name = "QUERY")]
+        query: Option<String>,
+        /// Filter results to a specific target triple.
+        #[arg(long, value_name = "TRIPLE")]
+        target: Option<String>,
+    },
+    /// Download, double-verify, and install a plugin module from the cached TUF registry.
+    Fetch {
+        /// Plugin module identifier to fetch.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Exact semantic version to fetch (defaults to highest compatible `SemVer`).
+        #[arg(long, value_name = "SEMVER")]
+        version: Option<Version>,
+        /// Override target triple (defaults to host native target with `wasm32-wasip2` fallback).
+        #[arg(long, value_name = "TRIPLE")]
+        target: Option<String>,
+        /// Override registry mirror URL for this download.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Allow plain `http://` registry URLs (not recommended outside local dev/test).
+        #[arg(long)]
+        allow_insecure_http: bool,
+        /// Enable strictly `<ID>` in `plugins/state.toml` after installation.
+        #[arg(long)]
+        enable: bool,
+    },
+}
+
+/// `angryscan plugin registry` subcommand container.
+#[derive(Debug, Args)]
+pub struct PluginRegistryArgs {
+    /// Registry operation.
+    #[command(subcommand)]
+    pub command: PluginRegistryCommand,
+}
+
+/// Subcommands under `angryscan plugin registry`.
+#[derive(Debug, Subcommand)]
+pub enum PluginRegistryCommand {
+    /// Bootstrap the local TUF plugin registry from a `root.json` file.
+    Init {
+        /// Path to the bootstrap TUF `root.json` file.
+        #[arg(long, value_name = "FILE")]
+        root: PathBuf,
+        /// Default TUF registry mirror URL (`https://...`, `file:///...`).
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Expected Ed25519 public key (64-hex string or `.pub` file) verifying `root.json`.
+        #[arg(long, value_name = "HEX_OR_FILE")]
+        pubkey: Option<String>,
+        /// Also persist `--pubkey` into `plugins/trust.toml` for `.adsbundle` verification.
+        #[arg(long, requires = "pubkey")]
+        trust: bool,
+        /// Accept bootstrap `root.json` without verifying against a trusted public key (emits warning).
+        #[arg(long, conflicts_with = "pubkey")]
+        trust_root: bool,
+    },
+    /// List all plugin modules in the locally cached TUF `targets.json` (offline).
+    List {
+        /// Filter results to a specific target triple.
+        #[arg(long, value_name = "TRIPLE")]
+        target: Option<String>,
+    },
 }
 
 /// `angryscan plugin trust` subcommand container.
@@ -165,6 +244,32 @@ pub fn execute_plugin(global: &GlobalArgs, args: PluginArgs) -> CmdResult {
         PluginCommand::Disable { id } => cmd_disable(svc, &id, global, &localizer)?,
         PluginCommand::Config { id, set } => cmd_config(svc, &id, &set, global, &localizer)?,
         PluginCommand::Trust(trust_args) => cmd_trust(svc, trust_args, global, &localizer)?,
+        PluginCommand::Registry(reg_args) => cmd_registry(svc, reg_args, global, &localizer)?,
+        PluginCommand::Update {
+            url,
+            allow_insecure_http,
+        } => cmd_update(svc, url.as_deref(), allow_insecure_http, global, &localizer)?,
+        PluginCommand::Search { query, target } => {
+            cmd_search(svc, query.as_deref(), target.as_deref(), global, &localizer)?;
+        }
+        PluginCommand::Fetch {
+            id,
+            version,
+            target,
+            url,
+            allow_insecure_http,
+            enable,
+        } => cmd_fetch(
+            svc,
+            &id,
+            version.as_ref(),
+            target.as_deref(),
+            url.as_deref(),
+            allow_insecure_http,
+            enable,
+            global,
+            &localizer,
+        )?,
     }
 
     Ok(ExitCode::SUCCESS)
@@ -474,4 +579,156 @@ fn cmd_trust(
             Ok(())
         }
     }
+}
+
+fn cmd_registry(
+    svc: PluginService<'_>,
+    args: PluginRegistryArgs,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match args.command {
+        PluginRegistryCommand::Init {
+            root,
+            url,
+            pubkey,
+            trust,
+            trust_root,
+        } => {
+            let report = svc
+                .registry_init(&root, url.as_deref(), pubkey.as_deref(), trust, trust_root)
+                .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+            for w in &report.warnings {
+                eprintln!("{w}");
+            }
+            if global.json {
+                return print_json(&report);
+            }
+            println!(
+                "initialized plugin registry (root_version={}, consistent_snapshot={})",
+                report.root_version, report.consistent_snapshot
+            );
+            if let Some(u) = &report.url {
+                println!("default_url: {u}");
+            }
+            if report.trusted_bundle_key_added {
+                println!("trusted bundle key added to plugins/trust.toml");
+            }
+            Ok(())
+        }
+        PluginRegistryCommand::List { target } => {
+            let modules = svc
+                .registry_list(target.as_deref())
+                .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+            print_registry_catalog(&modules, global)
+        }
+    }
+}
+
+fn cmd_update(
+    svc: PluginService<'_>,
+    url: Option<&str>,
+    allow_insecure_http: bool,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = svc
+        .registry_update(url, allow_insecure_http)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    if global.json {
+        return print_json(&report);
+    }
+    println!(
+        "updated plugin registry metadata from {} (root={}, timestamp={}, snapshot={}, targets={}, modules={})",
+        report.source_url,
+        report.root_version,
+        report.timestamp_version,
+        report.snapshot_version,
+        report.targets_version,
+        report.module_count
+    );
+    Ok(())
+}
+
+fn cmd_search(
+    svc: PluginService<'_>,
+    query: Option<&str>,
+    target: Option<&str>,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut modules = svc
+        .registry_list(target)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+        let needle = q.to_lowercase();
+        modules.retain(|m| {
+            m.id.to_lowercase().contains(&needle)
+                || m.kind.to_lowercase().contains(&needle)
+                || m.target_triple.to_lowercase().contains(&needle)
+        });
+    }
+    print_registry_catalog(&modules, global)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_fetch(
+    svc: PluginService<'_>,
+    id: &str,
+    version: Option<&Version>,
+    target: Option<&str>,
+    url: Option<&str>,
+    allow_insecure_http: bool,
+    enable: bool,
+    global: &GlobalArgs,
+    localizer: &ads_app::Localizer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = svc
+        .registry_install(id, version, target, url, allow_insecure_http, enable)
+        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+    if global.json {
+        return print_json(&report);
+    }
+    println!(
+        "installed plugin '{}' {} ({}) from {} (bundle={}, modules={})",
+        report.plugin_id,
+        report.version,
+        report.target_triple,
+        report.source_url,
+        report.target_filename,
+        report.installed_modules.len()
+    );
+    if report.enabled {
+        println!("enabled plugin '{}'", report.plugin_id);
+    }
+    Ok(())
+}
+
+fn print_registry_catalog(
+    modules: &[RegistryCatalogModule],
+    global: &GlobalArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if global.json {
+        return print_json(&modules);
+    }
+    if modules.is_empty() {
+        println!("no registry modules found");
+        return Ok(());
+    }
+    println!(
+        "{:<26} {:<10} {:<10} {:<24} {:<10} TARGET",
+        "ID", "VERSION", "KIND", "TRIPLE", "COMPAT"
+    );
+    for m in modules {
+        println!(
+            "{:<26} {:<10} {:<10} {:<24} {:<10} {}",
+            m.id,
+            m.version,
+            m.kind,
+            m.target_triple,
+            if m.compatible_with_core { "yes" } else { "no" },
+            m.target_filename
+        );
+    }
+    Ok(())
 }

@@ -17,11 +17,13 @@ pub use contracts::{
     AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, BackendDiagnostics,
     BackendEngineMeta, CalibrationCandidate, CandidateBackend, CandidateCompileOutput,
     CandidateCompileWarning, CandidateProgram, CandidateRule, CandidateScanOutput,
-    CandidateScratch, CandidateSpan, CompiledUserRegex, DenseDfaStatus, DetectionPlanDiagnostics,
-    Engine, EngineTier, ExternalSpanSignal, Finding, FlushedStreamComponents, PlanOptions, Program,
-    RecordField, RuleEnginePlacement, RustEngineDiagnostics, ScanOutput, ScanProfile,
-    ScanWindowContext, Scratch, StreamFinding, USER_RULE_RAW_LOGIT, UserRegexRule,
-    UserRuleDiagnostic, UserSigBoundary, UserSignature, WindowScanOutput, WindowSlice,
+    CandidateScratch, CandidateSpan, CompiledUserDictionary, CompiledUserRegex, DenseDfaStatus,
+    DetectionPlanDiagnostics, Engine, EngineTier, ExternalSpanSignal, Finding,
+    FlushedStreamComponents, MAX_USER_DICTIONARY_ENTRIES, MAX_USER_DICTIONARY_ENTRY_BYTES,
+    PlanOptions, Program, RecordField, RuleEnginePlacement, RustEngineDiagnostics, ScanOutput,
+    ScanProfile, ScanWindowContext, Scratch, StreamFinding, USER_RULE_RAW_LOGIT,
+    UserDictionaryRule, UserRegexRule, UserRuleDiagnostic, UserSigBoundary, UserSignature,
+    WindowScanOutput, WindowSlice,
 };
 pub use error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 pub use plan::{

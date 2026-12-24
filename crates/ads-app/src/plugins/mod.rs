@@ -4,7 +4,9 @@
 
 mod autoload;
 mod connectors;
+mod registry_store;
 mod service;
+mod tuf_transport;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -22,6 +24,7 @@ use ads_plugin::{
 use ads_plugin_runtime::{
     LazyVerifiedInstalledModule, VerifiedInstalledModule, current_native_target_triple,
     verify_installed_module_dir, verify_installed_module_dir_lazy,
+    verify_installed_module_dir_lazy_unsigned_for_test,
 };
 use semver::Version;
 use serde::Serialize;
@@ -30,13 +33,24 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
 
-pub(crate) use autoload::autoload_workspace_plugins;
+pub(crate) use autoload::{AutoloadOptions, autoload_workspace_plugins};
 pub use autoload::{
-    LoadedWorkspaceConnectors, LoadedWorkspaceEngines, autoload_workspace_connectors_keyless,
-    autoload_workspace_engines_keyless, load_verified_engine_from_lazy,
+    CompositeCustomValidator, LoadedWorkspaceConnectors, LoadedWorkspaceEngines,
+    autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless,
+    load_verified_engine_from_lazy,
 };
 pub use connectors::{ConnectorFactory, ConnectorRegistry, OpenedConnection};
+pub use registry_store::TufMetadataStore;
 pub use service::PluginService;
+#[cfg(feature = "online-registry")]
+pub use tuf_transport::{
+    DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_READ_TIMEOUT,
+    HttpTufTransport,
+};
+pub use tuf_transport::{
+    open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
+    try_registry_candidates,
+};
 
 pub(crate) const WASM_TARGET_TRIPLE: &str = "wasm32-wasip2";
 pub(crate) const MAX_PLUGIN_META_BYTES: usize = 1024 * 1024;
@@ -118,6 +132,17 @@ pub enum PluginLoadWarning {
         /// Diagnostic reason from `probe_platform()`.
         reason: String,
     },
+    /// An autoloaded `Validator` plugin was shadowed by an explicit `WorkspaceOpenOptions::custom_validator`.
+    ValidatorShadowedByExplicit {
+        /// Plugin module ID shadowed by the explicit host validator.
+        plugin_id: String,
+    },
+    /// Test-only opt-in bypassed Ed25519 signature verification for an unsigned `Validator` plugin
+    /// (enforcing strict `OutOfProcessPool` isolation).
+    UnsignedPluginSignatureCheckBypassedForTest {
+        /// Plugin module ID loaded without signature verification.
+        plugin_id: String,
+    },
 }
 
 impl fmt::Display for PluginLoadWarning {
@@ -198,6 +223,18 @@ impl fmt::Display for PluginLoadWarning {
                 write!(
                     f,
                     "skipped engine plugin '{plugin_id}': platform unsupported ({reason})"
+                )
+            }
+            Self::ValidatorShadowedByExplicit { plugin_id } => {
+                write!(
+                    f,
+                    "autoloaded validator plugin '{plugin_id}' is shadowed by an explicit host custom_validator"
+                )
+            }
+            Self::UnsignedPluginSignatureCheckBypassedForTest { plugin_id } => {
+                write!(
+                    f,
+                    "test opt-in bypassed Ed25519 signature verification for unsigned validator plugin '{plugin_id}' (enforcing out-of-process isolation)"
                 )
             }
         }
@@ -287,6 +324,83 @@ pub struct BundleInstallReport {
     pub trusted_keys_added: Vec<String>,
 }
 
+/// Result of [`PluginService::registry_init`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistryInitReport {
+    /// Bootstrapped TUF `root.json` version.
+    pub root_version: u64,
+    /// Whether the TUF repository uses consistent snapshots.
+    pub consistent_snapshot: bool,
+    /// Effective `default_url` persisted in `plugins/registry.toml`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Whether `pubkey` was newly persisted into `plugins/trust.toml` (`trust_bundle_key = true`).
+    pub trusted_bundle_key_added: bool,
+    /// Non-fatal security/operational warnings (e.g. when `trust_root_unverified = true`).
+    pub warnings: Vec<String>,
+}
+
+/// Result of [`PluginService::registry_update`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistryUpdateReport {
+    /// Registry mirror URL that succeeded.
+    pub source_url: String,
+    /// Verified TUF `root.json` version.
+    pub root_version: u64,
+    /// Verified TUF `timestamp.json` version.
+    pub timestamp_version: u64,
+    /// Verified TUF `snapshot.json` version.
+    pub snapshot_version: u64,
+    /// Verified TUF `targets.json` version.
+    pub targets_version: u64,
+    /// Number of target `.adsbundle` entries in `targets.json`.
+    pub target_count: usize,
+    /// Total number of module descriptors across all targets in `targets.json`.
+    pub module_count: usize,
+}
+
+/// Single module entry from the locally cached TUF `targets.json` catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistryCatalogModule {
+    /// Plugin module identifier.
+    pub id: String,
+    /// Semantic version string.
+    pub version: String,
+    /// Plugin kind (`extractor`, `exporter`, `validator`, etc.).
+    pub kind: String,
+    /// Plugin ABI (`native-c-abi` or `wasm-wit`).
+    pub abi: String,
+    /// Target triple (or `"wasm32-wasip2"`).
+    pub target_triple: String,
+    /// Core version compatibility requirement string.
+    pub requires_core: String,
+    /// Target `.adsbundle` filename in `targets.json`.
+    pub target_filename: String,
+    /// Target `.adsbundle` archive size in bytes.
+    pub size_bytes: u64,
+    /// Whether `requires_core` matches the current host core version.
+    pub compatible_with_core: bool,
+}
+
+/// Result of [`PluginService::registry_install`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RegistryInstallReport {
+    /// Requested plugin module identifier.
+    pub plugin_id: String,
+    /// Installed module semantic version string.
+    pub version: String,
+    /// Selected target triple.
+    pub target_triple: String,
+    /// Downloaded target `.adsbundle` filename.
+    pub target_filename: String,
+    /// Registry mirror URL that served the `.adsbundle`.
+    pub source_url: String,
+    /// All modules installed from the downloaded `.adsbundle`.
+    pub installed_modules: Vec<BundleModuleSummary>,
+    /// Whether `plugin_id` was enabled in `plugins/state.toml`.
+    pub enabled: bool,
+}
+
 /// Detailed metadata for an installed plugin module directory (`plugins/modules/<id>/`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -342,6 +456,29 @@ pub fn verify_installed_module_auto_target_lazy(
             if msg.contains("not found in bundle-index.json") =>
         {
             verify_installed_module_dir_lazy(module_dir, module_id, WASM_TARGET_TRIPLE, trust_store)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Test-only helper counterpart of [`verify_installed_module_auto_target_lazy`] that validates
+/// `bundle-index.json` schema and artifact/companion SHA-256 digests without verifying
+/// `bundle-index.sig`, returning [`NativeTrustOrigin::Untrusted`].
+pub(crate) fn verify_installed_module_auto_target_lazy_unsigned_for_test(
+    module_dir: &Path,
+    module_id: &str,
+) -> Result<LazyVerifiedInstalledModule, BundleError> {
+    let native_target = current_native_target_triple();
+    match verify_installed_module_dir_lazy_unsigned_for_test(module_dir, module_id, native_target) {
+        Ok(v) => Ok(v),
+        Err(BundleError::InvalidRegistryIndex(msg))
+            if msg.contains("not found in bundle-index.json") =>
+        {
+            verify_installed_module_dir_lazy_unsigned_for_test(
+                module_dir,
+                module_id,
+                WASM_TARGET_TRIPLE,
+            )
         }
         Err(err) => Err(err),
     }

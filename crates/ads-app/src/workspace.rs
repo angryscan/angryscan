@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ads_config::{
@@ -22,8 +22,8 @@ use ads_extract::{
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{
-    CompositeSourceLocatorProvider, KeyLookup, KeyProviderWarning, KeySource, KeyStore,
-    LedgerMasterKey, OsKeystoreBackend, SourceLocatorProvider,
+    CompositeSourceLocatorProvider, DetectionPlanCatalog, KeyLookup, KeyProviderWarning, KeySource,
+    KeyStore, LedgerMasterKey, OsKeystoreBackend, SourceLocatorProvider,
 };
 use ads_validate::CustomValidator;
 use arc_swap::ArcSwap;
@@ -31,11 +31,12 @@ use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::fingerprint::{
-    collect_active_analyzer_fingerprint_meta, compute_pack_snapshot_digest_hex,
-    compute_profile_plan_fingerprint_with_analyzers, plan_options_for_sources,
+    ActiveValidatorFingerprintMeta, collect_active_analyzer_fingerprint_meta,
+    compute_pack_snapshot_digest_hex, compute_profile_plan_fingerprint_with_plugins,
+    plan_options_for_sources_in_dir,
 };
 use crate::plugins::{
-    ConnectorFactory, ConnectorRegistry, PluginLoadWarning, PluginService,
+    AutoloadOptions, ConnectorFactory, ConnectorRegistry, PluginLoadWarning, PluginService,
     autoload_workspace_plugins, map_compile_warning,
 };
 
@@ -82,6 +83,7 @@ impl KeyLookup for WorkspaceKeyRegistry {
 }
 
 /// Options for opening a [`Workspace`].
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkspaceOpenOptions {
     /// Workspace storage mode (`Portable` or `Installed`).
     pub mode: WorkspaceMode,
@@ -111,6 +113,14 @@ pub struct WorkspaceOpenOptions {
     pub governor_override: Option<Arc<MemoryGovernor>>,
     /// Optional external [`CustomValidator`] invoked during scans opened from this workspace.
     pub custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    /// When `true`, skips autoloading of installed `PluginKind::Validator` plugins while
+    /// preserving any explicit [`Self::custom_validator`] (unlike [`Self::disable_engines`] and
+    /// [`Self::disable_analyzers`], which also disable explicit backends).
+    pub disable_validators: bool,
+    /// Test-only opt-in allowing unsigned `NativeCAbi` `PluginKind::Validator` modules to load
+    /// strictly in `OutOfProcessPool` (`Untrusted` + `InProcess` still fails fast with
+    /// `IsolationPolicyViolation`). Never exposed in CLI flags or workspace TOML.
+    pub allow_unsigned_plugins_for_test: bool,
     /// Optional [`ExtractorRegistry`] overriding the built-in extractors for scans opened from this workspace.
     pub extractor_registry: Option<Arc<ExtractorRegistry>>,
     /// Optional external [`AttemptObserver`] observing extractor attempts across scans opened from this workspace.
@@ -146,6 +156,8 @@ impl Default for WorkspaceOpenOptions {
             memory_profile_override: None,
             governor_override: None,
             custom_validator: None,
+            disable_validators: false,
+            allow_unsigned_plugins_for_test: false,
             extractor_registry: None,
             attempt_observer: None,
             source_locator_providers: Vec::new(),
@@ -199,6 +211,11 @@ impl fmt::Debug for WorkspaceOpenOptions {
             .field("memory_profile_override", &self.memory_profile_override)
             .field("has_governor_override", &self.governor_override.is_some())
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("disable_validators", &self.disable_validators)
+            .field(
+                "allow_unsigned_plugins_for_test",
+                &self.allow_unsigned_plugins_for_test,
+            )
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
             .field("source_locator_providers", &provider_names)
@@ -258,6 +275,17 @@ pub struct LoadedPlanState {
     pub scan_profile: ScanProfile,
     /// Deterministic 32-byte SHA-256 fingerprint of the active plan, options, and profile.
     pub plan_fingerprint: [u8; 32],
+    /// Lazily-initialized [`DetectionPlanCatalog`] sharing `OnceLock` user-dictionary caches across
+    /// Reveal, Mask, and Export calls for this plan.
+    catalog: DetectionPlanCatalog,
+}
+
+impl LoadedPlanState {
+    /// Returns the shared [`DetectionPlanCatalog`] bound to `self.plan`.
+    #[must_use]
+    pub const fn catalog(&self) -> &DetectionPlanCatalog {
+        &self.catalog
+    }
 }
 
 /// Central L2 workspace facade holding configuration, localization, keys, and a hot-reloadable
@@ -275,6 +303,7 @@ pub struct Workspace {
     candidate_backends: Arc<[Arc<dyn CandidateBackend>]>,
     analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]>,
     custom_validator: Option<Arc<dyn CustomValidator + Send + Sync>>,
+    active_validators: Arc<[ActiveValidatorFingerprintMeta]>,
     extractor_registry: Option<Arc<ExtractorRegistry>>,
     attempt_observer: Option<Arc<dyn AttemptObserver + Send + Sync>>,
     source_locator_providers: Arc<[Arc<dyn SourceLocatorProvider>]>,
@@ -301,6 +330,7 @@ impl fmt::Debug for Workspace {
             .field("candidate_backends_count", &self.candidate_backends.len())
             .field("analyzer_backends_count", &self.analyzer_backends.len())
             .field("has_custom_validator", &self.custom_validator.is_some())
+            .field("active_validators_count", &self.active_validators.len())
             .field("has_extractor_registry", &self.extractor_registry.is_some())
             .field("has_attempt_observer", &self.attempt_observer.is_some())
             .field(
@@ -338,6 +368,7 @@ impl Workspace {
 
     /// Opens a workspace, loading config, localization, master key, scan profile, `.adspack`s,
     /// and compiling the initial [`DetectionPlan`].
+    #[allow(clippy::too_many_lines)]
     pub fn open(options: WorkspaceOpenOptions) -> Result<Self, AppError> {
         let store = WorkspaceStore::from_mode(options.mode);
         if options.init_dirs {
@@ -381,22 +412,29 @@ impl Workspace {
         let autoloaded = autoload_workspace_plugins(
             &store,
             &governor,
-            memory_profile,
-            options.disable_engines,
-            options.candidate_backends,
-            options.disable_analyzers,
-            options.analyzer_backends,
-            options.extractor_registry,
-            options.attempt_observer,
-            options.locator_delegates,
-            options.exporter_registry,
-            options.connector_factories,
+            AutoloadOptions {
+                memory_profile,
+                disable_engines: options.disable_engines,
+                explicit_candidate_backends: options.candidate_backends,
+                disable_analyzers: options.disable_analyzers,
+                explicit_analyzer_backends: options.analyzer_backends,
+                disable_validators: options.disable_validators,
+                allow_unsigned_plugins_for_test: options.allow_unsigned_plugins_for_test,
+                explicit_custom_validator: options.custom_validator,
+                explicit_extractor_registry: options.extractor_registry,
+                explicit_attempt_observer: options.attempt_observer,
+                explicit_locator_delegates: options.locator_delegates,
+                explicit_exporter_registry: options.exporter_registry,
+                connector_factories: options.connector_factories,
+            },
         )?;
         let candidate_backends: Arc<[Arc<dyn CandidateBackend>]> =
             Arc::from(autoloaded.candidate_backends);
         let analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]> =
             Arc::from(autoloaded.analyzer_backends);
         let active_analyzer_meta = collect_active_analyzer_fingerprint_meta(&analyzer_backends);
+        let active_validators: Arc<[ActiveValidatorFingerprintMeta]> =
+            Arc::from(autoloaded.active_validators);
         let locator_delegates: Arc<[Arc<dyn LocatorResolverDelegate>]> =
             Arc::from(autoloaded.locator_delegates);
         let exporter_registry = autoloaded.exporter_registry;
@@ -407,6 +445,7 @@ impl Workspace {
             &options.host_capabilities,
             &candidate_backends,
             &active_analyzer_meta,
+            &active_validators,
             profile,
         )?;
         let plan_swap = Arc::new(ArcSwap::from(Arc::clone(&state.plan)));
@@ -423,7 +462,8 @@ impl Workspace {
             host_capabilities: options.host_capabilities,
             candidate_backends,
             analyzer_backends,
-            custom_validator: options.custom_validator,
+            custom_validator: autoloaded.custom_validator,
+            active_validators,
             extractor_registry: autoloaded.extractor_registry,
             attempt_observer: autoloaded.attempt_observer,
             source_locator_providers,
@@ -455,6 +495,12 @@ impl Workspace {
     #[must_use]
     pub const fn custom_validator(&self) -> Option<&Arc<dyn CustomValidator + Send + Sync>> {
         self.custom_validator.as_ref()
+    }
+
+    /// Returns the active autoloaded validator fingerprint metadata registered on this workspace.
+    #[must_use]
+    pub fn active_validators(&self) -> &[ActiveValidatorFingerprintMeta] {
+        &self.active_validators
     }
 
     /// Returns the optional [`ExtractorRegistry`] registered on this workspace.
@@ -578,6 +624,13 @@ impl Workspace {
     #[must_use]
     pub fn plan(&self) -> Arc<DetectionPlan> {
         Arc::clone(&self.state_swap.load().plan)
+    }
+
+    /// Returns a cheap clone of the currently active [`DetectionPlanCatalog`], sharing lazily
+    /// initialized `UserDictionarySpec` caches across calls for the active plan.
+    #[must_use]
+    pub fn plan_catalog(&self) -> DetectionPlanCatalog {
+        self.state_swap.load().catalog.clone()
     }
 
     /// Returns an `Arc` clone of the currently active [`LoadedPlanState`].
@@ -706,6 +759,7 @@ impl Workspace {
         let active_analyzer_meta =
             collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
         let state = build_plan_from_shared_packs(
+            Some(self.store.paths().config_dir()),
             Arc::clone(&current.packs),
             current.source_paths.clone(),
             current.origin,
@@ -715,6 +769,7 @@ impl Workspace {
             &self.host_capabilities,
             &self.candidate_backends,
             &active_analyzer_meta,
+            &self.active_validators,
             profile,
         )?;
         let next_state = Arc::new(state);
@@ -737,6 +792,7 @@ impl Workspace {
             &self.host_capabilities,
             &self.candidate_backends,
             &active_analyzer_meta,
+            &self.active_validators,
             profile,
         )?;
         let next_state = Arc::new(state);
@@ -842,6 +898,7 @@ fn compile_plan_and_state(
     host_capabilities: &BTreeSet<String>,
     candidate_backends: &[Arc<dyn CandidateBackend>],
     active_analyzers: &[AnalyzerFingerprintMeta],
+    active_validators: &[ActiveValidatorFingerprintMeta],
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
     let LoadedPacks {
@@ -856,6 +913,7 @@ fn compile_plan_and_state(
     let shared_packs: Arc<Vec<Arc<Pack>>> = Arc::new(packs.into_iter().map(Arc::new).collect());
 
     build_plan_from_shared_packs(
+        Some(store.paths().config_dir()),
         shared_packs,
         source_paths,
         origin,
@@ -865,12 +923,14 @@ fn compile_plan_and_state(
         host_capabilities,
         candidate_backends,
         active_analyzers,
+        active_validators,
         profile,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_plan_from_shared_packs(
+    config_dir: Option<&Path>,
     shared_packs: Arc<Vec<Arc<Pack>>>,
     source_paths: Vec<PathBuf>,
     origin: PackDiscoveryOrigin,
@@ -880,6 +940,7 @@ fn build_plan_from_shared_packs(
     host_capabilities: &BTreeSet<String>,
     candidate_backends: &[Arc<dyn CandidateBackend>],
     active_analyzers: &[AnalyzerFingerprintMeta],
+    active_validators: &[ActiveValidatorFingerprintMeta],
     profile: ScanProfileConfig,
 ) -> Result<LoadedPlanState, AppError> {
     let sources: Vec<(PackSourceKind, Arc<Pack>)> = shared_packs
@@ -887,7 +948,8 @@ fn build_plan_from_shared_packs(
         .map(|pack| (PackSourceKind::External, Arc::clone(pack)))
         .collect();
 
-    let plan_options = plan_options_for_sources(&profile, &sources, host_capabilities)?;
+    let plan_options =
+        plan_options_for_sources_in_dir(&profile, config_dir, &sources, host_capabilities)?;
     let scan_profile: ScanProfile = profile.scan_profile.into();
     let plan = Arc::new(DetectionPlan::from_sources_with_backends(
         sources,
@@ -895,13 +957,15 @@ fn build_plan_from_shared_packs(
         &plan_options,
         candidate_backends,
     )?);
-    let plan_fingerprint = compute_profile_plan_fingerprint_with_analyzers(
+    let plan_fingerprint = compute_profile_plan_fingerprint_with_plugins(
         &plan,
         &plan_options,
         &profile,
         active_analyzers,
+        active_validators,
     );
     let packs_snapshot = build_packs_snapshot(&shared_packs, &source_paths);
+    let catalog = DetectionPlanCatalog::new(Arc::clone(&plan));
 
     Ok(LoadedPlanState {
         plan,
@@ -916,6 +980,7 @@ fn build_plan_from_shared_packs(
         plan_options,
         scan_profile,
         plan_fingerprint,
+        catalog,
     })
 }
 

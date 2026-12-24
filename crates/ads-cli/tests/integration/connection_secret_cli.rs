@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 use ads_app::{
     AppError, KeySource, LedgerMasterKey, SecretVaultError, SecretVaultService, WorkspaceConfig,
@@ -12,10 +12,6 @@ use ads_app::{
 use ads_config::KeyProviderSetting;
 use serde_json::Value;
 use tempfile::TempDir;
-
-fn angryscan_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_angryscan")
-}
 
 /// Runs `angryscan` in a subprocess completely isolated from the host user's
 /// `HOME`, `XDG_*` directories, D-Bus session keyring, `ADS_PASSPHRASE`, and `ADS_WORKSPACE`.
@@ -45,13 +41,12 @@ fn run_isolated_with_removed_envs(
     fs::create_dir_all(&xdg_config).expect("create isolated XDG_CONFIG_HOME");
 
     let ws_str = ws.to_str().expect("utf8 workspace path");
-    let mut cmd = Command::new(angryscan_bin());
+    let mut cmd = crate::angryscan_cmd();
     cmd.args(["--workspace", ws_str, "--lang", "en"])
         .args(args)
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &xdg_data)
         .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("DBUS_SESSION_BUS_ADDRESS", "")
         .env_remove("ADS_PASSPHRASE")
         .env_remove("ADS_WORKSPACE")
         .stdout(Stdio::piped())

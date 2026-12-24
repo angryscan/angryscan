@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -66,6 +66,9 @@ pub fn effective_pool_size(
 /// 1. `ADS_PLUGIN_HOST_PATH` environment variable
 /// 2. Sibling `ads-plugin-host` (`.exe` on Windows) next to `std::env::current_exe()`
 /// 3. `CARGO_BIN_EXE_ads-plugin-host` environment variable (integration tests)
+/// 4. Cargo test profile directory (`target/<profile>/ads-plugin-host`) strictly when
+///    `std::env::current_exe()` resides in `target/<profile>/deps/` or
+///    `target/<profile>/build/<pkg>/<hash>/out/` (never walking to `target/` or above)
 pub fn resolve_plugin_host_binary() -> Result<PathBuf, PluginError> {
     if let Some(env_path) = std::env::var_os("ADS_PLUGIN_HOST_PATH")
         && !env_path.is_empty()
@@ -94,12 +97,44 @@ pub fn resolve_plugin_host_binary() -> Result<PathBuf, PluginError> {
         return Ok(PathBuf::from(cargo_bin));
     }
 
+    if let Ok(current) = std::env::current_exe()
+        && let Some(profile_dir) = cargo_test_profile_dir(&current)
+    {
+        let candidate = profile_dir.join(bin_name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
     Err(PluginError::PluginInitFailed {
         status: 1,
         message: format!(
             "unable to locate '{bin_name}' via ADS_PLUGIN_HOST_PATH, sibling current_exe(), or CARGO_BIN_EXE_ads-plugin-host"
         ),
     })
+}
+
+/// Returns `target/<profile>` strictly when `exe` is a Cargo test binary inside
+/// `target/<profile>/deps/<bin>` or `target/<profile>/build/<pkg>/<hash>/out/<bin>`.
+/// Never returns `target/` itself or any directory outside a Cargo `target/` tree.
+fn cargo_test_profile_dir(exe: &Path) -> Option<&Path> {
+    let dir = exe.parent()?;
+    let dir_name = dir.file_name()?;
+    let profile_dir = if dir_name == "deps" {
+        dir.parent()?
+    } else if dir_name == "out" {
+        let hash_dir = dir.parent()?;
+        let pkg_dir = hash_dir.parent()?;
+        let build_dir = pkg_dir.parent()?;
+        if build_dir.file_name()? != "build" {
+            return None;
+        }
+        build_dir.parent()?
+    } else {
+        return None;
+    };
+    let target_dir = profile_dir.parent()?;
+    (target_dir.file_name()? == "target").then_some(profile_dir)
 }
 
 /// Configuration for [`OutOfProcessPool`] / [`NativeOutOfProcessRuntime`].
@@ -1843,5 +1878,35 @@ mod tests {
         assert!(matches!(err3, PluginError::Ipc(IpcFault::CorruptFrame(_))));
         assert_eq!(pool.fault_summary().fault_count, 3);
         assert_eq!(pool.supervisor_state(), PluginState::DisabledFaulted);
+    }
+
+    #[test]
+    fn cargo_test_profile_dir_only_matches_cargo_test_layouts() {
+        assert_eq!(
+            cargo_test_profile_dir(Path::new("/repo/target/debug/deps/integration-123")),
+            Some(Path::new("/repo/target/debug"))
+        );
+        assert_eq!(
+            cargo_test_profile_dir(Path::new(
+                "/repo/target/debug/build/ads-app/2c110e1a/out/integration-2c110e1a"
+            )),
+            Some(Path::new("/repo/target/debug"))
+        );
+        assert_eq!(
+            cargo_test_profile_dir(Path::new("/opt/angryscan/bin/angryscan")),
+            None
+        );
+        assert_eq!(
+            cargo_test_profile_dir(Path::new("/tmp/run/deps/angryscan")),
+            None
+        );
+        assert_eq!(
+            cargo_test_profile_dir(Path::new("/repo/target/debug/angryscan")),
+            None
+        );
+        assert_eq!(
+            cargo_test_profile_dir(Path::new("/repo/target/angryscan")),
+            None
+        );
     }
 }

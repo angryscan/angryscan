@@ -2001,6 +2001,13 @@ pub(crate) fn build_finding_record(
             (normalizer, NORMALIZER_VERSION_V1)
         } else if let Some(regex) = shared.plan.user_regex(detector_id) {
             (regex.normalizer(), NORMALIZER_VERSION_V1)
+        } else if let Some(dict) = shared.plan.user_dictionary(detector_id) {
+            let normalizer = if dict.case_insensitive {
+                Normalizer::UnicodeLowerCollapseWs
+            } else {
+                Normalizer::Raw
+            };
+            (normalizer, NORMALIZER_VERSION_V1)
         } else {
             (Normalizer::Raw, NORMALIZER_VERSION_V1)
         };

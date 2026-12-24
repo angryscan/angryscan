@@ -1,15 +1,23 @@
-//! Multi-anchor prefilter (`packed::Searcher` / `AhoCorasick`) and phrase `LiteralSet` DFA.
+//! Multi-anchor prefilter (`packed::Searcher` / `AhoCorasick`), streaming folded-anchor
+//! automaton (`nfa::contiguous::NFA` / `nfa::noncontiguous::NFA`), and phrase `LiteralSet` DFA.
 
 use std::collections::BTreeMap;
 
-use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind, Span as AcSpan, packed};
+use aho_corasick::automaton::Automaton;
+use aho_corasick::nfa::{contiguous, noncontiguous};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, Anchored, MatchKind, Span as AcSpan, packed};
 
 use crate::EngineError;
+use crate::case_fold::{align_utf8_right, fold_ascii_cyrillic_to_buf};
+
+const STACK_FOLD_BUF_BYTES: usize = 256;
+const STACK_FOLD_STEP_BYTES: usize = STACK_FOLD_BUF_BYTES - 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnchorTrigger {
     PrefixRule { rule_slot: usize },
     UserSignature { sig_idx: usize },
+    UserDictionary { dict_idx: usize, lit_len: usize },
     KeyValue { kv_idx: usize, key_len: usize },
     DelimitedPair { dp_idx: usize, delim_len: usize },
     AnchoredWindow { aw_idx: usize, lit_len: usize },
@@ -33,79 +41,71 @@ pub(crate) struct AnchorSearcher {
     backend: AnchorBackend,
     unique_literals: Vec<Vec<u8>>,
     dispatches: Vec<AnchorDispatch>,
-    pub(crate) max_literal_len: usize,
 }
 
 impl AnchorSearcher {
     pub(crate) fn build(
         entries: Vec<(Vec<u8>, AnchorTrigger)>,
     ) -> Result<Option<Self>, EngineError> {
-        if entries.is_empty() {
+        let Some((unique_literals, self_trigger_lists)) = group_anchor_entries(entries) else {
             return Ok(None);
-        }
-
-        let mut grouped: BTreeMap<Vec<u8>, Vec<AnchorTrigger>> = BTreeMap::new();
-        for (lit, trig) in entries {
-            if lit.is_empty() {
-                continue;
-            }
-            let list = grouped.entry(lit).or_default();
-            if !list.contains(&trig) {
-                list.push(trig);
-            }
-        }
-        if grouped.is_empty() {
-            return Ok(None);
-        }
-
-        let unique_literals: Vec<Vec<u8>> = grouped.keys().cloned().collect();
-        let self_trigger_lists: Vec<Vec<AnchorTrigger>> = grouped.into_values().collect();
-        let max_literal_len = unique_literals.iter().map(Vec::len).max().unwrap_or(0);
-
-        let mut dispatches = Vec::with_capacity(unique_literals.len());
-        for i in 0..unique_literals.len() {
-            let mut self_and_prefix_triggers = Vec::new();
-            let mut strict_extensions = Vec::new();
-            for j in 0..unique_literals.len() {
-                if unique_literals[i].starts_with(&unique_literals[j]) {
-                    for &t in &self_trigger_lists[j] {
-                        if !self_and_prefix_triggers.contains(&t) {
-                            self_and_prefix_triggers.push(t);
-                        }
-                    }
-                }
-                if j != i && unique_literals[j].starts_with(&unique_literals[i]) {
-                    strict_extensions.push(j);
-                }
-            }
-            dispatches.push(AnchorDispatch {
-                self_triggers: self_trigger_lists[i].clone(),
-                self_and_prefix_triggers,
-                strict_extensions,
-            });
-        }
+        };
 
         let mut packed_cfg = packed::Config::new();
         packed_cfg.match_kind(packed::MatchKind::LeftmostLongest);
         let mut builder = packed_cfg.builder();
         builder.extend(&unique_literals);
 
-        let backend = if let Some(searcher) = builder.build() {
-            AnchorBackend::Packed(searcher)
+        if let Some(searcher) = builder.build() {
+            let mut dispatches = Vec::with_capacity(unique_literals.len());
+            for i in 0..unique_literals.len() {
+                let mut self_and_prefix_triggers = Vec::new();
+                let mut strict_extensions = Vec::new();
+                for j in 0..unique_literals.len() {
+                    if unique_literals[i].starts_with(&unique_literals[j]) {
+                        for &t in &self_trigger_lists[j] {
+                            if !self_and_prefix_triggers.contains(&t) {
+                                self_and_prefix_triggers.push(t);
+                            }
+                        }
+                    }
+                    if j != i && unique_literals[j].starts_with(&unique_literals[i]) {
+                        strict_extensions.push(j);
+                    }
+                }
+                dispatches.push(AnchorDispatch {
+                    self_triggers: self_trigger_lists[i].clone(),
+                    self_and_prefix_triggers,
+                    strict_extensions,
+                });
+            }
+
+            Ok(Some(Self {
+                backend: AnchorBackend::Packed(searcher),
+                unique_literals,
+                dispatches,
+            }))
         } else {
             let ac = AhoCorasick::builder()
                 .match_kind(MatchKind::Standard)
                 .build(&unique_literals)
                 .map_err(|e| EngineError::CompileError(format!("anchor AC build error: {e}")))?;
-            AnchorBackend::AhoCorasick(ac)
-        };
 
-        Ok(Some(Self {
-            backend,
-            unique_literals,
-            dispatches,
-            max_literal_len,
-        }))
+            let dispatches = self_trigger_lists
+                .into_iter()
+                .map(|self_triggers| AnchorDispatch {
+                    self_triggers,
+                    self_and_prefix_triggers: Vec::new(),
+                    strict_extensions: Vec::new(),
+                })
+                .collect();
+
+            Ok(Some(Self {
+                backend: AnchorBackend::AhoCorasick(ac),
+                unique_literals: Vec::new(),
+                dispatches,
+            }))
+        }
     }
 
     pub(crate) fn scan(
@@ -161,6 +161,135 @@ impl AnchorSearcher {
         }
         Ok(())
     }
+}
+
+#[derive(Debug)]
+enum FoldedAutomaton {
+    Contiguous(contiguous::NFA),
+    NonContiguous(noncontiguous::NFA),
+}
+
+/// Streaming case-folded anchor matcher that traverses an Aho-Corasick [`Automaton`]
+/// directly over a fixed `<= 256 B` UTF-8-aligned stack buffer (`0 B` in `EngineScratch.folded_buf`).
+#[derive(Debug)]
+pub(crate) struct FoldedAnchorSearcher {
+    automaton: FoldedAutomaton,
+    dispatches: Vec<Vec<AnchorTrigger>>,
+}
+
+impl FoldedAnchorSearcher {
+    pub(crate) fn build(
+        entries: Vec<(Vec<u8>, AnchorTrigger)>,
+    ) -> Result<Option<Self>, EngineError> {
+        let Some((unique_literals, dispatches)) = group_anchor_entries(entries) else {
+            return Ok(None);
+        };
+
+        let automaton = if let Ok(nfa) = contiguous::Builder::new()
+            .match_kind(MatchKind::Standard)
+            .build(&unique_literals)
+        {
+            FoldedAutomaton::Contiguous(nfa)
+        } else {
+            let nfa = noncontiguous::Builder::new()
+                .match_kind(MatchKind::Standard)
+                .build(&unique_literals)
+                .map_err(|e| {
+                    EngineError::CompileError(format!("folded anchor NFA build error: {e}"))
+                })?;
+            FoldedAutomaton::NonContiguous(nfa)
+        };
+
+        Ok(Some(Self {
+            automaton,
+            dispatches,
+        }))
+    }
+
+    pub(crate) fn scan_streaming(
+        &self,
+        text: &str,
+        on_trigger: impl FnMut(usize, AnchorTrigger) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        match &self.automaton {
+            FoldedAutomaton::Contiguous(nfa) => {
+                scan_folded_automaton(nfa, &self.dispatches, text, on_trigger)
+            }
+            FoldedAutomaton::NonContiguous(nfa) => {
+                scan_folded_automaton(nfa, &self.dispatches, text, on_trigger)
+            }
+        }
+    }
+}
+
+fn scan_folded_automaton<A: Automaton>(
+    aut: &A,
+    dispatches: &[Vec<AnchorTrigger>],
+    text: &str,
+    mut on_trigger: impl FnMut(usize, AnchorTrigger) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let len = text.len();
+    if len == 0 {
+        return Ok(());
+    }
+
+    let mut sid = aut
+        .start_state(Anchored::No)
+        .map_err(|e| EngineError::CompileError(format!("folded anchor start_state error: {e}")))?;
+    let mut fold_buf = [0u8; STACK_FOLD_BUF_BYTES];
+    let mut pos = 0usize;
+
+    while pos < len {
+        let target = pos.saturating_add(STACK_FOLD_STEP_BYTES).min(len);
+        let chunk_end = align_utf8_right(text, target);
+        let chunk_len = fold_ascii_cyrillic_to_buf(&text[pos..chunk_end], &mut fold_buf);
+
+        for (rel_idx, &b) in fold_buf[..chunk_len].iter().enumerate() {
+            sid = aut.next_state(Anchored::No, sid, b);
+            if aut.is_special(sid) && aut.is_match(sid) {
+                let match_end = pos + rel_idx + 1;
+                let match_count = aut.match_len(sid);
+                for m_idx in 0..match_count {
+                    let pid = aut.match_pattern(sid, m_idx);
+                    let pat_len = aut.pattern_len(pid);
+                    let match_start = match_end - pat_len;
+                    for &trig in &dispatches[pid.as_usize()] {
+                        on_trigger(match_start, trig)?;
+                    }
+                }
+            }
+        }
+
+        pos = chunk_end;
+    }
+
+    Ok(())
+}
+
+type GroupedAnchorEntries = (Vec<Vec<u8>>, Vec<Vec<AnchorTrigger>>);
+
+fn group_anchor_entries(entries: Vec<(Vec<u8>, AnchorTrigger)>) -> Option<GroupedAnchorEntries> {
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut grouped: BTreeMap<Vec<u8>, Vec<AnchorTrigger>> = BTreeMap::new();
+    for (lit, trig) in entries {
+        if lit.is_empty() {
+            continue;
+        }
+        let list = grouped.entry(lit).or_default();
+        if !list.contains(&trig) {
+            list.push(trig);
+        }
+    }
+    if grouped.is_empty() {
+        return None;
+    }
+
+    let unique_literals: Vec<Vec<u8>> = grouped.keys().cloned().collect();
+    let trigger_lists: Vec<Vec<AnchorTrigger>> = grouped.into_values().collect();
+    Some((unique_literals, trigger_lists))
 }
 
 #[derive(Debug)]

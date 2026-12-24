@@ -166,6 +166,7 @@ pub fn open_workspace(
         init_dirs,
         false,
         false,
+        false,
         None,
     )
 }
@@ -179,7 +180,8 @@ pub(crate) fn passphrase_from_env() -> Option<Zeroizing<String>> {
         .map(Zeroizing::new)
 }
 
-/// Opens the [`Workspace`] facade with explicit engine/analyzer/memory overrides for `angryscan scan`.
+/// Opens the [`Workspace`] facade with explicit engine/analyzer/validator/memory overrides for `angryscan scan`.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn open_workspace_with_scan_opts(
     global: &GlobalArgs,
     pack_opts: &PackOverrideArgs,
@@ -187,6 +189,7 @@ pub fn open_workspace_with_scan_opts(
     init_dirs: bool,
     disable_engines: bool,
     disable_analyzers: bool,
+    disable_validators: bool,
     memory_profile_override: Option<MemoryProfile>,
 ) -> Result<Workspace, Box<dyn Error>> {
     let store = open_workspace_store(global)?;
@@ -208,6 +211,7 @@ pub fn open_workspace_with_scan_opts(
         profile_selector,
         disable_engines,
         disable_analyzers,
+        disable_validators,
         memory_profile_override,
         init_dirs,
         ..WorkspaceOpenOptions::default()

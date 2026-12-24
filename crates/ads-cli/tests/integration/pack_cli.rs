@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use ads_pack::{
     Pack, PackLoadLimits, TrustStore, compute_pack_key_id, parse_pubkey_hex, parse_seed_hex,
@@ -8,12 +8,8 @@ use ads_pack::{
 use serde_json::Value;
 use tempfile::TempDir;
 
-fn angryscan_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_angryscan")
-}
-
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(angryscan_bin())
+    crate::angryscan_cmd()
         .args(args)
         .output()
         .expect("failed to execute angryscan binary")

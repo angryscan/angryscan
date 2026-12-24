@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ads_engine_rust::{
     CandidateSpan, DenseDfaStatus, EngineProgram, EngineScratch, EngineTier, RustEngineDiagnostics,
-    ScanWindowContext, UserSignatureInput,
+    ScanWindowContext, UserDictionaryInput, UserSignatureInput,
 };
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector};
 use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
@@ -21,9 +21,10 @@ use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 use crate::contracts::{
     AnalyzerBackend, BackendDiagnostics, BackendEngineMeta, CalibrationCandidate, CandidateBackend,
     CandidateCompileWarning, CandidateProgram, CandidateRule, CandidateScanOutput,
-    CandidateScratch, CompiledUserRegex, DetectionPlanDiagnostics, Engine, ExternalSpanSignal,
-    PlanOptions, Program, RecordField, RuleEnginePlacement, ScanOutput, ScanProfile, Scratch,
-    USER_RULE_RAW_LOGIT, UserRuleDiagnostic, UserSignature, WindowScanOutput, WindowSlice,
+    CandidateScratch, CompiledUserDictionary, CompiledUserRegex, DetectionPlanDiagnostics, Engine,
+    ExternalSpanSignal, PlanOptions, Program, RecordField, RuleEnginePlacement, ScanOutput,
+    ScanProfile, Scratch, USER_RULE_RAW_LOGIT, UserDictionaryRule, UserRuleDiagnostic,
+    UserSignature, WindowScanOutput, WindowSlice,
 };
 use crate::error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 use crate::plan_common::{
@@ -287,7 +288,17 @@ impl DetectionPlan {
             })
             .collect();
 
-        let engine_program = compile_engine_program(&rust_rules, &user_sigs)?;
+        let user_dicts: Vec<UserDictionaryInput<'_>> = inputs
+            .user_dictionaries
+            .iter()
+            .map(|d| UserDictionaryInput {
+                entries: &d.rule.entries,
+                boundary_mode: d.rule.boundary_mode,
+                case_insensitive: d.rule.case_insensitive,
+            })
+            .collect();
+
+        let engine_program = compile_engine_program(&rust_rules, &user_sigs, &user_dicts)?;
         let context_scorer =
             ContextScorer::build(&inputs.detectors).map_err(DetectError::InvalidArgument)?;
         let plan_id = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
@@ -375,6 +386,24 @@ impl DetectionPlan {
     #[must_use]
     pub fn user_regexes(&self) -> &[CompiledUserRegex] {
         &self.inner.inputs.user_regexes
+    }
+
+    /// Returns the [`UserDictionaryRule`] for `id`, if `id` corresponds to a user dictionary.
+    #[must_use]
+    pub fn user_dictionary(&self, id: DetectorId) -> Option<&UserDictionaryRule> {
+        let base = self.inner.inputs.detectors.len()
+            + self.inner.inputs.user_signatures.len()
+            + self.inner.inputs.user_regexes.len();
+        id.as_usize()
+            .checked_sub(base)
+            .and_then(|offset| self.inner.inputs.user_dictionaries.get(offset))
+            .map(|d| &d.rule)
+    }
+
+    /// Returns all dynamic [`CompiledUserDictionary`] rules registered in this plan.
+    #[must_use]
+    pub fn user_dictionaries(&self) -> &[CompiledUserDictionary] {
+        &self.inner.inputs.user_dictionaries
     }
 
     /// Returns diagnostics recorded during overlay/capability resolution.
@@ -1599,11 +1628,16 @@ fn eval_candidate_span(
 
     if raw.rule_index >= pack_count {
         let sig_end = pack_count + inputs.user_signatures.len();
+        let regex_end = sig_end + inputs.user_regexes.len();
         let id = DetectorId(u16::try_from(raw.rule_index).unwrap_or(DetectorId::MAX_ID));
         let severity = if raw.rule_index < sig_end {
             inputs.user_signatures[raw.rule_index - pack_count].severity
-        } else {
+        } else if raw.rule_index < regex_end {
             inputs.user_regexes[raw.rule_index - sig_end].rule.severity
+        } else {
+            inputs.user_dictionaries[raw.rule_index - regex_end]
+                .rule
+                .severity
         };
         return Ok((
             ScoreValidateOutcome::Ready(PhaseCandidate {
@@ -1736,7 +1770,17 @@ fn rust_span_to_plan_index(plan: &DetectionPlan, rust_rule_index: usize) -> usiz
     if rust_rule_index < rust_det_count {
         plan.inner.rust_rule_to_plan[rust_rule_index]
     } else {
-        plan.inner.inputs.detectors.len() + (rust_rule_index - rust_det_count)
+        let user_offset = rust_rule_index - rust_det_count;
+        let sig_count = plan.inner.inputs.user_signatures.len();
+        if user_offset < sig_count {
+            plan.inner.inputs.detectors.len() + user_offset
+        } else {
+            let dict_offset = user_offset - sig_count;
+            plan.inner.inputs.detectors.len()
+                + sig_count
+                + plan.inner.inputs.user_regexes.len()
+                + dict_offset
+        }
     }
 }
 

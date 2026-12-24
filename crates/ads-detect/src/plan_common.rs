@@ -18,8 +18,9 @@ use ads_validate::{
 };
 
 use crate::contracts::{
-    CalibrationCandidate, CompiledUserRegex, Finding, PlanOptions, RecordField, ScanProfile,
-    USER_RULE_RAW_LOGIT, UserRegexRule, UserSignature,
+    CalibrationCandidate, CompiledUserDictionary, CompiledUserRegex, Finding,
+    MAX_USER_DICTIONARY_ENTRIES, MAX_USER_DICTIONARY_ENTRY_BYTES, PlanOptions, RecordField,
+    ScanProfile, USER_RULE_RAW_LOGIT, UserDictionaryRule, UserRegexRule, UserSignature,
 };
 use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::{Candidate, resolve_conflicts};
@@ -34,6 +35,7 @@ pub(crate) struct ResolvedPlanInputs {
     pub(crate) detectors: Vec<ResolvedDetector>,
     pub(crate) user_signatures: Vec<UserSignature>,
     pub(crate) user_regexes: Vec<CompiledUserRegex>,
+    pub(crate) user_dictionaries: Vec<CompiledUserDictionary>,
     pub(crate) key_to_id: BTreeMap<String, DetectorId>,
     pub(crate) diagnostics: Vec<OverlayDiagnostic>,
     pub(crate) max_left_ctx: usize,
@@ -59,7 +61,10 @@ impl ResolvedPlanInputs {
             .map(|(_, &id)| id)
     }
     pub(crate) fn detector_count(&self) -> usize {
-        self.detectors.len() + self.user_signatures.len() + self.user_regexes.len()
+        self.detectors.len()
+            + self.user_signatures.len()
+            + self.user_regexes.len()
+            + self.user_dictionaries.len()
     }
 
     pub(crate) fn find_detector(&self, key: &str) -> Option<DetectorId> {
@@ -72,10 +77,19 @@ impl ResolvedPlanInputs {
             Some(self.detectors[idx].detector.key.as_str())
         } else if let Some(sig) = self.user_signatures.get(idx - self.detectors.len()) {
             Some(sig.key.as_str())
+        } else if let Some(rx) = self
+            .user_regexes
+            .get(idx - self.detectors.len() - self.user_signatures.len())
+        {
+            Some(rx.rule.key.as_str())
         } else {
-            self.user_regexes
-                .get(idx - self.detectors.len() - self.user_signatures.len())
-                .map(|r| r.rule.key.as_str())
+            self.user_dictionaries
+                .get(
+                    idx - self.detectors.len()
+                        - self.user_signatures.len()
+                        - self.user_regexes.len(),
+                )
+                .map(|d| d.rule.key.as_str())
         }
     }
 
@@ -84,10 +98,18 @@ impl ResolvedPlanInputs {
             Some(&self.detectors[plan_rule_idx].detector.boundary)
         } else {
             let regex_base = self.detectors.len() + self.user_signatures.len();
-            plan_rule_idx
+            let dict_base = regex_base + self.user_regexes.len();
+            if let Some(rx) = plan_rule_idx
                 .checked_sub(regex_base)
                 .and_then(|offset| self.user_regexes.get(offset))
-                .map(|r| &r.boundary)
+            {
+                Some(&rx.boundary)
+            } else {
+                plan_rule_idx
+                    .checked_sub(dict_base)
+                    .and_then(|offset| self.user_dictionaries.get(offset))
+                    .map(|d| &d.boundary)
+            }
         }
     }
 }
@@ -129,6 +151,7 @@ pub(crate) fn build_plan_inputs(
         &pack_keys,
         &options.user_signatures,
         &options.user_regexes,
+        &options.user_dictionaries,
         catalog.diagnostics().to_vec(),
     )
 }
@@ -146,6 +169,7 @@ pub(crate) fn build_plan_inputs_from_catalog(
     finalize_plan_inputs(
         catalog.detectors().to_vec(),
         &pack_keys,
+        &[],
         &[],
         &[],
         catalog.diagnostics().to_vec(),
@@ -178,11 +202,13 @@ fn matches_plan_filters(det: &ads_pack::Detector, options: &PlanOptions) -> bool
     true
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_user_rules(
     user_signatures: &[UserSignature],
     user_regexes: &[UserRegexRule],
+    user_dictionaries: &[UserDictionaryRule],
     pack_keys: &BTreeSet<String>,
-) -> Result<Vec<CompiledUserRegex>, DetectError> {
+) -> Result<(Vec<CompiledUserRegex>, Vec<CompiledUserDictionary>), DetectError> {
     let mut seen_sig_keys = BTreeSet::new();
     for sig in user_signatures {
         if sig.key.is_empty() {
@@ -250,7 +276,73 @@ fn validate_user_rules(
         })?;
         compiled_regexes.push(compiled);
     }
-    Ok(compiled_regexes)
+
+    let mut seen_dict_keys = BTreeSet::new();
+    let mut compiled_dicts = Vec::with_capacity(user_dictionaries.len());
+    for dict in user_dictionaries {
+        if dict.key.trim().is_empty() {
+            return Err(DetectError::InvalidArgument(String::from(
+                "user dictionary key must not be empty",
+            )));
+        }
+        if pack_keys.contains(&dict.key) {
+            return Err(DetectError::InvalidArgument(format!(
+                "user dictionary key '{}' collides with pack detector key",
+                dict.key
+            )));
+        }
+        if seen_sig_keys.contains(dict.key.as_str()) {
+            return Err(DetectError::InvalidArgument(format!(
+                "user dictionary key '{}' collides with user signature key",
+                dict.key
+            )));
+        }
+        if seen_regex_keys.contains(dict.key.as_str()) {
+            return Err(DetectError::InvalidArgument(format!(
+                "user dictionary key '{}' collides with user regex key",
+                dict.key
+            )));
+        }
+        if !seen_dict_keys.insert(dict.key.as_str()) {
+            return Err(DetectError::InvalidArgument(format!(
+                "duplicate user dictionary key '{}'",
+                dict.key
+            )));
+        }
+        if dict.entries.is_empty() {
+            return Err(DetectError::InvalidArgument(format!(
+                "user dictionary '{}' entries must not be empty",
+                dict.key
+            )));
+        }
+        if dict.entries.len() > MAX_USER_DICTIONARY_ENTRIES {
+            return Err(DetectError::InvalidArgument(format!(
+                "user dictionary '{}' has {} entries, exceeding limit {}",
+                dict.key,
+                dict.entries.len(),
+                MAX_USER_DICTIONARY_ENTRIES
+            )));
+        }
+        for entry in &dict.entries {
+            if entry.is_empty() {
+                return Err(DetectError::InvalidArgument(format!(
+                    "user dictionary '{}' must not contain empty entries",
+                    dict.key
+                )));
+            }
+            if entry.len() > MAX_USER_DICTIONARY_ENTRY_BYTES {
+                return Err(DetectError::InvalidArgument(format!(
+                    "user dictionary '{}' entry length {} exceeds limit {} bytes",
+                    dict.key,
+                    entry.len(),
+                    MAX_USER_DICTIONARY_ENTRY_BYTES
+                )));
+            }
+        }
+        compiled_dicts.push(CompiledUserDictionary::new(dict.clone()));
+    }
+
+    Ok((compiled_regexes, compiled_dicts))
 }
 
 fn detector_window_bounds(det: &ads_pack::Detector) -> (usize, usize, usize) {
@@ -299,14 +391,21 @@ fn finalize_plan_inputs(
     pack_keys: &BTreeSet<String>,
     user_signatures: &[UserSignature],
     user_regex_rules: &[UserRegexRule],
+    user_dictionary_rules: &[UserDictionaryRule],
     diagnostics: Vec<OverlayDiagnostic>,
 ) -> Result<ResolvedPlanInputs, DetectError> {
-    let user_regexes = validate_user_rules(user_signatures, user_regex_rules, pack_keys)?;
+    let (user_regexes, user_dictionaries) = validate_user_rules(
+        user_signatures,
+        user_regex_rules,
+        user_dictionary_rules,
+        pack_keys,
+    )?;
 
     let total_count = detectors
         .len()
         .saturating_add(user_signatures.len())
-        .saturating_add(user_regexes.len());
+        .saturating_add(user_regexes.len())
+        .saturating_add(user_dictionaries.len());
     if total_count > MAX_DETECTORS {
         return Err(DetectError::TooManyDetectors {
             count: total_count,
@@ -363,6 +462,15 @@ fn finalize_plan_inputs(
         max_match_bytes = max_match_bytes.max(compiled.pattern.max_match_bytes());
     }
 
+    let dict_base = regex_base + user_regexes.len();
+    for (offset, compiled) in user_dictionaries.iter().enumerate() {
+        let id = checked_detector_id(dict_base + offset, total_count)?;
+        key_to_id.insert(compiled.rule.key.clone(), id);
+        for entry in &compiled.rule.entries {
+            max_match_bytes = max_match_bytes.max(entry.len());
+        }
+    }
+
     let mut peer_entries = Vec::with_capacity(detectors.len());
     let mut positive_peer_boost_sum = Vec::with_capacity(detectors.len());
     let mut has_any_peer_weights = false;
@@ -399,6 +507,7 @@ fn finalize_plan_inputs(
         detectors,
         user_signatures: user_signatures.to_vec(),
         user_regexes,
+        user_dictionaries,
         key_to_id,
         diagnostics,
         max_left_ctx,
@@ -422,7 +531,7 @@ pub(crate) fn finalize_plan_inputs_for_test(
     detectors: Vec<ResolvedDetector>,
 ) -> Result<ResolvedPlanInputs, DetectError> {
     let pack_keys: BTreeSet<String> = detectors.iter().map(|d| d.detector.key.clone()).collect();
-    finalize_plan_inputs(detectors, &pack_keys, &[], &[], Vec::new())
+    finalize_plan_inputs(detectors, &pack_keys, &[], &[], &[], Vec::new())
 }
 
 struct CustomValidatorIndex {
@@ -529,6 +638,10 @@ impl<'a> FaultTracker<'a> {
 }
 
 impl CustomValidator for FaultTracker<'_> {
+    fn handles_plugin(&self, plugin_id: &str) -> bool {
+        self.inner.is_some_and(|cv| cv.handles_plugin(plugin_id))
+    }
+
     fn validate_batch(
         &self,
         plugin_id: &str,

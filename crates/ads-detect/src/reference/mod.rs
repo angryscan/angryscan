@@ -7,13 +7,13 @@ mod recognizers;
 mod token_sequence;
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ads_engine_rust::UserSigBoundary;
+use ads_engine_rust::{UserSigBoundary, fold_ascii_cyrillic_str};
 use ads_pack::{
     Detector, OverlayDiagnostic, Pack, PackSourceKind, RecognizerSpec, ResolvedCatalog,
     ResolvedDetector,
@@ -23,8 +23,9 @@ use ads_types::{DetectorId, FindingFlags, split_utf8_overlap_windows};
 use ads_validate::{CustomValidator, ValidatorStrength, Verdict, validate_chain};
 
 use crate::contracts::{
-    CalibrationCandidate, CandidateScanOutput, CompiledUserRegex, Engine, PlanOptions, Program,
-    RecordField, ScanOutput, ScanProfile, Scratch, USER_RULE_RAW_LOGIT, UserSignature,
+    CalibrationCandidate, CandidateScanOutput, CompiledUserDictionary, CompiledUserRegex, Engine,
+    PlanOptions, Program, RecordField, ScanOutput, ScanProfile, Scratch, USER_RULE_RAW_LOGIT,
+    UserDictionaryRule, UserSignature,
 };
 use crate::error::{DetectError, ScratchBudget};
 use crate::plan_common::{
@@ -45,9 +46,46 @@ use recognizers::{RefWindow, match_recognizer_spans, passes_ownership_and_bounda
 static NEXT_PLAN_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
+struct RefUserDictIndex {
+    entries: HashSet<Vec<u8>>,
+    lengths_by_first_byte: [Vec<usize>; 256],
+}
+
+impl RefUserDictIndex {
+    fn build(compiled: &CompiledUserDictionary) -> Self {
+        let mut entries = HashSet::with_capacity(compiled.rule.entries.len());
+        let mut lengths_by_first_byte: [Vec<usize>; 256] = std::array::from_fn(|_| Vec::new());
+        for entry in &compiled.rule.entries {
+            if entry.is_empty() {
+                continue;
+            }
+            let key = if compiled.rule.case_insensitive {
+                fold_ascii_cyrillic_str(entry).into_bytes()
+            } else {
+                entry.as_bytes().to_vec()
+            };
+            let b0 = usize::from(key[0]);
+            let len = key.len();
+            if entries.insert(key) {
+                lengths_by_first_byte[b0].push(len);
+            }
+        }
+        for lens in &mut lengths_by_first_byte {
+            lens.sort_unstable();
+            lens.dedup();
+        }
+        Self {
+            entries,
+            lengths_by_first_byte,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct ReferencePlanInner {
     plan_id: u64,
     inputs: ResolvedPlanInputs,
+    user_dict_indices: Vec<RefUserDictIndex>,
 }
 
 /// Immutable compiled reference detection plan (`Send + Sync`).
@@ -102,9 +140,18 @@ impl ReferencePlan {
         for resolved in &inputs.detectors {
             validate_reference_recognizer(&resolved.detector)?;
         }
+        let user_dict_indices: Vec<RefUserDictIndex> = inputs
+            .user_dictionaries
+            .iter()
+            .map(RefUserDictIndex::build)
+            .collect();
         let plan_id = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
-            inner: Arc::new(ReferencePlanInner { plan_id, inputs }),
+            inner: Arc::new(ReferencePlanInner {
+                plan_id,
+                inputs,
+                user_dict_indices,
+            }),
         })
     }
 
@@ -163,6 +210,24 @@ impl ReferencePlan {
     #[must_use]
     pub fn user_regexes(&self) -> &[CompiledUserRegex] {
         &self.inner.inputs.user_regexes
+    }
+
+    /// Returns the [`UserDictionaryRule`] for `id`, if `id` corresponds to a user dictionary.
+    #[must_use]
+    pub fn user_dictionary(&self, id: DetectorId) -> Option<&UserDictionaryRule> {
+        let base = self.inner.inputs.detectors.len()
+            + self.inner.inputs.user_signatures.len()
+            + self.inner.inputs.user_regexes.len();
+        id.as_usize()
+            .checked_sub(base)
+            .and_then(|offset| self.inner.inputs.user_dictionaries.get(offset))
+            .map(|d| &d.rule)
+    }
+
+    /// Returns all dynamic [`CompiledUserDictionary`] rules registered in this plan.
+    #[must_use]
+    pub fn user_dictionaries(&self) -> &[CompiledUserDictionary] {
+        &self.inner.inputs.user_dictionaries
     }
 
     /// Returns diagnostics recorded during overlay/capability resolution.
@@ -856,7 +921,13 @@ where
     }
 
     collect_user_signature_candidates(inputs, win, &mut on_candidate)?;
-    collect_user_regex_candidates(inputs, win, &mut on_candidate)
+    collect_user_regex_candidates(inputs, win, &mut on_candidate)?;
+    collect_user_dictionary_candidates(
+        inputs,
+        &plan.inner.user_dict_indices,
+        win,
+        &mut on_candidate,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1019,6 +1090,80 @@ where
                 passes_phase1: true,
                 rejected: false,
             })?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_user_dictionary_candidates<F>(
+    inputs: &ResolvedPlanInputs,
+    dict_indices: &[RefUserDictIndex],
+    win: &RefWindow<'_>,
+    on_candidate: &mut F,
+) -> Result<(), DetectError>
+where
+    F: FnMut(PhaseCandidate) -> Result<(), DetectError>,
+{
+    if inputs.user_dictionaries.is_empty() || win.text.is_empty() {
+        return Ok(());
+    }
+    let needs_folded = inputs
+        .user_dictionaries
+        .iter()
+        .any(|d| d.rule.case_insensitive);
+    let folded_text = needs_folded.then(|| fold_ascii_cyrillic_str(win.text));
+    let raw_bytes = win.text.as_bytes();
+    let folded_bytes = folded_text.as_deref().map(str::as_bytes);
+
+    let dict_base =
+        inputs.detectors.len() + inputs.user_signatures.len() + inputs.user_regexes.len();
+    for (offset, (compiled, index)) in inputs
+        .user_dictionaries
+        .iter()
+        .zip(dict_indices.iter())
+        .enumerate()
+    {
+        let id = DetectorId(u16::try_from(dict_base + offset).unwrap_or(DetectorId::MAX_ID));
+        let scan_bytes = if compiled.rule.case_insensitive {
+            folded_bytes.unwrap_or(raw_bytes)
+        } else {
+            raw_bytes
+        };
+
+        for (pos, _) in win.text.char_indices() {
+            let b0 = usize::from(scan_bytes[pos]);
+            let lens = &index.lengths_by_first_byte[b0];
+            if lens.is_empty() {
+                continue;
+            }
+            for &entry_len in lens {
+                let end = pos + entry_len;
+                if end > scan_bytes.len() || !win.text.is_char_boundary(end) {
+                    continue;
+                }
+                if !index.entries.contains(&scan_bytes[pos..end]) {
+                    continue;
+                }
+                if !passes_ownership_and_boundary(win, &compiled.boundary, pos, end) {
+                    continue;
+                }
+                on_candidate(PhaseCandidate {
+                    candidate: Candidate {
+                        detector_id: id,
+                        severity: compiled.rule.severity,
+                        field_index: win.field_index,
+                        flags: FindingFlags::EMPTY,
+                        strength: ValidatorStrength::None,
+                        start: win.offset + pos,
+                        end: win.offset + end,
+                        confidence: 1.0,
+                        confidence_bp: 10_000,
+                    },
+                    logit_base: USER_RULE_RAW_LOGIT,
+                    passes_phase1: true,
+                    rejected: false,
+                })?;
+            }
         }
     }
     Ok(())

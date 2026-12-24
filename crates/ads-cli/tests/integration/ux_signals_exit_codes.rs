@@ -9,19 +9,15 @@ use ads_app::{TrustConfig, WorkspaceStore};
 use serde_json::Value;
 use tempfile::TempDir;
 
-fn angryscan_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_angryscan")
-}
-
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(angryscan_bin())
+    crate::angryscan_cmd()
         .args(args)
         .output()
         .expect("failed to execute angryscan binary")
 }
 
 fn run_cli_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(angryscan_bin());
+    let mut cmd = crate::angryscan_cmd();
     cmd.args(args);
     for (k, v) in envs {
         cmd.env(k, v);
@@ -329,7 +325,7 @@ fn unix_sigint_pauses_scan_with_130_and_resume_completes_all_findings() {
     let file_count = 64usize;
     build_slow_corpus(&corpus, file_count, 8000);
 
-    let child = Command::new(angryscan_bin())
+    let child = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -395,7 +391,7 @@ fn unix_sigterm_exits_with_130() {
     let corpus = tmp.path().join("slow_corpus_term");
     build_slow_corpus(&corpus, 64, 8000);
 
-    let child = Command::new(angryscan_bin())
+    let child = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),
@@ -435,7 +431,7 @@ fn unix_double_sigint_forces_immediate_exit_130() {
     let corpus = tmp.path().join("slow_corpus_double_int");
     build_slow_corpus(&corpus, 64, 8000);
 
-    let child = Command::new(angryscan_bin())
+    let child = crate::angryscan_cmd()
         .args([
             "--workspace",
             ws.to_str().unwrap(),

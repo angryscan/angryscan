@@ -223,3 +223,44 @@ fn rejects_symlinked_companion_as_unsafe_path() {
         "expected UnsafeBundlePath, got: {err:?}"
     );
 }
+
+#[test]
+fn missing_sig_returns_invalid_registry_signature_and_unsigned_test_helper_returns_untrusted() {
+    use ads_plugin_runtime::verify_installed_module_dir_lazy_unsigned_for_test;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let signing_key = SigningKey::from_bytes(&[13u8; 32]);
+    let target = current_native_target_triple();
+    let (bundle_bytes, trust_store) = make_multi_module_bundle(&signing_key, target);
+
+    let bundle_path = tmp.path().join("m3a.adsbundle");
+    std::fs::write(&bundle_path, &bundle_bytes).expect("write bundle");
+    let modules_dir = tmp.path().join("modules");
+
+    install_adsbundle_to_modules_dir(
+        &bundle_path,
+        &modules_dir,
+        &trust_store,
+        &BundleStreamLimits::default(),
+    )
+    .expect("install bundle");
+
+    let mod_dir = modules_dir.join("ads-extractor-pdfium");
+    std::fs::remove_file(mod_dir.join("bundle-index.sig")).expect("remove sig");
+
+    let err = verify_installed_module_dir(&mod_dir, "ads-extractor-pdfium", target, &trust_store)
+        .expect_err("missing bundle-index.sig must fail closed with InvalidRegistrySignature");
+    assert!(
+        matches!(err, BundleError::InvalidRegistrySignature),
+        "expected InvalidRegistrySignature, got: {err:?}"
+    );
+
+    let unsigned = verify_installed_module_dir_lazy_unsigned_for_test(
+        &mod_dir,
+        "ads-extractor-pdfium",
+        target,
+    )
+    .expect("unsigned test helper must validate schema and sha256");
+    assert_eq!(unsigned.trust_origin(), NativeTrustOrigin::Untrusted);
+    assert_eq!(unsigned.module().id, "ads-extractor-pdfium");
+}

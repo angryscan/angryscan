@@ -7,6 +7,7 @@ pub mod manifest;
 pub mod native_abi;
 pub mod registry;
 pub mod supervisor;
+pub mod tuf;
 
 pub use error::{BundleError, IpcFault, PluginError};
 pub use ipc::{
@@ -88,9 +89,9 @@ pub use registry::{
     BUNDLE_STREAM_CHUNK_BYTES, BundleStreamLimits, DEFAULT_MAX_BUNDLE_ARTIFACT_BYTES,
     DEFAULT_MAX_BUNDLE_ENTRIES, DEFAULT_MAX_BUNDLE_TOTAL_BYTES, InstalledBundle,
     MAX_REGISTRY_INDEX_BYTES, RegistryCompanionEntry, RegistryIndex, RegistryModuleEntry,
-    RegistryTrustStore, VerifiedBundle, install_adsbundle_to_modules_dir, verify_adsbundle_bytes,
-    verify_adsbundle_file, verify_adsbundle_file_streaming, verify_adsbundle_reader,
-    verify_signed_registry_index,
+    RegistryTrustStore, VerifiedBundle, install_adsbundle_to_modules_dir,
+    parse_unsigned_registry_index_for_test, verify_adsbundle_bytes, verify_adsbundle_file,
+    verify_adsbundle_file_streaming, verify_adsbundle_reader, verify_signed_registry_index,
 };
 pub use supervisor::{
     DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginState, PluginSupervisor, PluginValidatorDispatcher,
