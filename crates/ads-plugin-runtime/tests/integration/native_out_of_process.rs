@@ -36,29 +36,63 @@ pub(crate) fn plugin_host_bin_path() -> PathBuf {
             } else {
                 "ads-plugin-host"
             };
-            if let Ok(exe) = std::env::current_exe() {
-                for ancestor in exe.ancestors().skip(1) {
-                    let candidate = ancestor.join(name);
-                    if candidate.is_file() {
-                        return candidate;
-                    }
-                    if ancestor.file_name().is_some_and(|n| n == "target") {
-                        break;
-                    }
-                }
-            }
             let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("crates")
                 .parent()
                 .expect("workspace root");
-            let status = std::process::Command::new("cargo")
-                .args(["build", "--bin", "ads-plugin-host", "--offline"])
-                .current_dir(workspace_root)
-                .status()
-                .expect("build ads-plugin-host");
+            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                .filter(|v| !v.is_empty())
+                .map_or_else(|| workspace_root.join("target"), PathBuf::from);
+            let active_profile = if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            };
+            let mut profile_dir = target_dir.join(active_profile);
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(deps_dir) = exe.parent()
+                    && deps_dir.file_name().is_some_and(|n| n == "deps")
+                    && let Some(dir) = deps_dir.parent()
+                {
+                    profile_dir = dir.to_path_buf();
+                } else {
+                    for ancestor in exe.ancestors().skip(1) {
+                        if ancestor.parent() == Some(target_dir.as_path()) {
+                            profile_dir = ancestor.to_path_buf();
+                            break;
+                        }
+                        if ancestor.file_name().is_some_and(|n| n == "target") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let candidate = profile_dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let mut cmd = std::process::Command::new(cargo);
+            cmd.args([
+                "build",
+                "--offline",
+                "-p",
+                "ads-plugin-host",
+                "--bin",
+                "ads-plugin-host",
+            ])
+            .current_dir(workspace_root);
+            if !cfg!(debug_assertions) {
+                cmd.arg("--release");
+            }
+            let status = cmd.status().expect("build ads-plugin-host");
             assert!(status.success(), "cargo build --bin ads-plugin-host failed");
-            workspace_root.join("target").join("debug").join(name)
+            let built = profile_dir.join(name);
+            if built.is_file() {
+                return built;
+            }
+            target_dir.join(active_profile).join(name)
         })
         .clone()
 }

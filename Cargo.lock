@@ -72,6 +72,7 @@ dependencies = [
  "ciborium",
  "ed25519-dalek",
  "ruzstd",
+ "stats_alloc",
  "tempfile",
 ]
 
@@ -163,6 +164,7 @@ dependencies = [
  "ruzstd",
  "semver",
  "serde",
+ "stats_alloc",
 ]
 
 [[package]]
@@ -308,6 +310,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
+ "stats_alloc",
  "tempfile",
  "toml",
  "unic-langid",

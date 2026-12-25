@@ -28,6 +28,7 @@ ed25519-dalek = { version = "3.0", default-features = false, features = ["fast",
 proptest = "1"
 ruzstd = "0.9"
 semver = { version = "1", features = ["serde"] }
+stats_alloc = "0.1"
 
 [lints]
 workspace = true
