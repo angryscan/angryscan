@@ -2,11 +2,11 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::ops::ControlFlow;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ads_mem::{MemoryGovernor, MemoryProfile, PoolKind};
 use ads_sink::{
@@ -26,9 +26,8 @@ use crate::distinct::{
     reconcile_distinct_and_runs_on_resume, sync_dir, verify_distinct_store_intact,
 };
 use crate::index::persist::{
-    PersistedStoreSummary, load_snapshot_from_manifest, lookup_object_wal_offset,
-    read_manifest_from_dir, try_load_index_from_dir, try_update_manifest_after_remediation,
-    verify_object_dir_file,
+    PersistedStoreSummary, load_snapshot_from_manifest, read_manifest_from_dir,
+    try_load_index_from_dir, try_update_manifest_after_remediation, verify_object_dir_file,
 };
 use crate::index::{IndexSnapshot, LiveIndexBuilder, SEGMENT_CAPACITY};
 use crate::meta::{
@@ -36,7 +35,7 @@ use crate::meta::{
     now_unix_ns,
 };
 use crate::occ::{
-    OccFrameRef, OccSegmentReader, OccSegmentWriter, build_decoder_dictionary,
+    OccFrameRef, OccReadSession, OccSegmentReader, OccSegmentWriter, build_decoder_dictionary,
     build_encoder_dictionary,
 };
 use crate::state::{
@@ -44,7 +43,7 @@ use crate::state::{
     build_scan_summary_from_runtime, collect_object_counts, merge_plugin_fault,
 };
 use crate::wal::{
-    RemediationEvent, WalRecord, WalWriter, read_wal_record_at, read_wal_record_from_file,
+    RemediationEvent, WalRecord, WalWriter, for_each_deduped_object_checkpoint_in_wal,
     replay_wal_readonly, stream_wal_and_truncate, stream_wal_readonly, stream_wal_until,
     verify_wal_tail_at,
 };
@@ -405,6 +404,8 @@ impl ScanStore {
                 telemetry,
                 encoder_dict: build_encoder_dictionary(),
                 occ_reader,
+                lazy_object_dir: OnceLock::new(),
+                wal_read_file: OnceLock::new(),
                 live_index: ArcSwap::from_pointee(IndexSnapshot::empty()),
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
@@ -508,6 +509,8 @@ impl ScanStore {
                 telemetry: Arc::new(TelemetryTracker::new()),
                 encoder_dict: build_encoder_dictionary(),
                 occ_reader,
+                lazy_object_dir: OnceLock::new(),
+                wal_read_file: OnceLock::new(),
                 live_index: ArcSwap::from_pointee(live_index_snap),
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
@@ -633,6 +636,8 @@ impl ScanStore {
                 telemetry,
                 encoder_dict: build_encoder_dictionary(),
                 occ_reader,
+                lazy_object_dir: OnceLock::new(),
+                wal_read_file: OnceLock::new(),
                 live_index: ArcSwap::from_pointee(live_index_snap),
                 meta: Mutex::new(meta),
                 runtime: Mutex::new(runtime),
@@ -937,37 +942,126 @@ impl ScanStore {
         self.inner.occ_reader.read_object_findings(object_id, refs)
     }
 
+    /// Opens a reusable [`OccReadSession`] amortizing `zstd` decompression and read-only file handles.
+    pub fn occ_read_session(&self) -> Result<OccReadSession<'_>, SinkError> {
+        OccReadSession::new_with_store(
+            &self.inner.occ_reader,
+            Some(self),
+            self.inner.lazy_readonly,
+            self.inner.epoch,
+        )
+    }
+
+    pub(crate) fn lookup_lazy_clean_object_summary(
+        &self,
+        object_id: u64,
+    ) -> Option<ObjectScanSummary> {
+        let has_clean = self
+            .inner
+            .persisted_summary
+            .as_ref()
+            .is_some_and(|summary| summary.scan_summary.clean_objects > 0);
+        if !has_clean {
+            return None;
+        }
+        find_clean_object_summary_in_wal(
+            &self.inner.wal_path,
+            Some(self.inner.wal_valid_len),
+            object_id,
+        )
+    }
+
+    fn lookup_lazy_paused_giant_occ_refs(&self, object_id: u64) -> Vec<OccFrameRef> {
+        if let Some(wal_offset) = self
+            .inner
+            .persisted_summary
+            .as_ref()
+            .and_then(|summary| summary.paused_giant_offsets.get(&object_id).copied())
+            && wal_offset < self.inner.wal_valid_len
+            && let Ok((
+                WalRecord::GiantFileCheckpoint {
+                    checkpoint,
+                    occ_refs,
+                },
+                _,
+                _,
+            )) = self.inner.read_wal_record_cached(wal_offset)
+            && checkpoint.object_id == object_id
+        {
+            return occ_refs;
+        }
+        Vec::new()
+    }
+
+    /// Returns the committed [`ObjectScanSummary`] (if present) and recorded/staged [`OccFrameRef`]s
+    /// for `object_id`, reading the WAL checkpoint frame at most once in `lazy_readonly` mode.
+    #[must_use]
+    pub fn object_checkpoint_with_refs(
+        &self,
+        object_id: u64,
+    ) -> (Option<ObjectScanSummary>, Vec<OccFrameRef>) {
+        if self.inner.lazy_readonly {
+            if let Ok(Some(wal_offset)) = self.inner.lookup_lazy_object_wal_offset(object_id) {
+                if let Ok((WalRecord::ObjectCheckpoint { summary, occ_refs }, _, _)) =
+                    self.inner.read_wal_record_cached(wal_offset)
+                    && summary.object_id == object_id
+                {
+                    return (Some(summary), occ_refs);
+                }
+                return (None, self.lookup_lazy_paused_giant_occ_refs(object_id));
+            }
+            let occ_refs = self.lookup_lazy_paused_giant_occ_refs(object_id);
+            let summary = self.lookup_lazy_clean_object_summary(object_id);
+            return (summary, occ_refs);
+        }
+
+        let max_len;
+        let occ_refs;
+        {
+            let runtime = self
+                .inner
+                .runtime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            occ_refs = if let Some(committed) = runtime.object_occ_refs.get(&object_id) {
+                committed.clone()
+            } else {
+                runtime
+                    .staged_occ_refs
+                    .get(&object_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if let Some(summary) = runtime.completed_objects.get(&object_id) {
+                return (Some(summary.clone()), occ_refs);
+            }
+            if runtime.clean_counts.count == 0 || object_id >= runtime.next_object_id {
+                return (None, occ_refs);
+            }
+            max_len = if let Some(wal_mutex) = &self.inner.wal {
+                let wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = wal.sync();
+                Some(wal.valid_len())
+            } else {
+                Some(self.inner.wal_valid_len)
+            };
+        }
+        let summary = find_clean_object_summary_in_wal(&self.inner.wal_path, max_len, object_id);
+        (summary, occ_refs)
+    }
+
     /// Returns the `OccFrameRef` list recorded (or currently staged) for `object_id`.
     #[must_use]
     pub fn object_occ_refs(&self, object_id: u64) -> Vec<OccFrameRef> {
         if self.inner.lazy_readonly {
-            let object_dir_path = self.inner.index_dir.join("object_dir.bin");
-            if let Ok(Some(wal_offset)) = lookup_object_wal_offset(&object_dir_path, object_id)
+            if let Ok(Some(wal_offset)) = self.inner.lookup_lazy_object_wal_offset(object_id)
                 && let Ok((WalRecord::ObjectCheckpoint { summary, occ_refs }, _, _)) =
-                    read_wal_record_at(&self.inner.wal_path, wal_offset)
+                    self.inner.read_wal_record_cached(wal_offset)
                 && summary.object_id == object_id
             {
                 return occ_refs;
             }
-            if let Some(wal_offset) = self
-                .inner
-                .persisted_summary
-                .as_ref()
-                .and_then(|summary| summary.paused_giant_offsets.get(&object_id).copied())
-                && wal_offset < self.inner.wal_valid_len
-                && let Ok((
-                    WalRecord::GiantFileCheckpoint {
-                        checkpoint,
-                        occ_refs,
-                    },
-                    _,
-                    _,
-                )) = read_wal_record_at(&self.inner.wal_path, wal_offset)
-                && checkpoint.object_id == object_id
-            {
-                return occ_refs;
-            }
-            return Vec::new();
+            return self.lookup_lazy_paused_giant_occ_refs(object_id);
         }
         let runtime = self
             .inner
@@ -988,29 +1082,16 @@ impl ScanStore {
     #[must_use]
     pub fn object_summary(&self, object_id: u64) -> Option<ObjectScanSummary> {
         if self.inner.lazy_readonly {
-            let object_dir_path = self.inner.index_dir.join("object_dir.bin");
-            if let Ok(Some(wal_offset)) = lookup_object_wal_offset(&object_dir_path, object_id) {
+            if let Ok(Some(wal_offset)) = self.inner.lookup_lazy_object_wal_offset(object_id) {
                 if let Ok((WalRecord::ObjectCheckpoint { summary, .. }, _, _)) =
-                    read_wal_record_at(&self.inner.wal_path, wal_offset)
+                    self.inner.read_wal_record_cached(wal_offset)
                     && summary.object_id == object_id
                 {
                     return Some(summary);
                 }
                 return None;
             }
-            let has_clean = self
-                .inner
-                .persisted_summary
-                .as_ref()
-                .is_some_and(|summary| summary.scan_summary.clean_objects > 0);
-            if !has_clean {
-                return None;
-            }
-            return find_clean_object_summary_in_wal(
-                &self.inner.wal_path,
-                Some(self.inner.wal_valid_len),
-                object_id,
-            );
+            return self.lookup_lazy_clean_object_summary(object_id);
         }
 
         let max_len = {
@@ -1042,7 +1123,7 @@ impl ScanStore {
     ///
     /// Keeps only a compact `(object_id, wal_offset)` index in memory and reads each full
     /// checkpoint frame on demand from a single open file handle.
-    pub fn for_each_object_checkpoint<F, E>(&self, mut f: F) -> Result<(), E>
+    pub fn for_each_object_checkpoint<F, E>(&self, f: F) -> Result<(), E>
     where
         F: FnMut(ObjectScanSummary) -> Result<(), E>,
         E: From<SinkError>,
@@ -1062,36 +1143,18 @@ impl ScanStore {
             }
         };
 
-        let mut offsets_by_id: BTreeMap<u64, u64> = BTreeMap::new();
-        stream_wal_readonly(
+        let (wal_file, cached_len) = self.inner.get_wal_read_file()?;
+        let file_len = match cached_len {
+            Some(len) => len,
+            None => wal_file.metadata().map_err(SinkError::from)?.len(),
+        };
+        for_each_deduped_object_checkpoint_in_wal(
+            wal_file,
+            file_len,
             &self.inner.wal_path,
-            Some(wal_valid_len),
-            |record, frame_offset, _crc| {
-                if let WalRecord::ObjectCheckpoint { summary, .. } = record {
-                    offsets_by_id.insert(summary.object_id, frame_offset);
-                }
-                Ok(())
-            },
-        )?;
-
-        if offsets_by_id.is_empty() {
-            return Ok(());
-        }
-
-        let mut file = File::open(&self.inner.wal_path).map_err(SinkError::from)?;
-        let scan_limit = file
-            .metadata()
-            .map_err(SinkError::from)?
-            .len()
-            .min(wal_valid_len);
-        for (_object_id, wal_offset) in offsets_by_id {
-            let (record, _next_offset, _crc) =
-                read_wal_record_from_file(&mut file, scan_limit, wal_offset)?;
-            if let WalRecord::ObjectCheckpoint { summary, .. } = record {
-                f(summary)?;
-            }
-        }
-        Ok(())
+            wal_valid_len,
+            f,
+        )
     }
 
     /// Exports crash-safe [`ResumeState`] for `ads-flow`.
@@ -1765,5 +1828,153 @@ mod tests {
             ],
             "must deduplicate by object_id, sort ascending, and stop at wal_valid_len"
         );
+    }
+
+    #[test]
+    fn scan_store_remains_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ScanStore>();
+    }
+
+    fn make_unit_test_store(dir: &Path, ulid: &str) -> ScanStore {
+        let governor = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            1,
+        ));
+        let cfg = ScanStoreConfig {
+            scan_ulid: Some(String::from(ulid)),
+            started_at_ns: 1_750_000_000_000,
+            key_id: [0x11; 32],
+            plan_fingerprint: [0x22; 32],
+            read_plan: ReadPlan::Full,
+            scan_profile: String::from("default"),
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: crate::meta::DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES,
+            detector_manifest: Vec::new(),
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: Vec::new(),
+            job_id: None,
+            trigger: ads_sink::ScanTrigger::default(),
+            active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
+        };
+        ScanStore::create(dir, cfg, governor).unwrap()
+    }
+
+    #[test]
+    fn occ_read_session_never_caches_stale_file_len_on_live_writer_and_handles_paused_giant() {
+        use ads_sink::FindingBatch;
+        use ads_types::{
+            DetectorId, FindingFlags, Hmac256, Locator, MaskedPreview, NORMALIZER_VERSION_V1,
+            Normalizer, Severity,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let store = make_unit_test_store(dir.path(), "01JTESTSESSIONLIVE0000001");
+        let scan_dir = store.scan_dir().to_path_buf();
+
+        let make_rec = |object_id: u64, tag: u8| FindingRecord {
+            object_id,
+            detector_id: DetectorId(0),
+            severity: Severity::High,
+            flags: FindingFlags::EMPTY,
+            value_hmac: Hmac256([tag; 32]),
+            masked_preview: MaskedPreview::new("***"),
+            locator: Locator::file_byte_range("file:///live.txt", 0, 4),
+            confidence_bp: 9000,
+            detector_key: String::from("pii.email"),
+            normalizer: Normalizer::Raw,
+            normalizer_version: NORMALIZER_VERSION_V1,
+            raw_value: None,
+            sanitized_context: None,
+        };
+
+        let mut writer = store.open_worker_writer(0).unwrap();
+        let mut s1 = ObjectScanSummary::new(10, "file:///obj10.txt", ObjectStatus::Affected);
+        s1.total_bytes = 64;
+        s1.scanned_bytes = 64;
+        s1.occurrence_count = 1;
+        writer
+            .emit_batch(FindingBatch::new(
+                vec![make_rec(10, 0x10)],
+                vec![s1.clone()],
+                Vec::new(),
+            ))
+            .unwrap();
+
+        // Open session while store is still live and read obj 10 (populates session file_cache for (0, 0)).
+        let mut live_session = store.occ_read_session().unwrap();
+        let (sum10, refs10) = live_session.object_checkpoint_with_refs(10);
+        assert_eq!(sum10, Some(s1.clone()));
+        let mut out = Vec::new();
+        live_session
+            .read_findings_into(10, &refs10, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+
+        // Append a second frame on the same live (epoch=0, worker=0) segment + a giant paused file.
+        let mut s2 = ObjectScanSummary::new(70_000, "file:///obj70k.txt", ObjectStatus::Affected);
+        s2.total_bytes = 128;
+        s2.scanned_bytes = 128;
+        s2.occurrence_count = 1;
+        writer
+            .emit_batch(FindingBatch::new(
+                vec![make_rec(70_000, 0x20), make_rec(5_000_000_000, 0x30)],
+                vec![s2.clone()],
+                Vec::new(),
+            ))
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        // Existing live_session MUST observe the newly grown active segment length!
+        let (sum70k, refs70k) = live_session.object_checkpoint_with_refs(70_000);
+        assert_eq!(sum70k, Some(s2.clone()));
+        live_session
+            .read_findings_into(70_000, &refs70k, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].value_hmac, Hmac256([0x20; 32]));
+        drop(live_session);
+
+        // Record paused giant checkpoint for `5_000_000_000` (> u32::MAX to test 64-bit CBOR probe!).
+        let giant_id = 5_000_000_000u64;
+        store
+            .record_giant_file_checkpoint(&GiantFileCheckpoint {
+                object_id: giant_id,
+                source_uri: String::from("file:///giant.bin"),
+                source_fingerprint: None,
+                watermark_byte: 4096,
+                total_bytes: 8192,
+                findings_count: 1,
+                epoch: 0,
+            })
+            .unwrap();
+        store
+            .record_state_transition(ScanLifecycleState::Paused { epoch: 0 })
+            .unwrap();
+        store.close();
+        drop(store);
+
+        let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+        assert!(ro.loaded_index_from_disk());
+        let (g_sum, g_refs) = ro.object_checkpoint_with_refs(giant_id);
+        assert!(g_sum.is_none());
+        assert_ne!(g_refs.len(), 0);
+
+        let mut ro_session = ro.occ_read_session().unwrap();
+        assert_eq!(ro_session.object_checkpoint_with_refs(10).0, Some(s1));
+        assert_eq!(ro_session.object_checkpoint_with_refs(70_000).0, Some(s2));
+        let (gs2, gr2) = ro_session.object_checkpoint_with_refs(giant_id);
+        assert!(gs2.is_none());
+        assert_eq!(gr2, g_refs);
+        ro_session
+            .read_findings_into(giant_id, &gr2, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].value_hmac, Hmac256([0x30; 32]));
     }
 }

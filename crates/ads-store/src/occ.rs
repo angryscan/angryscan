@@ -7,11 +7,15 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ads_sink::{FindingRecord, SinkError};
+use ads_sink::{FindingRecord, ObjectScanSummary, SinkError};
 use ads_types::Hmac256;
 use serde::{Deserialize, Serialize};
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::dict::{DecoderDictionary, EncoderDictionary};
+
+use crate::index::persist::ObjectDirWindow;
+use crate::store::ScanStore;
+use crate::wal::{WalRecord, read_wal_record_at_windowed};
 
 /// Target uncompressed payload threshold (~64 KiB) before flushing a `zstd` frame.
 pub const OCC_TARGET_FRAME_BYTES: usize = 64 * 1024;
@@ -190,6 +194,448 @@ impl OccSegmentWriter {
     }
 }
 
+/// Bounded positional read-ahead window (64 KiB) over an immutable/append-only file.
+pub(crate) const PREAD_WINDOW_BYTES: usize = 64 * 1024;
+
+const SESSION_FRAME_CACHE_SLOTS: usize = 16;
+const SESSION_FRAME_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const SESSION_MAX_CACHEABLE_FRAME_BYTES: usize = 256 * 1024;
+const SESSION_SCRATCH_SHRINK_THRESHOLD: usize = 512 * 1024;
+
+#[derive(Debug, Default)]
+pub(crate) struct PreadWindow {
+    buf: Vec<u8>,
+    start: u64,
+    end: u64,
+}
+
+impl PreadWindow {
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    pub(crate) fn read_slice<'b>(
+        &'b mut self,
+        file: &File,
+        file_len: u64,
+        offset: u64,
+        len: usize,
+        large_scratch: &'b mut Vec<u8>,
+    ) -> Result<&'b [u8], SinkError> {
+        let end_offset = offset
+            .checked_add(u64::try_from(len).unwrap_or(u64::MAX))
+            .ok_or_else(|| SinkError::Io(String::from("pread window offset overflow")))?;
+        if end_offset > file_len {
+            return Err(SinkError::Io(format!(
+                "pread range {offset}..{end_offset} exceeds file length {file_len}"
+            )));
+        }
+        if offset >= self.start && end_offset <= self.end {
+            let rel_start = usize::try_from(offset - self.start).unwrap_or(0);
+            return Ok(&self.buf[rel_start..rel_start + len]);
+        }
+        if len > PREAD_WINDOW_BYTES {
+            large_scratch.resize(len, 0);
+            read_exact_at_file(file, large_scratch, offset)?;
+            return Ok(large_scratch.as_slice());
+        }
+        let avail = file_len - offset;
+        let read_len =
+            usize::try_from(avail.min(PREAD_WINDOW_BYTES as u64)).unwrap_or(PREAD_WINDOW_BYTES);
+        self.buf.resize(read_len, 0);
+        read_exact_at_file(file, &mut self.buf[..read_len], offset)?;
+        self.start = offset;
+        self.end = offset + (read_len as u64);
+        Ok(&self.buf[..len])
+    }
+}
+
+struct CachedOccFrame {
+    frame_ref: OccFrameRef,
+    raw_bytes: Vec<u8>,
+    slices_by_object: HashMap<u64, Vec<(u32, u32)>>,
+    last_used_tick: u64,
+}
+
+impl Drop for CachedOccFrame {
+    fn drop(&mut self) {
+        self.raw_bytes.fill(0);
+    }
+}
+
+/// Reusable streaming read session over `occ` segments (and optional `lazy_readonly` WAL/index
+/// windows), amortizing the `zstd` decompression context, buffers, and sealed file lengths.
+pub struct OccReadSession<'a> {
+    reader: &'a OccSegmentReader,
+    store: Option<&'a ScanStore>,
+    lazy_readonly: bool,
+    sealed_before_epoch: u32,
+    decompressor: Decompressor<'a>,
+    file_cache: HashMap<(u32, u16), (Arc<File>, Option<u64>)>,
+    seen: HashSet<OccFrameRef>,
+    compressed_buf: Vec<u8>,
+    decompressed_buf: Vec<u8>,
+    cached_frames: Vec<CachedOccFrame>,
+    cached_frames_bytes: usize,
+    tick: u64,
+    obj_dir_win: ObjectDirWindow,
+    wal_win: PreadWindow,
+    wal_large_buf: Vec<u8>,
+}
+
+impl std::fmt::Debug for OccReadSession<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OccReadSession")
+            .field("lazy_readonly", &self.lazy_readonly)
+            .field("sealed_before_epoch", &self.sealed_before_epoch)
+            .field("cached_frames", &self.cached_frames.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for OccReadSession<'_> {
+    fn drop(&mut self) {
+        self.decompressed_buf.fill(0);
+        self.cached_frames.clear();
+    }
+}
+
+impl<'a> OccReadSession<'a> {
+    pub(crate) fn new_with_store(
+        reader: &'a OccSegmentReader,
+        store: Option<&'a ScanStore>,
+        lazy_readonly: bool,
+        sealed_before_epoch: u32,
+    ) -> Result<Self, SinkError> {
+        let decompressor = Decompressor::with_prepared_dictionary(&reader.decoder_dict)
+            .map_err(|err| SinkError::Io(err.to_string()))?;
+        Ok(Self {
+            reader,
+            store,
+            lazy_readonly,
+            sealed_before_epoch,
+            decompressor,
+            file_cache: HashMap::new(),
+            seen: HashSet::new(),
+            compressed_buf: Vec::new(),
+            decompressed_buf: Vec::new(),
+            cached_frames: Vec::new(),
+            cached_frames_bytes: 0,
+            tick: 0,
+            obj_dir_win: ObjectDirWindow::default(),
+            wal_win: PreadWindow::new(),
+            wal_large_buf: Vec::new(),
+        })
+    }
+
+    #[inline]
+    const fn is_epoch_sealed(&self, epoch: u32) -> bool {
+        self.lazy_readonly || epoch < self.sealed_before_epoch
+    }
+
+    fn resolve_segment_and_len(
+        &mut self,
+        epoch: u32,
+        worker_id: u16,
+    ) -> Result<(Arc<File>, u64), SinkError> {
+        let sealed = self.is_epoch_sealed(epoch);
+        if let Some((file, cached_len)) = self.file_cache.get(&(epoch, worker_id)) {
+            let file_arc = Arc::clone(file);
+            let len = match *cached_len {
+                Some(len) => len,
+                None => file_arc.metadata()?.len(),
+            };
+            return Ok((file_arc, len));
+        }
+        let file = self.reader.get_or_open(epoch, worker_id)?;
+        let len = file.metadata()?.len();
+        let cached_len = if sealed { Some(len) } else { None };
+        self.file_cache
+            .insert((epoch, worker_id), (Arc::clone(&file), cached_len));
+        Ok((file, len))
+    }
+
+    fn read_and_decompress_frame(&mut self, frame_ref: OccFrameRef) -> Result<(), SinkError> {
+        if frame_ref.compressed_len > MAX_OCC_FRAME_COMPRESSED_BYTES {
+            return Err(SinkError::Io(format!(
+                "occ frame compressed_len {} exceeds MAX_OCC_FRAME_COMPRESSED_BYTES ({MAX_OCC_FRAME_COMPRESSED_BYTES})",
+                frame_ref.compressed_len
+            )));
+        }
+        let (file, file_len) =
+            self.resolve_segment_and_len(frame_ref.epoch, frame_ref.worker_id)?;
+        let end_offset = frame_ref
+            .offset
+            .checked_add(u64::from(frame_ref.compressed_len))
+            .ok_or_else(|| SinkError::Io(String::from("occ frame offset overflow")))?;
+        if end_offset > file_len {
+            return Err(SinkError::Io(format!(
+                "occ frame range {}..{end_offset} exceeds segment length {file_len}",
+                frame_ref.offset
+            )));
+        }
+        let len = usize::try_from(frame_ref.compressed_len)
+            .map_err(|_| SinkError::Io(String::from("frame length exceeds usize")))?;
+        self.compressed_buf.resize(len, 0);
+        read_exact_at_file(&file, &mut self.compressed_buf, frame_ref.offset)?;
+
+        self.decompressed_buf.fill(0);
+        self.decompressed_buf.clear();
+        if let Some(exact) = Decompressor::upper_bound(&self.compressed_buf) {
+            if exact > MAX_OCC_FRAME_UNCOMPRESSED_BYTES {
+                return Err(SinkError::Io(format!(
+                    "occ frame uncompressed len {exact} exceeds MAX_OCC_FRAME_UNCOMPRESSED_BYTES ({MAX_OCC_FRAME_UNCOMPRESSED_BYTES})"
+                )));
+            }
+            if self.decompressed_buf.capacity() < exact {
+                self.decompressed_buf.reserve(exact);
+            }
+            self.decompressor
+                .decompress_to_buffer(&self.compressed_buf, &mut self.decompressed_buf)
+                .map_err(|err| SinkError::Io(err.to_string()))?;
+        } else {
+            self.decompressed_buf = self
+                .decompressor
+                .decompress(&self.compressed_buf, MAX_OCC_FRAME_UNCOMPRESSED_BYTES)
+                .map_err(|err| SinkError::Io(err.to_string()))?;
+        }
+        if self.compressed_buf.capacity() > SESSION_SCRATCH_SHRINK_THRESHOLD {
+            self.compressed_buf.clear();
+            self.compressed_buf.shrink_to(OCC_TARGET_FRAME_BYTES);
+        }
+        Ok(())
+    }
+
+    fn insert_cached_frame(&mut self, frame: CachedOccFrame) {
+        let frame_bytes = frame.raw_bytes.len();
+        while !self.cached_frames.is_empty()
+            && (self.cached_frames.len() >= SESSION_FRAME_CACHE_SLOTS
+                || self.cached_frames_bytes.saturating_add(frame_bytes)
+                    > SESSION_FRAME_CACHE_MAX_BYTES)
+        {
+            let mut lru_idx = 0usize;
+            let mut lru_tick = self.cached_frames[0].last_used_tick;
+            for (idx, item) in self.cached_frames.iter().enumerate().skip(1) {
+                if item.last_used_tick < lru_tick {
+                    lru_tick = item.last_used_tick;
+                    lru_idx = idx;
+                }
+            }
+            let evicted = self.cached_frames.swap_remove(lru_idx);
+            self.cached_frames_bytes = self
+                .cached_frames_bytes
+                .saturating_sub(evicted.raw_bytes.len());
+        }
+        self.cached_frames_bytes = self.cached_frames_bytes.saturating_add(frame_bytes);
+        self.cached_frames.push(frame);
+    }
+
+    /// Fallibly streams all [`FindingRecord`]s belonging to `object_id` across `refs` without
+    /// allocating a per-object `Vec<FindingRecord>` or recreating the `zstd` decompression context.
+    pub fn try_for_each_finding<F, E>(
+        &mut self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+        mut on_record: F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(FindingRecord) -> Result<(), E>,
+        E: From<SinkError>,
+    {
+        if refs.is_empty() {
+            return Ok(());
+        }
+
+        self.seen.clear();
+        for &frame_ref in refs {
+            if !self.seen.insert(frame_ref) {
+                continue;
+            }
+            self.tick = self.tick.wrapping_add(1);
+            let now_tick = self.tick;
+
+            if let Some(pos) = self
+                .cached_frames
+                .iter()
+                .position(|c| c.frame_ref == frame_ref)
+            {
+                self.cached_frames[pos].last_used_tick = now_tick;
+                let cached = &self.cached_frames[pos];
+                if let Some(ranges) = cached.slices_by_object.get(&object_id) {
+                    for &(start, end) in ranges {
+                        let slice = &cached.raw_bytes[start as usize..end as usize];
+                        let record: FindingRecord = ciborium::from_reader(slice)
+                            .map_err(|err| E::from(SinkError::Io(err.to_string())))?;
+                        on_record(record)?;
+                    }
+                }
+                continue;
+            }
+
+            self.read_and_decompress_frame(frame_ref).map_err(E::from)?;
+            if self.decompressed_buf.len() <= SESSION_MAX_CACHEABLE_FRAME_BYTES {
+                let slices_by_object =
+                    index_frame_slices_by_object(&self.decompressed_buf).map_err(E::from)?;
+                let mut raw_bytes = Vec::with_capacity(self.decompressed_buf.len());
+                raw_bytes.extend_from_slice(&self.decompressed_buf);
+                self.insert_cached_frame(CachedOccFrame {
+                    frame_ref,
+                    raw_bytes,
+                    slices_by_object,
+                    last_used_tick: now_tick,
+                });
+                let cached = self.cached_frames.last().expect("cached frame just pushed");
+                if let Some(ranges) = cached.slices_by_object.get(&object_id) {
+                    for &(start, end) in ranges {
+                        let slice = &cached.raw_bytes[start as usize..end as usize];
+                        let record: FindingRecord = ciborium::from_reader(slice)
+                            .map_err(|err| E::from(SinkError::Io(err.to_string())))?;
+                        on_record(record)?;
+                    }
+                }
+            } else {
+                let decode_result = decode_records_try_for_each_generic(
+                    &self.decompressed_buf,
+                    object_id,
+                    &mut on_record,
+                );
+                self.decompressed_buf.fill(0);
+                self.decompressed_buf.clear();
+                self.decompressed_buf.shrink_to(OCC_TARGET_FRAME_BYTES);
+                decode_result?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clears `out` and appends all [`FindingRecord`]s belonging to `object_id` across `refs`.
+    pub fn read_findings_into(
+        &mut self,
+        object_id: u64,
+        refs: &[OccFrameRef],
+        out: &mut Vec<FindingRecord>,
+    ) -> Result<(), SinkError> {
+        out.clear();
+        self.try_for_each_finding(object_id, refs, |rec| {
+            out.push(rec);
+            Ok(())
+        })
+    }
+
+    /// Looks up `(Option<ObjectScanSummary>, Vec<OccFrameRef>)` using the session's sliding
+    /// `object_dir.bin` and `wal.seg` windows when bound to a `lazy_readonly` [`ScanStore`].
+    #[must_use]
+    pub fn object_checkpoint_with_refs(
+        &mut self,
+        object_id: u64,
+    ) -> (Option<ObjectScanSummary>, Vec<OccFrameRef>) {
+        let Some(store) = self.store else {
+            return (None, Vec::new());
+        };
+        if !store.inner.lazy_readonly {
+            return store.object_checkpoint_with_refs(object_id);
+        }
+
+        let dir_lookup = store
+            .inner
+            .get_lazy_object_dir()
+            .and_then(|&(ref file, len)| self.obj_dir_win.lookup(file, len, object_id));
+        let wal_handle = store.inner.get_wal_read_file().ok();
+
+        if let Ok(Some(wal_offset)) = dir_lookup {
+            if let Some((wal_file, Some(wal_len))) = wal_handle
+                && let Ok((WalRecord::ObjectCheckpoint { summary, occ_refs }, _, _)) =
+                    read_wal_record_at_windowed(
+                        wal_file,
+                        wal_len,
+                        wal_offset,
+                        &mut self.wal_win,
+                        &mut self.wal_large_buf,
+                    )
+                && summary.object_id == object_id
+            {
+                return (Some(summary), occ_refs);
+            }
+            let paused_refs = self.lookup_lazy_paused_giant_refs(store, object_id, wal_handle);
+            return (None, paused_refs);
+        }
+
+        let paused_refs = self.lookup_lazy_paused_giant_refs(store, object_id, wal_handle);
+        let summary = store.lookup_lazy_clean_object_summary(object_id);
+        (summary, paused_refs)
+    }
+
+    /// Looks up `Option<ObjectScanSummary>` using the session's sliding `object_dir.bin` and
+    /// `wal.seg` windows when bound to a `lazy_readonly` [`ScanStore`].
+    #[must_use]
+    pub fn object_summary(&mut self, object_id: u64) -> Option<ObjectScanSummary> {
+        let store = self.store?;
+        if !store.inner.lazy_readonly {
+            return store.object_summary(object_id);
+        }
+        let dir_lookup = store
+            .inner
+            .get_lazy_object_dir()
+            .and_then(|&(ref file, len)| self.obj_dir_win.lookup(file, len, object_id));
+        if let Ok(Some(wal_offset)) = dir_lookup {
+            if let Ok((wal_file, Some(wal_len))) = store.inner.get_wal_read_file()
+                && let Ok((WalRecord::ObjectCheckpoint { summary, .. }, _, _)) =
+                    read_wal_record_at_windowed(
+                        wal_file,
+                        wal_len,
+                        wal_offset,
+                        &mut self.wal_win,
+                        &mut self.wal_large_buf,
+                    )
+                && summary.object_id == object_id
+            {
+                return Some(summary);
+            }
+            return None;
+        }
+        store.lookup_lazy_clean_object_summary(object_id)
+    }
+
+    fn lookup_lazy_paused_giant_refs(
+        &mut self,
+        store: &ScanStore,
+        object_id: u64,
+        wal_handle: Option<(&File, Option<u64>)>,
+    ) -> Vec<OccFrameRef> {
+        if let Some(wal_offset) = store
+            .inner
+            .persisted_summary
+            .as_ref()
+            .and_then(|summary| summary.paused_giant_offsets.get(&object_id).copied())
+            && wal_offset < store.inner.wal_valid_len
+            && let Some((wal_file, Some(wal_len))) = wal_handle
+            && let Ok((
+                WalRecord::GiantFileCheckpoint {
+                    checkpoint,
+                    occ_refs,
+                },
+                _,
+                _,
+            )) = read_wal_record_at_windowed(
+                wal_file,
+                wal_len,
+                wal_offset,
+                &mut self.wal_win,
+                &mut self.wal_large_buf,
+            )
+            && checkpoint.object_id == object_id
+        {
+            return occ_refs;
+        }
+        Vec::new()
+    }
+}
+
 /// Cached random-access reader for `occ/occ_e{epoch}_w{worker_id}.seg` across all epochs.
 pub struct OccSegmentReader {
     occ_dir: PathBuf,
@@ -248,11 +694,16 @@ impl OccSegmentReader {
         Ok(Arc::clone(entry))
     }
 
+    /// Opens a reusable [`OccReadSession`] over this reader (treating all epochs as potentially live).
+    pub fn session(&self) -> Result<OccReadSession<'_>, SinkError> {
+        OccReadSession::new_with_store(self, None, false, 0)
+    }
+
     fn try_for_each_object_record<F>(
         &self,
         object_id: u64,
         refs: &[OccFrameRef],
-        mut on_record: F,
+        on_record: F,
     ) -> Result<(), SinkError>
     where
         F: FnMut(FindingRecord) -> Result<(), SinkError>,
@@ -260,47 +711,8 @@ impl OccSegmentReader {
         if refs.is_empty() {
             return Ok(());
         }
-
-        let mut decompressor = Decompressor::with_prepared_dictionary(&self.decoder_dict)
-            .map_err(|err| SinkError::Io(err.to_string()))?;
-        let mut seen = HashSet::with_capacity(refs.len());
-        let mut compressed = Vec::new();
-
-        for &frame_ref in refs {
-            if !seen.insert(frame_ref) {
-                continue;
-            }
-            if frame_ref.compressed_len > MAX_OCC_FRAME_COMPRESSED_BYTES {
-                return Err(SinkError::Io(format!(
-                    "occ frame compressed_len {} exceeds MAX_OCC_FRAME_COMPRESSED_BYTES ({MAX_OCC_FRAME_COMPRESSED_BYTES})",
-                    frame_ref.compressed_len
-                )));
-            }
-            let file = self.get_or_open(frame_ref.epoch, frame_ref.worker_id)?;
-            let file_len = file.metadata()?.len();
-            let end_offset = frame_ref
-                .offset
-                .checked_add(u64::from(frame_ref.compressed_len))
-                .ok_or_else(|| SinkError::Io(String::from("occ frame offset overflow")))?;
-            if end_offset > file_len {
-                return Err(SinkError::Io(format!(
-                    "occ frame range {}..{end_offset} exceeds segment length {file_len}",
-                    frame_ref.offset
-                )));
-            }
-            let len = usize::try_from(frame_ref.compressed_len)
-                .map_err(|_| SinkError::Io(String::from("frame length exceeds usize")))?;
-            compressed.resize(len, 0);
-            read_exact_at_file(&file, &mut compressed, frame_ref.offset)?;
-
-            let decompressed = decompressor
-                .decompress(&compressed, MAX_OCC_FRAME_UNCOMPRESSED_BYTES)
-                .map_err(|err| SinkError::Io(err.to_string()))?;
-
-            decode_records_try_for_each(&decompressed, object_id, &mut on_record)?;
-        }
-
-        Ok(())
+        let mut session = self.session()?;
+        session.try_for_each_finding(object_id, refs, on_record)
     }
 
     fn for_each_object_record<F>(
@@ -369,28 +781,159 @@ fn encode_record_framed(buf: &mut Vec<u8>, record: &FindingRecord) -> Result<(),
     Ok(())
 }
 
-fn decode_records_try_for_each<F>(
+#[inline]
+pub(crate) fn cbor_read_uint(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    if (first >> 5) != 0 {
+        return None;
+    }
+    match first & 0x1f {
+        ai @ 0..=23 => Some((u64::from(ai), rest)),
+        24 => {
+            let (&v, tail) = rest.split_first()?;
+            Some((u64::from(v), tail))
+        }
+        25 => {
+            if rest.len() < 2 {
+                return None;
+            }
+            Some((
+                u64::from(u16::from_be_bytes([rest[0], rest[1]])),
+                &rest[2..],
+            ))
+        }
+        26 => {
+            if rest.len() < 4 {
+                return None;
+            }
+            Some((
+                u64::from(u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]])),
+                &rest[4..],
+            ))
+        }
+        27 => {
+            if rest.len() < 8 {
+                return None;
+            }
+            Some((
+                u64::from_be_bytes([
+                    rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+                ]),
+                &rest[8..],
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn cbor_skip_definite_map_header(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    if (first >> 5) != 5 {
+        return None;
+    }
+    match first & 0x1f {
+        ai @ 0..=23 => Some((u64::from(ai), rest)),
+        24 => {
+            let (&v, tail) = rest.split_first()?;
+            Some((u64::from(v), tail))
+        }
+        25 => {
+            if rest.len() < 2 {
+                return None;
+            }
+            Some((
+                u64::from(u16::from_be_bytes([rest[0], rest[1]])),
+                &rest[2..],
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn probe_finding_object_id(payload: &[u8]) -> Option<u64> {
+    let (map_len, rest) = cbor_skip_definite_map_header(payload)?;
+    if map_len == 0 {
+        return None;
+    }
+    let rest = rest.strip_prefix(b"\x69object_id")?;
+    let (obj_id, _) = cbor_read_uint(rest)?;
+    Some(obj_id)
+}
+
+fn index_frame_slices_by_object(
+    frame_bytes: &[u8],
+) -> Result<HashMap<u64, Vec<(u32, u32)>>, SinkError> {
+    let mut map: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();
+    let mut pos = 0usize;
+    while pos < frame_bytes.len() {
+        if frame_bytes.len() - pos < 4 {
+            return Err(SinkError::Io(String::from("truncated occ record length")));
+        }
+        let len = u32::from_le_bytes([
+            frame_bytes[pos],
+            frame_bytes[pos + 1],
+            frame_bytes[pos + 2],
+            frame_bytes[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if frame_bytes.len() - pos < len {
+            return Err(SinkError::Io(String::from("truncated occ record payload")));
+        }
+        let start = pos;
+        let end = pos + len;
+        let payload = &frame_bytes[start..end];
+        pos = end;
+
+        let obj_id = if let Some(id) = probe_finding_object_id(payload) {
+            id
+        } else {
+            let record: FindingRecord =
+                ciborium::from_reader(payload).map_err(|err| SinkError::Io(err.to_string()))?;
+            record.object_id
+        };
+        let start_u32 = u32::try_from(start)
+            .map_err(|_| SinkError::Io(String::from("occ slice start exceeds u32")))?;
+        let end_u32 = u32::try_from(end)
+            .map_err(|_| SinkError::Io(String::from("occ slice end exceeds u32")))?;
+        map.entry(obj_id).or_default().push((start_u32, end_u32));
+    }
+    Ok(map)
+}
+
+fn decode_records_try_for_each_generic<F, E>(
     frame_bytes: &[u8],
     object_id: u64,
     on_record: &mut F,
-) -> Result<(), SinkError>
+) -> Result<(), E>
 where
-    F: FnMut(FindingRecord) -> Result<(), SinkError>,
+    F: FnMut(FindingRecord) -> Result<(), E>,
+    E: From<SinkError>,
 {
     let mut cursor = frame_bytes;
     while !cursor.is_empty() {
         if cursor.len() < 4 {
-            return Err(SinkError::Io(String::from("truncated occ record length")));
+            return Err(E::from(SinkError::Io(String::from(
+                "truncated occ record length",
+            ))));
         }
         let len = u32::from_le_bytes([cursor[0], cursor[1], cursor[2], cursor[3]]) as usize;
         cursor = &cursor[4..];
         if cursor.len() < len {
-            return Err(SinkError::Io(String::from("truncated occ record payload")));
+            return Err(E::from(SinkError::Io(String::from(
+                "truncated occ record payload",
+            ))));
         }
         let (payload, rest) = cursor.split_at(len);
         cursor = rest;
-        let record: FindingRecord =
-            ciborium::from_reader(payload).map_err(|err| SinkError::Io(err.to_string()))?;
+        if let Some(probed_id) = probe_finding_object_id(payload)
+            && probed_id != object_id
+        {
+            continue;
+        }
+        let record: FindingRecord = ciborium::from_reader(payload)
+            .map_err(|err| E::from(SinkError::Io(err.to_string())))?;
         if record.object_id == object_id {
             on_record(record)?;
         }
@@ -399,14 +942,22 @@ where
 }
 
 #[cfg(unix)]
-fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> Result<(), SinkError> {
+pub(crate) fn read_exact_at_file(
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+) -> Result<(), SinkError> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(buf, offset)?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> Result<(), SinkError> {
+pub(crate) fn read_exact_at_file(
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+) -> Result<(), SinkError> {
     use std::os::windows::fs::FileExt;
     let mut read = 0usize;
     while read < buf.len() {
@@ -423,7 +974,11 @@ fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> Result<(), Si
 }
 
 #[cfg(not(any(unix, windows)))]
-fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> Result<(), SinkError> {
+pub(crate) fn read_exact_at_file(
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+) -> Result<(), SinkError> {
     use std::io::Read;
     let mut cloned = file.try_clone()?;
     cloned.seek(SeekFrom::Start(offset))?;

@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ads_mem::{MemoryGovernor, PoolError};
 use ads_sink::{
@@ -19,11 +19,11 @@ use fs4::fs_std::FileExt;
 use zstd::dict::EncoderDictionary;
 
 use crate::distinct::{WorkerDistinctState, read_distinct_index};
-use crate::index::persist::{PersistedStoreSummary, save_index_to_dir};
+use crate::index::persist::{PersistedStoreSummary, lookup_object_wal_offset, save_index_to_dir};
 use crate::index::{IndexSnapshot, LiveIndexBuilder};
 use crate::meta::ScanMeta;
 use crate::occ::{OccFrameRef, OccSegmentReader};
-use crate::wal::{RemediationEvent, WalRecord, WalWriter};
+use crate::wal::{RemediationEvent, WalRecord, WalWriter, read_wal_record_at_from_file};
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingGiantEntry {
@@ -642,6 +642,8 @@ pub(crate) struct StoreInner {
     pub(crate) telemetry: Arc<TelemetryTracker>,
     pub(crate) encoder_dict: Arc<EncoderDictionary<'static>>,
     pub(crate) occ_reader: OccSegmentReader,
+    pub(crate) lazy_object_dir: OnceLock<(File, u64)>,
+    pub(crate) wal_read_file: OnceLock<(File, Option<u64>)>,
     pub(crate) live_index: ArcSwap<IndexSnapshot>,
     pub(crate) meta: Mutex<ScanMeta>,
     pub(crate) runtime: Mutex<RuntimeState>,
@@ -664,6 +666,54 @@ impl std::fmt::Debug for StoreInner {
 }
 
 impl StoreInner {
+    pub(crate) fn get_lazy_object_dir(&self) -> Result<&(File, u64), SinkError> {
+        if let Some(cached) = self.lazy_object_dir.get() {
+            return Ok(cached);
+        }
+        let file = File::open(self.index_dir.join("object_dir.bin"))?;
+        let len = file.metadata()?.len();
+        let _ = self.lazy_object_dir.set((file, len));
+        Ok(self
+            .lazy_object_dir
+            .get()
+            .expect("lazy_object_dir initialized"))
+    }
+
+    pub(crate) fn get_wal_read_file(&self) -> Result<(&File, Option<u64>), SinkError> {
+        if let Some((file, cached_len)) = self.wal_read_file.get() {
+            return Ok((file, *cached_len));
+        }
+        let file = File::open(&self.wal_path)?;
+        let sealed_len = if self.readonly {
+            Some(file.metadata()?.len().min(self.wal_valid_len))
+        } else {
+            None
+        };
+        let _ = self.wal_read_file.set((file, sealed_len));
+        let (file, cached_len) = self.wal_read_file.get().expect("wal_read_file initialized");
+        Ok((file, *cached_len))
+    }
+
+    pub(crate) fn lookup_lazy_object_wal_offset(
+        &self,
+        object_id: u64,
+    ) -> Result<Option<u64>, SinkError> {
+        let &(ref file, len) = self.get_lazy_object_dir()?;
+        lookup_object_wal_offset(file, len, object_id)
+    }
+
+    pub(crate) fn read_wal_record_cached(
+        &self,
+        offset: u64,
+    ) -> Result<(WalRecord, u64, u32), SinkError> {
+        let (file, cached_len) = self.get_wal_read_file()?;
+        let file_len = match cached_len {
+            Some(len) => len,
+            None => file.metadata()?.len(),
+        };
+        read_wal_record_at_from_file(file, file_len, offset)
+    }
+
     pub(crate) fn ensure_writable(&self) -> Result<&Mutex<WalWriter>, SinkError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(SinkError::Closed);

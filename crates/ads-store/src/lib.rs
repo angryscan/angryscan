@@ -34,7 +34,9 @@ pub use meta::{
     ActiveAnalyzerMeta, ActiveEngineMeta, DEFAULT_DISTINCT_SPILL_THRESHOLD_BYTES,
     DetectorManifestEntry, SCAN_META_SCHEMA_VERSION, ScanMeta, ScanStoreConfig, generate_scan_ulid,
 };
-pub use occ::{OCC_TARGET_FRAME_BYTES, OccFrameRef, OccSegmentReader, OccSegmentWriter};
+pub use occ::{
+    OCC_TARGET_FRAME_BYTES, OccFrameRef, OccReadSession, OccSegmentReader, OccSegmentWriter,
+};
 pub use store::{ScanStore, StoreWorkerWriter};
 pub use wal::{
     MAX_WAL_FRAME_BYTES, RemediationEvent, WAL_MAGIC, WalReader, WalRecord, WalReplay,

@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,6 +22,7 @@ pub const INDEX_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 /// Byte width of one `(object_id: u64 LE, wal_checkpoint_offset: u64 LE)` record in `index/object_dir.bin`.
 pub(crate) const OBJECT_DIR_ENTRY_BYTES: u64 = 16;
+const OBJECT_DIR_ENTRY_LEN: usize = 16;
 
 /// Summary metadata persisted in `index/manifest.json` for O(1) lazy `open_readonly`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -258,13 +259,59 @@ pub(crate) fn verify_object_dir_file(
     crc == expected_crc32c
 }
 
-/// Performs O(log N) binary search over `index/object_dir.bin` without loading it into RAM.
+#[inline]
+pub(crate) fn decode_object_dir_entry(bytes: &[u8], idx: usize) -> (u64, u64) {
+    let base = idx * OBJECT_DIR_ENTRY_LEN;
+    let obj_id = u64::from_le_bytes([
+        bytes[base],
+        bytes[base + 1],
+        bytes[base + 2],
+        bytes[base + 3],
+        bytes[base + 4],
+        bytes[base + 5],
+        bytes[base + 6],
+        bytes[base + 7],
+    ]);
+    let offset = u64::from_le_bytes([
+        bytes[base + 8],
+        bytes[base + 9],
+        bytes[base + 10],
+        bytes[base + 11],
+        bytes[base + 12],
+        bytes[base + 13],
+        bytes[base + 14],
+        bytes[base + 15],
+    ]);
+    (obj_id, offset)
+}
+
+/// Binary-searches an in-memory slice of 16-byte `(object_id, wal_offset)` records.
+#[must_use]
+pub(crate) fn binary_search_object_dir_slice(bytes: &[u8], target_object_id: u64) -> Option<u64> {
+    let count = bytes.len() / OBJECT_DIR_ENTRY_LEN;
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (obj_id, offset) = decode_object_dir_entry(bytes, mid);
+        match obj_id.cmp(&target_object_id) {
+            Ordering::Equal => return Some(offset),
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+        }
+    }
+    None
+}
+
+/// Performs positional O(log N) binary search over an already-opened `index/object_dir.bin`
+/// using `pread` / `seek_read` without mutating the file cursor or loading the file into RAM.
 pub(crate) fn lookup_object_wal_offset(
-    object_dir_path: &Path,
+    file: &File,
+    file_len: u64,
     target_object_id: u64,
 ) -> Result<Option<u64>, SinkError> {
-    let mut file = File::open(object_dir_path)?;
-    let file_len = file.metadata()?.len();
+    const LEAF_ENTRIES: u64 = 256;
+    const LEAF_BUF_BYTES: usize = 256 * OBJECT_DIR_ENTRY_LEN;
     if file_len == 0 || file_len % OBJECT_DIR_ENTRY_BYTES != 0 {
         return Ok(None);
     }
@@ -272,25 +319,127 @@ pub(crate) fn lookup_object_wal_offset(
     let mut lo = 0u64;
     let mut hi = count;
     let mut rec = [0u8; 16];
-    while lo < hi {
+    while hi - lo > LEAF_ENTRIES {
         let mid = lo + (hi - lo) / 2;
-        file.seek(SeekFrom::Start(mid * OBJECT_DIR_ENTRY_BYTES))?;
-        file.read_exact(&mut rec)?;
-        let obj_id = u64::from_le_bytes([
-            rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
-        ]);
+        crate::occ::read_exact_at_file(file, &mut rec, mid * OBJECT_DIR_ENTRY_BYTES)?;
+        let (obj_id, offset) = decode_object_dir_entry(&rec, 0);
         match obj_id.cmp(&target_object_id) {
-            Ordering::Equal => {
-                let offset = u64::from_le_bytes([
-                    rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
-                ]);
-                return Ok(Some(offset));
-            }
+            Ordering::Equal => return Ok(Some(offset)),
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
         }
     }
-    Ok(None)
+    if lo >= hi {
+        return Ok(None);
+    }
+    let leaf_bytes = usize::try_from((hi - lo) * OBJECT_DIR_ENTRY_BYTES).unwrap_or(0);
+    let mut leaf_buf = [0u8; LEAF_BUF_BYTES];
+    crate::occ::read_exact_at_file(
+        file,
+        &mut leaf_buf[..leaf_bytes],
+        lo * OBJECT_DIR_ENTRY_BYTES,
+    )?;
+    Ok(binary_search_object_dir_slice(
+        &leaf_buf[..leaf_bytes],
+        target_object_id,
+    ))
+}
+
+/// Bounded 64 KiB (`4 096`-entry) sliding window over `index/object_dir.bin` for sequential
+/// or clustered lookups in `lazy_readonly` sessions without loading the full directory into RAM.
+#[derive(Debug, Default)]
+pub(crate) struct ObjectDirWindow {
+    buf: Vec<u8>,
+    start_idx: u64,
+    end_idx: u64,
+}
+
+impl ObjectDirWindow {
+    const WINDOW_ENTRIES: u64 = 4096;
+
+    fn load_block(&mut self, file: &File, start_idx: u64, count: u64) -> Result<(), SinkError> {
+        let end_idx = start_idx.saturating_add(Self::WINDOW_ENTRIES).min(count);
+        let byte_len = usize::try_from((end_idx - start_idx) * OBJECT_DIR_ENTRY_BYTES).unwrap_or(0);
+        self.buf.resize(byte_len, 0);
+        crate::occ::read_exact_at_file(file, &mut self.buf, start_idx * OBJECT_DIR_ENTRY_BYTES)?;
+        self.start_idx = start_idx;
+        self.end_idx = end_idx;
+        Ok(())
+    }
+
+    pub(crate) fn lookup(
+        &mut self,
+        file: &File,
+        file_len: u64,
+        target_object_id: u64,
+    ) -> Result<Option<u64>, SinkError> {
+        if file_len == 0 || file_len % OBJECT_DIR_ENTRY_BYTES != 0 {
+            return Ok(None);
+        }
+        let count = file_len / OBJECT_DIR_ENTRY_BYTES;
+
+        if self.start_idx < self.end_idx && self.end_idx <= count {
+            let entries = self.buf.len() / OBJECT_DIR_ENTRY_LEN;
+            let (first_id, _) = decode_object_dir_entry(&self.buf, 0);
+            let (last_id, _) = decode_object_dir_entry(&self.buf, entries - 1);
+            if target_object_id >= first_id && target_object_id <= last_id {
+                return Ok(binary_search_object_dir_slice(&self.buf, target_object_id));
+            }
+            if target_object_id < first_id && self.start_idx == 0 {
+                return Ok(None);
+            }
+            if target_object_id > last_id {
+                if self.end_idx == count {
+                    return Ok(None);
+                }
+                let next_start = self.end_idx;
+                self.load_block(file, next_start, count)?;
+                let next_entries = self.buf.len() / OBJECT_DIR_ENTRY_LEN;
+                let (n_first, _) = decode_object_dir_entry(&self.buf, 0);
+                let (n_last, _) = decode_object_dir_entry(&self.buf, next_entries - 1);
+                if target_object_id < n_first {
+                    return Ok(None);
+                }
+                if target_object_id <= n_last {
+                    return Ok(binary_search_object_dir_slice(&self.buf, target_object_id));
+                }
+                if self.end_idx == count {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let (mut lo, mut hi) = if self.start_idx < self.end_idx && self.end_idx <= count {
+            let (first_id, _) = decode_object_dir_entry(&self.buf, 0);
+            if target_object_id < first_id {
+                (0, self.start_idx)
+            } else {
+                (self.end_idx, count)
+            }
+        } else {
+            (0, count)
+        };
+
+        let mut rec = [0u8; 16];
+        while hi - lo > Self::WINDOW_ENTRIES {
+            let mid = lo + (hi - lo) / 2;
+            crate::occ::read_exact_at_file(file, &mut rec, mid * OBJECT_DIR_ENTRY_BYTES)?;
+            let (obj_id, offset) = decode_object_dir_entry(&rec, 0);
+            match obj_id.cmp(&target_object_id) {
+                Ordering::Equal => {
+                    self.load_block(file, mid, count)?;
+                    return Ok(Some(offset));
+                }
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+            }
+        }
+        if lo >= hi {
+            return Ok(None);
+        }
+        self.load_block(file, lo, count)?;
+        Ok(binary_search_object_dir_slice(&self.buf, target_object_id))
+    }
 }
 
 /// Attempts to load and CRC32C-verify `index/` without WAL replay.

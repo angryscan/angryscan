@@ -474,12 +474,7 @@ where
     })
 }
 
-/// Streams every affected [`ObjectRow`] and optional [`ObjectScanSummary`] in `object_id` order.
-pub fn for_each_affected_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
-where
-    F: FnMut(&ObjectRow, Option<&ObjectScanSummary>) -> Result<(), ExportError>,
-{
-    let snapshot = store.live_index_snapshot();
+fn collect_sorted_affected_rows(snapshot: &IndexSnapshot) -> Vec<(u64, u32)> {
     let mut affected: Vec<(u64, u32)> = Vec::new();
     for (_seg_idx, seg) in snapshot.iter_segments() {
         let Some(bitmap) = seg.by_status.get(&ObjectStatus::Affected) else {
@@ -496,14 +491,49 @@ where
         }
     }
     affected.sort_unstable();
+    affected
+}
+
+/// Streams every affected [`ObjectRow`] and optional [`ObjectScanSummary`] in `object_id` order.
+pub fn for_each_affected_object<F>(store: &ScanStore, mut f: F) -> Result<(), ExportError>
+where
+    F: FnMut(&ObjectRow, Option<&ObjectScanSummary>) -> Result<(), ExportError>,
+{
+    let snapshot = store.live_index_snapshot();
+    let affected = collect_sorted_affected_rows(&snapshot);
+    let mut session = store.occ_read_session()?;
 
     for (object_id, row_id) in affected {
         let Some(row_ref) = snapshot.get_row(row_id) else {
             continue;
         };
         let row = materialize_object_row(&row_ref, &snapshot);
-        let summary = store.object_summary(object_id);
+        let summary = session.object_summary(object_id);
         f(&row, summary.as_ref())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn for_each_affected_object_findings<F>(
+    store: &ScanStore,
+    mut f: F,
+) -> Result<(), ExportError>
+where
+    F: FnMut(&ObjectRow, Option<&ObjectScanSummary>, &[FindingRecord]) -> Result<(), ExportError>,
+{
+    let snapshot = store.live_index_snapshot();
+    let affected = collect_sorted_affected_rows(&snapshot);
+    let mut session = store.occ_read_session()?;
+    let mut findings_buf = Vec::new();
+
+    for (object_id, row_id) in affected {
+        let Some(row_ref) = snapshot.get_row(row_id) else {
+            continue;
+        };
+        let row = materialize_object_row(&row_ref, &snapshot);
+        let (summary, occ_refs) = session.object_checkpoint_with_refs(object_id);
+        session.read_findings_into(object_id, &occ_refs, &mut findings_buf)?;
+        f(&row, summary.as_ref(), &findings_buf)?;
     }
     Ok(())
 }
@@ -513,13 +543,22 @@ pub fn for_each_affected_finding<F>(store: &ScanStore, mut f: F) -> Result<(), E
 where
     F: FnMut(&ObjectRow, Option<&ObjectScanSummary>, &FindingRecord) -> Result<(), ExportError>,
 {
-    for_each_affected_object(store, |row, summary| {
-        let findings = store.read_object_findings(row.object_id)?;
-        for finding in &findings {
-            f(row, summary, finding)?;
-        }
-        Ok(())
-    })
+    let snapshot = store.live_index_snapshot();
+    let affected = collect_sorted_affected_rows(&snapshot);
+    let mut session = store.occ_read_session()?;
+
+    for (object_id, row_id) in affected {
+        let Some(row_ref) = snapshot.get_row(row_id) else {
+            continue;
+        };
+        let row = materialize_object_row(&row_ref, &snapshot);
+        let (summary, occ_refs) = session.object_checkpoint_with_refs(object_id);
+        let summary_ref = summary.as_ref();
+        session.try_for_each_finding(object_id, &occ_refs, |finding| {
+            f(&row, summary_ref, &finding)
+        })?;
+    }
+    Ok(())
 }
 
 /// Returns the finalized distinct-value count when `meta.status` is [`ScanLifecycleState::Completed`].
@@ -649,10 +688,9 @@ pub(crate) fn resolve_distinct_raw_value(
         let Some(object_id) = store.row_id_to_object_id(row_id) else {
             continue;
         };
-        let findings = store.read_object_findings(object_id)?;
-        let encoding = store
-            .object_summary(object_id)
-            .and_then(|summary| summary.encoding);
+        let (summary, occ_refs) = store.object_checkpoint_with_refs(object_id);
+        let findings = store.read_findings_from_refs(object_id, &occ_refs)?;
+        let encoding = summary.and_then(|s| s.encoding);
 
         let exact_matches = findings.iter().filter(|f| {
             f.value_hmac == distinct.value_hmac && f.detector_id == distinct.detector_id

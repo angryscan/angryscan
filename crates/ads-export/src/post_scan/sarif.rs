@@ -16,7 +16,8 @@ use crate::format_util::{
 };
 
 use super::{
-    ManifestMetaTable, PostScanExportOptions, for_each_affected_object, resolve_finding_raw_value,
+    ManifestMetaTable, PostScanExportOptions, for_each_affected_object_findings,
+    resolve_finding_raw_value,
 };
 
 const LINE_SCAN_CHUNK_BYTES: usize = 64 * 1024;
@@ -276,15 +277,14 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
 
     let mut has_results = false;
 
-    for_each_affected_object(store, |row, summary| {
-        let findings = store.read_object_findings(row.object_id)?;
+    for_each_affected_object_findings(store, |_row, summary, findings| {
         if findings.is_empty() {
             return Ok(());
         }
         let encoding = summary.and_then(|s| s.encoding.as_deref());
 
         let mut targets_by_uri: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-        for finding in &findings {
+        for finding in findings {
             if let Some((start, _)) = extract_flat_file_range(&finding.locator) {
                 targets_by_uri
                     .entry(&finding.locator.source_uri)
@@ -305,7 +305,7 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
             }
         }
 
-        for finding in &findings {
+        for finding in findings {
             if has_results {
                 out.write_all(b",")?;
             }

@@ -11,7 +11,9 @@ use ads_sink::{
 use ads_types::{DetectorId, PluginFaultSummary, Severity, SourceFingerprint};
 use serde::{Deserialize, Serialize};
 
-use crate::occ::OccFrameRef;
+use crate::occ::{
+    OccFrameRef, PreadWindow, cbor_read_uint, cbor_skip_definite_map_header, read_exact_at_file,
+};
 
 /// 8-byte magic header at offset `0` of `ledger/wal.seg`.
 pub const WAL_MAGIC: &[u8; 8] = b"ADSWAL01";
@@ -527,24 +529,16 @@ pub fn read_wal_record_at(
             "WAL frame offset {offset} precedes magic header"
         )));
     }
-    let mut file = File::open(wal_path)?;
+    let file = File::open(wal_path)?;
     let file_len = file.metadata()?.len();
-    read_wal_record_from_file(&mut file, file_len, offset)
+    read_wal_record_at_from_file(&file, file_len, offset)
 }
 
-fn read_wal_frame_header_at(
-    file: &mut File,
+fn decode_wal_frame_header_bytes(
+    header: [u8; 8],
     file_len: u64,
     offset: u64,
 ) -> Result<(u32, u32, u64), SinkError> {
-    if offset.checked_add(8).is_none_or(|end| end > file_len) {
-        return Err(SinkError::Io(format!(
-            "WAL frame header at offset {offset} exceeds WAL file length {file_len}"
-        )));
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut header = [0u8; 8];
-    file.read_exact(&mut header)?;
     let payload_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     let expected_crc = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
     if payload_len == 0 || payload_len > MAX_WAL_FRAME_BYTES {
@@ -564,35 +558,329 @@ fn read_wal_frame_header_at(
     Ok((payload_len, expected_crc, next_offset))
 }
 
-fn read_wal_payload_and_decode(
-    file: &mut File,
+fn verify_and_decode_wal_payload(
+    payload: &[u8],
     offset: u64,
-    payload_len: u32,
     expected_crc: u32,
 ) -> Result<WalRecord, SinkError> {
-    let payload_usize = usize::try_from(payload_len)
-        .map_err(|_| SinkError::Io(String::from("WAL frame length exceeds usize")))?;
-    let mut payload_buf = vec![0u8; payload_usize];
-    file.read_exact(&mut payload_buf)?;
-    let actual_crc = crc32c::crc32c(&payload_buf);
+    let actual_crc = crc32c::crc32c(payload);
     if actual_crc != expected_crc {
         return Err(SinkError::Io(format!(
             "WAL frame CRC32C mismatch at offset {offset}: expected {expected_crc:#x}, got {actual_crc:#x}"
         )));
     }
-    ciborium::from_reader::<WalRecord, _>(payload_buf.as_slice())
+    ciborium::from_reader::<WalRecord, _>(payload)
         .map_err(|err| SinkError::Io(format!("WAL frame CBOR decode error at {offset}: {err}")))
 }
 
-pub(crate) fn read_wal_record_from_file(
-    file: &mut File,
+/// Reads and CRC32C-verifies a single WAL frame at `offset` from an open `&File` via positional
+/// `pread`/`seek_read` without mutating the file cursor.
+pub(crate) fn read_wal_record_at_from_file(
+    file: &File,
     file_len: u64,
     offset: u64,
 ) -> Result<(WalRecord, u64, u32), SinkError> {
+    const STACK_CHUNK_BYTES: usize = 1024;
+    if offset < WAL_MAGIC.len() as u64 {
+        return Err(SinkError::Io(format!(
+            "WAL frame offset {offset} precedes magic header"
+        )));
+    }
+    if offset.checked_add(8).is_none_or(|end| end > file_len) {
+        return Err(SinkError::Io(format!(
+            "WAL frame header at offset {offset} exceeds WAL file length {file_len}"
+        )));
+    }
+    let chunk_len = usize::try_from((file_len - offset).min(STACK_CHUNK_BYTES as u64))
+        .unwrap_or(STACK_CHUNK_BYTES);
+    let mut stack_buf = [0u8; STACK_CHUNK_BYTES];
+    read_exact_at_file(file, &mut stack_buf[..chunk_len], offset)?;
+
+    let mut header = [0u8; 8];
+    header.copy_from_slice(&stack_buf[..8]);
     let (payload_len, expected_crc, next_offset) =
-        read_wal_frame_header_at(file, file_len, offset)?;
-    let record = read_wal_payload_and_decode(file, offset, payload_len, expected_crc)?;
+        decode_wal_frame_header_bytes(header, file_len, offset)?;
+    let payload_usize = usize::try_from(payload_len)
+        .map_err(|_| SinkError::Io(String::from("WAL frame length exceeds usize")))?;
+
+    if 8 + payload_usize <= chunk_len {
+        let record =
+            verify_and_decode_wal_payload(&stack_buf[8..8 + payload_usize], offset, expected_crc)?;
+        return Ok((record, next_offset, expected_crc));
+    }
+
+    let mut payload_buf = vec![0u8; payload_usize];
+    let prefix_copied = chunk_len - 8;
+    payload_buf[..prefix_copied].copy_from_slice(&stack_buf[8..chunk_len]);
+    read_exact_at_file(
+        file,
+        &mut payload_buf[prefix_copied..],
+        offset + (chunk_len as u64),
+    )?;
+    let record = verify_and_decode_wal_payload(&payload_buf, offset, expected_crc)?;
     Ok((record, next_offset, expected_crc))
+}
+
+/// Reads and CRC32C-verifies a single WAL frame at `offset` through a reusable [`PreadWindow`].
+pub(crate) fn read_wal_record_at_windowed(
+    file: &File,
+    file_len: u64,
+    offset: u64,
+    win: &mut PreadWindow,
+    large_scratch: &mut Vec<u8>,
+) -> Result<(WalRecord, u64, u32), SinkError> {
+    if offset < WAL_MAGIC.len() as u64 {
+        return Err(SinkError::Io(format!(
+            "WAL frame offset {offset} precedes magic header"
+        )));
+    }
+    if offset.checked_add(8).is_none_or(|end| end > file_len) {
+        return Err(SinkError::Io(format!(
+            "WAL frame header at offset {offset} exceeds WAL file length {file_len}"
+        )));
+    }
+    let hdr_slice = win.read_slice(file, file_len, offset, 8, large_scratch)?;
+    let mut header = [0u8; 8];
+    header.copy_from_slice(hdr_slice);
+    let (payload_len, expected_crc, next_offset) =
+        decode_wal_frame_header_bytes(header, file_len, offset)?;
+    let payload_usize = usize::try_from(payload_len)
+        .map_err(|_| SinkError::Io(String::from("WAL frame length exceeds usize")))?;
+    let payload = win.read_slice(file, file_len, offset + 8, payload_usize, large_scratch)?;
+    let record = verify_and_decode_wal_payload(payload, offset, expected_crc)?;
+    Ok((record, next_offset, expected_crc))
+}
+
+enum WalProbe {
+    ObjectCheckpoint(u64),
+    OtherValidVariant,
+    InvalidCbor,
+}
+
+#[inline]
+fn probe_object_checkpoint_fast(payload: &[u8]) -> Option<u64> {
+    let rest = payload.strip_prefix(b"\xA1\x70ObjectCheckpoint\xA2\x67summary")?;
+    let (map_len, rest) = cbor_skip_definite_map_header(rest)?;
+    if map_len == 0 {
+        return None;
+    }
+    let rest = rest.strip_prefix(b"\x69object_id")?;
+    let (obj_id, _) = cbor_read_uint(rest)?;
+    Some(obj_id)
+}
+
+#[inline]
+fn is_known_non_object_checkpoint_prefix(payload: &[u8]) -> bool {
+    payload.starts_with(b"\xA1\x73GiantFileCheckpoint")
+        || payload.starts_with(b"\xA1\x73DiscoveryCheckpoint")
+        || payload.starts_with(b"\xA1\x6BPluginFault")
+        || payload.starts_with(b"\xA1\x6FStateTransition")
+        || payload.starts_with(b"\xA1\x70RemediationEvent")
+        || payload.starts_with(b"\xA1\x6FObjectDiscarded")
+        || payload.starts_with(b"\xA1\x70SourceCheckpoint")
+        || payload.starts_with(b"\xA1\x6DEngineMetrics")
+}
+
+fn probe_wal_record(payload: &[u8]) -> WalProbe {
+    if let Some(obj_id) = probe_object_checkpoint_fast(payload) {
+        return WalProbe::ObjectCheckpoint(obj_id);
+    }
+    if is_known_non_object_checkpoint_prefix(payload) {
+        return WalProbe::OtherValidVariant;
+    }
+    match ciborium::from_reader::<WalRecord, _>(payload) {
+        Ok(WalRecord::ObjectCheckpoint { summary, .. }) => {
+            WalProbe::ObjectCheckpoint(summary.object_id)
+        }
+        Ok(_) => WalProbe::OtherValidVariant,
+        Err(_) => WalProbe::InvalidCbor,
+    }
+}
+
+#[derive(Deserialize)]
+enum WalObjectCheckpointSummaryOnly {
+    ObjectCheckpoint { summary: ObjectScanSummary },
+}
+
+fn decode_object_checkpoint_summary_payload(
+    payload: &[u8],
+    offset: u64,
+    expected_crc: u32,
+) -> Result<Option<ObjectScanSummary>, SinkError> {
+    let actual_crc = crc32c::crc32c(payload);
+    if actual_crc != expected_crc {
+        return Err(SinkError::Io(format!(
+            "WAL frame CRC32C mismatch at offset {offset}: expected {expected_crc:#x}, got {actual_crc:#x}"
+        )));
+    }
+    if let Ok(WalObjectCheckpointSummaryOnly::ObjectCheckpoint { summary }) =
+        ciborium::from_reader::<WalObjectCheckpointSummaryOnly, _>(payload)
+    {
+        return Ok(Some(summary));
+    }
+    match ciborium::from_reader::<WalRecord, _>(payload) {
+        Ok(WalRecord::ObjectCheckpoint { summary, .. }) => Ok(Some(summary)),
+        Ok(_) => Ok(None),
+        Err(err) => Err(SinkError::Io(format!(
+            "WAL frame CBOR decode error at {offset}: {err}"
+        ))),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WalCheckpointEntry {
+    object_id: u64,
+    frame_offset: u64,
+    payload_len: u32,
+    expected_crc: u32,
+}
+
+fn scan_wal_object_checkpoint_entries(
+    file: &File,
+    scan_limit: u64,
+    wal_path: &Path,
+    win: &mut PreadWindow,
+    large_buf: &mut Vec<u8>,
+) -> Result<(Vec<WalCheckpointEntry>, bool), SinkError> {
+    let magic = win.read_slice(file, scan_limit, 0, WAL_MAGIC.len(), large_buf)?;
+    if magic != WAL_MAGIC {
+        return Err(SinkError::Io(format!(
+            "invalid WAL magic header in {}",
+            wal_path.display()
+        )));
+    }
+
+    let mut entries: Vec<WalCheckpointEntry> = Vec::new();
+    let mut strictly_ascending = true;
+    let mut prev_id = 0u64;
+    let mut has_prev = false;
+    let mut pos = WAL_MAGIC.len() as u64;
+
+    while pos.saturating_add(8) <= scan_limit {
+        let frame_offset = pos;
+        let Ok(hdr) = win.read_slice(file, scan_limit, frame_offset, 8, large_buf) else {
+            break;
+        };
+        let payload_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let remaining = scan_limit.saturating_sub(frame_offset.saturating_add(8));
+        if payload_len == 0
+            || payload_len > MAX_WAL_FRAME_BYTES
+            || u64::from(payload_len) > remaining
+        {
+            break;
+        }
+        let Ok(payload_usize) = usize::try_from(payload_len) else {
+            break;
+        };
+        let Ok(payload) =
+            win.read_slice(file, scan_limit, frame_offset + 8, payload_usize, large_buf)
+        else {
+            break;
+        };
+        if crc32c::crc32c(payload) != expected_crc {
+            break;
+        }
+        match probe_wal_record(payload) {
+            WalProbe::ObjectCheckpoint(object_id) => {
+                if has_prev && object_id <= prev_id {
+                    strictly_ascending = false;
+                }
+                prev_id = object_id;
+                has_prev = true;
+                entries.push(WalCheckpointEntry {
+                    object_id,
+                    frame_offset,
+                    payload_len,
+                    expected_crc,
+                });
+            }
+            WalProbe::OtherValidVariant => {}
+            WalProbe::InvalidCbor => break,
+        }
+        pos = frame_offset
+            .saturating_add(8)
+            .saturating_add(u64::from(payload_len));
+    }
+    Ok((entries, strictly_ascending))
+}
+
+/// Streams deduplicated [`ObjectScanSummary`] records in ascending `object_id` order up to
+/// `max_len`, probing only `object_id` in Pass 1 and decoding surviving unique frames once in
+/// Pass 2 through a single reused [`PreadWindow`].
+pub(crate) fn for_each_deduped_object_checkpoint_in_wal<F, E>(
+    file: &File,
+    file_len: u64,
+    wal_path: &Path,
+    max_len: u64,
+    mut f: F,
+) -> Result<(), E>
+where
+    F: FnMut(ObjectScanSummary) -> Result<(), E>,
+    E: From<SinkError>,
+{
+    if file_len < WAL_MAGIC.len() as u64 {
+        return Err(E::from(SinkError::Io(format!(
+            "WAL file {} is shorter than 8-byte header ({file_len} bytes)",
+            wal_path.display()
+        ))));
+    }
+    let scan_limit = file_len.min(max_len);
+    if scan_limit < WAL_MAGIC.len() as u64 {
+        return Err(E::from(SinkError::Io(format!(
+            "WAL file {} scan limit ({scan_limit} bytes) is shorter than 8-byte header",
+            wal_path.display()
+        ))));
+    }
+
+    let mut win = PreadWindow::new();
+    let mut large_buf = Vec::new();
+    let (mut entries, strictly_ascending) =
+        scan_wal_object_checkpoint_entries(file, scan_limit, wal_path, &mut win, &mut large_buf)
+            .map_err(E::from)?;
+
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if !strictly_ascending {
+        entries.sort_unstable_by_key(|e| (e.object_id, e.frame_offset));
+    }
+
+    // Pass 2: Decode only surviving latest checkpoints in ascending `object_id` order.
+    for idx in 0..entries.len() {
+        if !strictly_ascending
+            && idx + 1 < entries.len()
+            && entries[idx + 1].object_id == entries[idx].object_id
+        {
+            continue;
+        }
+        let entry = entries[idx];
+        let payload_usize = usize::try_from(entry.payload_len).map_err(|_| {
+            E::from(SinkError::Io(String::from(
+                "WAL frame length exceeds usize",
+            )))
+        })?;
+        let payload = win
+            .read_slice(
+                file,
+                scan_limit,
+                entry.frame_offset + 8,
+                payload_usize,
+                &mut large_buf,
+            )
+            .map_err(E::from)?;
+        if let Some(summary) = decode_object_checkpoint_summary_payload(
+            payload,
+            entry.frame_offset,
+            entry.expected_crc,
+        )
+        .map_err(E::from)?
+        {
+            f(summary)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Verifies `WAL_MAGIC` and the last WAL frame at `last_frame_offset` in O(1) I/O.
@@ -602,7 +890,7 @@ pub(crate) fn verify_wal_tail_at(
     last_frame_offset: u64,
     last_frame_crc32c: u32,
 ) -> bool {
-    let Ok(mut file) = File::open(wal_path) else {
+    let Ok(file) = File::open(wal_path) else {
         return false;
     };
     let Ok(meta) = file.metadata() else {
@@ -613,7 +901,7 @@ pub(crate) fn verify_wal_tail_at(
         return false;
     }
     let mut magic = [0u8; 8];
-    if file.read_exact(&mut magic).is_err() || &magic != WAL_MAGIC {
+    if read_exact_at_file(&file, &mut magic, 0).is_err() || &magic != WAL_MAGIC {
         return false;
     }
     if last_frame_offset == 0 {
@@ -622,15 +910,12 @@ pub(crate) fn verify_wal_tail_at(
     if last_frame_offset < WAL_MAGIC.len() as u64 || last_frame_offset >= expected_valid_len {
         return false;
     }
-    let Ok((payload_len, expected_crc, next_offset)) =
-        read_wal_frame_header_at(&mut file, file_len, last_frame_offset)
+    let Ok((_, next_offset, expected_crc)) =
+        read_wal_record_at_from_file(&file, file_len, last_frame_offset)
     else {
         return false;
     };
-    if next_offset != expected_valid_len || expected_crc != last_frame_crc32c {
-        return false;
-    }
-    read_wal_payload_and_decode(&mut file, last_frame_offset, payload_len, expected_crc).is_ok()
+    next_offset == expected_valid_len && expected_crc == last_frame_crc32c
 }
 
 /// Replays `wal_path` read-only without modifying the file.
