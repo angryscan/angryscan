@@ -10,8 +10,9 @@ use ads_export::{ExportFormatSelector, ExporterRegistry, PostScanExportOptions, 
 use ads_extract::{
     AttemptEmitter, ChildStreamData, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
     ExtractOutcome, ExtractRouteOutcome, ExtractSink, ExtractorRegistry, ExtractorTier,
-    FormatExtractor, FormatLocatorResolver, ProbeInfo, RandomAccessSource,
+    FormatExtractor, ProbeInfo, RandomAccessSource,
 };
+use ads_extract_reveal::FormatLocatorResolver;
 use ads_mask::MaskConfig;
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile, QuotaError};
 use ads_pack::{
@@ -1648,7 +1649,7 @@ fn plugin_extractor_adapter_discards_finished_children_when_source_errors() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn plugin_locator_delegate_supports_filtering_and_xls_cell_byte_range_reveal() {
-    use ads_extract::FormatLocatorResolver;
+    use ads_extract_reveal::FormatLocatorResolver;
     use ads_mask::MaskConfig;
     use ads_reveal::{
         InMemoryDetectorCatalog, LedgerMasterKey, LocatorResolver, ResolveLocatorRequest,
@@ -1845,7 +1846,7 @@ fn plugin_locator_delegate_supports_filtering_and_xls_cell_byte_range_reveal() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn repeated_read_at_zero_cannot_bypass_max_expansion_ratio() {
-    use ads_extract::LocatorResolverDelegate;
+    use ads_extract_reveal::LocatorResolverDelegate;
     use ads_mem::{AntiBombLimits, QuotaError};
 
     struct RepeatedReadAtBombBackend;

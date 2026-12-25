@@ -10,8 +10,9 @@ use ads_detect::{AnalyzerBackend, CandidateBackend};
 use ads_export::ExporterRegistry;
 use ads_extract::{
     AttemptObserver, EscalateReason, ExtractError, ExtractorCapabilities, ExtractorRegistry,
-    ExtractorTier, FormatExtractor, LocatorResolverDelegate, SharedSupervisorAttemptObserver,
+    ExtractorTier, FormatExtractor, SharedSupervisorAttemptObserver,
 };
+use ads_extract_reveal::LocatorResolverDelegate;
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{
     ADS_ERR_UNSUPPORTED, AnalyzerManifestMetadata, BundleError, ConfigSchema,
@@ -1398,7 +1399,7 @@ mod tests {
         use std::io::Cursor;
         use std::path::Path;
 
-        use ads_extract::LocatorResolverDelegate;
+        use ads_extract_reveal::LocatorResolverDelegate;
         use ads_plugin_runtime::current_native_target_triple;
         use ads_types::Locator;
         use ed25519_dalek::{Signer, SigningKey};

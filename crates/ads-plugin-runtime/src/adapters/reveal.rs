@@ -1,4 +1,4 @@
-//! `PluginLocatorDelegate`: bridges live plugin extractor runtimes into `ads_extract::LocatorResolverDelegate`.
+//! `PluginLocatorDelegate`: bridges live plugin extractor runtimes into `ads_extract_reveal::LocatorResolverDelegate`.
 
 use std::fmt;
 use std::path::Path;
@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ads_extract::{
     BoundedChildSpillWriter, CancelToken, ContainerQuotaState, ExtractContext, ExtractError,
-    LocatorResolverDelegate, PROBE_HEAD_MAX_BYTES, RandomAccessSource, ResolvedPluginLeafText,
-    validate_safe_archive_entry_path,
+    PROBE_HEAD_MAX_BYTES, RandomAccessSource, validate_safe_archive_entry_path,
 };
+use ads_extract_reveal::{LocatorResolverDelegate, ResolvedPluginLeafText};
 use ads_plugin::{ADS_ERR_INVALID_ARGUMENT, PluginError};
 use ads_reveal::ResolvedContextMeta;
 use ads_types::{Locator, LocatorSegment};
@@ -24,7 +24,7 @@ use super::{
     map_plugin_error_to_extract_error,
 };
 
-/// Adapts a live extractor plugin runtime into [`ads_extract::LocatorResolverDelegate`] for
+/// Adapts a live extractor plugin runtime into [`ads_extract_reveal::LocatorResolverDelegate`] for
 /// host-verified On-Demand Reveal (`resolve_locator_text_leaf` + streaming `resolve_archive_entry`).
 ///
 /// Never transmits `LedgerMasterKey` or `DetectionPlan` to the plugin.
@@ -456,7 +456,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use ads_extract::LocatorResolverDelegate;
+    use ads_extract_reveal::LocatorResolverDelegate;
     use ads_plugin::PluginError;
     use ads_types::{Locator, LocatorSegment};
 
@@ -627,7 +627,7 @@ mod tests {
         use std::collections::BTreeMap;
         use std::sync::Mutex;
 
-        use ads_extract::FormatLocatorResolver;
+        use ads_extract_reveal::FormatLocatorResolver;
         use ads_mask::MaskConfig;
         use ads_pack::{Detector, ExternalPolicy, RecognizerSpec, ScoringConfig};
         use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternSpec};

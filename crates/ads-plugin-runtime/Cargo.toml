@@ -16,6 +16,7 @@ doctest = false
 ads-detect = { version = "0.1.0", path = "../ads-detect" }
 ads-export = { version = "0.1.0", path = "../ads-export" }
 ads-extract = { version = "0.1.0", path = "../ads-extract" }
+ads-extract-reveal = { version = "0.1.0", path = "../ads-extract-reveal" }
 ads-flow = { version = "0.1.0", path = "../ads-flow" }
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }

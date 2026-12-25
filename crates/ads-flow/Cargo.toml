@@ -26,6 +26,7 @@ globset = "0.4"
 libc = "0.2"
 
 [dev-dependencies]
+ads-extract-reveal = { version = "0.1.0", path = "../ads-extract-reveal" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", default-features = false }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ads-reveal = { version = "0.1.0", path = "../ads-reveal" }

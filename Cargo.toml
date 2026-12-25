@@ -12,6 +12,7 @@ members = [
     "crates/ads-sink",
     "crates/ads-store",
     "crates/ads-extract",
+    "crates/ads-extract-reveal",
     "crates/ads-flow",
     "crates/ads-plugin",
     "crates/ads-plugin-runtime",

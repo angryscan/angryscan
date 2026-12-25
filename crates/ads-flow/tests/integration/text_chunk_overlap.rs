@@ -15,8 +15,9 @@ use ads_detect::{DetectionPlan, PlanOptions};
 use ads_extract::{
     AttemptEmitter, EscalateReason, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
     ExtractOutcome, ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor,
-    FormatLocatorResolver, ProbeInfo, ProbeMatch,
+    ProbeInfo, ProbeMatch,
 };
+use ads_extract_reveal::FormatLocatorResolver;
 use ads_flow::{
     ContextStorePolicy, DataSource, FsDataSource, FsDiscoveryConfig, PipelineConfig, ScanPipeline,
 };

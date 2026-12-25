@@ -18,8 +18,6 @@ pub mod ole2;
 pub mod ooxml;
 pub mod pdf;
 pub mod registry;
-pub mod resolver;
-pub mod rewriter;
 pub mod rtf;
 pub mod sevenz;
 pub mod source;
@@ -61,15 +59,6 @@ pub use pdf::{
 pub use registry::{
     AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
     SharedSupervisorAttemptObserver, SupervisorAttemptObserver,
-};
-pub use resolver::{
-    DEFAULT_MAX_REVEAL_STAGE_BYTES, FormatLocatorResolver, LocatorResolverDelegate,
-    ResolvedPluginLeafText, SourceByteReader,
-};
-pub use rewriter::{
-    CsvFormatRewriter, DocxFormatRewriter, XlsxFormatRewriter, default_mask_dispatcher,
-    default_mask_dispatcher_with_governor, register_format_rewriters,
-    register_format_rewriters_with_governor,
 };
 pub use rtf::{MAX_RTF_DEPTH, RtfExtractor};
 pub use sevenz::SevenzExtractor;

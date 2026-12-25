@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ads_config::{ScanSpec, ScanSpecSource, WorkspacePaths};
-use ads_extract::default_mask_dispatcher_with_governor;
+use ads_extract_reveal::default_mask_dispatcher_with_governor;
 use ads_mask::MaskConfig;
 use ads_plugin::ConnectorCategory;
 use ads_plugin_runtime::{ConnectorOpError, ConnectorWriteRequest};
@@ -263,7 +263,7 @@ pub fn plan_batch_output_paths(
     Ok(planned)
 }
 
-/// L2 facade for transactional format-aware masking via [`ads_extract::default_mask_dispatcher`].
+/// L2 facade for transactional format-aware masking via [`ads_extract_reveal::default_mask_dispatcher`].
 #[derive(Debug, Clone, Copy)]
 pub struct MaskService<'a> {
     workspace: &'a Workspace,

@@ -1,7 +1,5 @@
 mod archive_extractors;
 mod escalation_and_routing;
-mod format_locator_resolver;
-mod format_rewriters;
 mod ooxml_and_odf;
 mod pdf_fast;
 mod structured_extractors;

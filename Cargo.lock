@@ -25,6 +25,7 @@ dependencies = [
  "ads-detect",
  "ads-export",
  "ads-extract",
+ "ads-extract-reveal",
  "ads-flow",
  "ads-mask",
  "ads-mem",
@@ -215,21 +216,12 @@ dependencies = [
 name = "ads-extract"
 version = "0.1.0"
 dependencies = [
- "ads-detect",
- "ads-engine-rust",
- "ads-mask",
  "ads-mem",
- "ads-pack",
- "ads-pattern",
  "ads-plugin",
- "ads-reveal",
  "ads-sink",
  "ads-types",
- "ads-validate",
  "bzip2-rs",
  "chardetng",
- "ciborium",
- "ed25519-dalek",
  "encoding_rs",
  "flate2",
  "html5gum",
@@ -242,6 +234,32 @@ dependencies = [
  "struson",
  "tar",
  "tempfile",
+]
+
+[[package]]
+name = "ads-extract-reveal"
+version = "0.1.0"
+dependencies = [
+ "ads-detect",
+ "ads-engine-rust",
+ "ads-extract",
+ "ads-mask",
+ "ads-mem",
+ "ads-pack",
+ "ads-pattern",
+ "ads-reveal",
+ "ads-types",
+ "ads-validate",
+ "ciborium",
+ "ed25519-dalek",
+ "encoding_rs",
+ "flate2",
+ "memchr",
+ "quick-xml",
+ "ruzstd",
+ "sevenz-rust2",
+ "tar",
+ "tempfile",
  "zeroize",
 ]
 
@@ -251,6 +269,7 @@ version = "0.1.0"
 dependencies = [
  "ads-detect",
  "ads-extract",
+ "ads-extract-reveal",
  "ads-mask",
  "ads-mem",
  "ads-pack",
@@ -364,6 +383,7 @@ dependencies = [
  "ads-detect",
  "ads-export",
  "ads-extract",
+ "ads-extract-reveal",
  "ads-flow",
  "ads-mask",
  "ads-mem",

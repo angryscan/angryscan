@@ -16,9 +16,8 @@ use ads_detect::{
     DetectionPlanDiagnostics, PlanOptions, ScanProfile, ScratchBudget,
 };
 use ads_export::ExporterRegistry;
-use ads_extract::{
-    AttemptObserver, ExtractorRegistry, FormatLocatorResolver, LocatorResolverDelegate,
-};
+use ads_extract::{AttemptObserver, ExtractorRegistry};
+use ads_extract_reveal::{FormatLocatorResolver, LocatorResolverDelegate};
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_pack::{Pack, PackSourceKind};
 use ads_reveal::{

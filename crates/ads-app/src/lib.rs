@@ -76,9 +76,10 @@ pub use ads_export::{
     PostScanExportOptions, PostScanExporter, StreamExportFormat, StreamingExportSink,
 };
 pub use ads_extract::{
-    AttemptObserver, ExtractorRegistry, ExtractorTier, LocatorResolverDelegate,
-    NoopAttemptObserver, SharedSupervisorAttemptObserver,
+    AttemptObserver, ExtractorRegistry, ExtractorTier, NoopAttemptObserver,
+    SharedSupervisorAttemptObserver,
 };
+pub use ads_extract_reveal::LocatorResolverDelegate;
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
