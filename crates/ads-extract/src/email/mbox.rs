@@ -420,7 +420,8 @@ pub(crate) fn extract_mbox_message_by_name(
         .filter(|&n| n >= 1)
         .ok_or_else(|| ExtractError::Corrupt(format!("invalid mbox entry name: {target_entry}")))?;
 
-    let reader = BufReader::with_capacity(64 * 1024, crate::resolver::SourceReader::new(source));
+    let reader =
+        BufReader::with_capacity(64 * 1024, crate::source::RandomAccessReader::new(source));
     let mut splitter = MboxSplitter::new(reader, Arc::clone(&quota.tripwire), ctx.cancel);
     let counter = Arc::clone(&splitter.raw_counter);
     let io_error = Arc::clone(&splitter.io_error);

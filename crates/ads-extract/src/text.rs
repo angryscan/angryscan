@@ -105,10 +105,71 @@ impl TextEncoding {
         matches!(self, Self::Utf16Le | Self::Utf16Be)
     }
 
+    /// Parses an encoding label (`"utf-8"`, `"cp1251"`, `"koi8-r"`, `"utf-16le"`, `"utf-16be"`, etc.)
+    /// into a single-byte, UTF-8, or UTF-16 [`TextEncoding`].
+    pub fn from_label(label: &str) -> Result<Self, String> {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return Err(String::from("empty encoding label"));
+        }
+        let normalized = match trimmed.to_ascii_lowercase().as_str() {
+            "cp-1251" | "cp_1251" | "cp1251" => "windows-1251",
+            "cp-1252" | "cp_1252" | "cp1252" => "windows-1252",
+            "koi8r" | "koi8_r" => "koi8-r",
+            "utf16le" | "utf-16-le" | "utf_16le" | "utf_16_le" => "utf-16le",
+            "utf16be" | "utf-16-be" | "utf_16be" | "utf_16_be" => "utf-16be",
+            "utf8" | "utf_8" => "utf-8",
+            _ => trimmed,
+        };
+        let enc = Encoding::for_label(normalized.as_bytes())
+            .ok_or_else(|| format!("unsupported encoding: {label}"))?;
+        if enc == UTF_8 {
+            Ok(Self::Utf8)
+        } else if enc == UTF_16LE {
+            Ok(Self::Utf16Le)
+        } else if enc == UTF_16BE {
+            Ok(Self::Utf16Be)
+        } else if enc == WINDOWS_1251 {
+            Ok(Self::Windows1251)
+        } else if enc == KOI8_R {
+            Ok(Self::Koi8R)
+        } else if enc == WINDOWS_1252 {
+            Ok(Self::Windows1252)
+        } else if enc.is_single_byte() {
+            Ok(Self::Other(enc))
+        } else {
+            Err(format!("unsupported encoding: {label}"))
+        }
+    }
+
+    /// Returns the leading byte-order mark length (`0`, `2`, or `3`) matching `self` in `head`.
+    #[must_use]
+    pub fn bom_len(self, head: &[u8]) -> usize {
+        match self {
+            Self::Utf8 if head.starts_with(&UTF8_BOM) => UTF8_BOM.len(),
+            Self::Utf16Le if head.starts_with(&UTF16LE_BOM) => UTF16LE_BOM.len(),
+            Self::Utf16Be if head.starts_with(&UTF16BE_BOM) => UTF16BE_BOM.len(),
+            _ => 0,
+        }
+    }
+
+    /// Decodes `bytes` into UTF-8 under `self` without stripping a leading BOM.
+    #[must_use]
+    pub fn decode_without_bom(self, bytes: &[u8]) -> String {
+        match self {
+            Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+            _ => self
+                .encoding_rs()
+                .decode_without_bom_handling(bytes)
+                .0
+                .into_owned(),
+        }
+    }
+
     /// Encodes a UTF-8 string into this encoding without BOM, returning `None` if any character
     /// cannot be represented losslessly.
     #[must_use]
-    pub(crate) fn encode_str(self, s: &str) -> Option<Vec<u8>> {
+    pub fn encode_str(self, s: &str) -> Option<Vec<u8>> {
         match self {
             Self::Utf8 => Some(s.as_bytes().to_vec()),
             Self::Utf16Le => {

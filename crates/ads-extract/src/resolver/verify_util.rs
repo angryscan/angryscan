@@ -17,17 +17,12 @@ use ads_reveal::{
 };
 use ads_types::{FindingFlags, Hmac256, NORMALIZER_VERSION_V1};
 use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
-use encoding_rs::{Encoding, KOI8_R, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1251, WINDOWS_1252};
 use zeroize::Zeroizing;
 
 use crate::source::{PROBE_HEAD_MAX_BYTES, RandomAccessSource};
 use crate::text::{DetectedSample, TextEncoding, detect_text_encoding};
 
 pub(crate) const MAX_CONTEXT_RADIUS_CHARS: usize = 65_536;
-
-const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
-const UTF16LE_BOM: [u8; 2] = [0xFF, 0xFE];
-const UTF16BE_BOM: [u8; 2] = [0xFE, 0xFF];
 
 #[derive(Clone, Copy)]
 pub(crate) enum CatalogRule<'a> {
@@ -662,58 +657,15 @@ pub(crate) fn build_prefixed_context_window(
 }
 
 pub(crate) fn parse_encoding_label(label: &str) -> Result<TextEncoding, String> {
-    let trimmed = label.trim();
-    if trimmed.is_empty() {
-        return Err(String::from("empty encoding label"));
-    }
-    let normalized = match trimmed.to_ascii_lowercase().as_str() {
-        "cp-1251" | "cp_1251" | "cp1251" => "windows-1251",
-        "cp-1252" | "cp_1252" | "cp1252" => "windows-1252",
-        "koi8r" | "koi8_r" => "koi8-r",
-        "utf16le" | "utf-16-le" | "utf_16le" | "utf_16_le" => "utf-16le",
-        "utf16be" | "utf-16-be" | "utf_16be" | "utf_16_be" => "utf-16be",
-        "utf8" | "utf_8" => "utf-8",
-        _ => trimmed,
-    };
-    let enc = Encoding::for_label(normalized.as_bytes())
-        .ok_or_else(|| format!("unsupported encoding: {label}"))?;
-    if enc == UTF_8 {
-        Ok(TextEncoding::Utf8)
-    } else if enc == UTF_16LE {
-        Ok(TextEncoding::Utf16Le)
-    } else if enc == UTF_16BE {
-        Ok(TextEncoding::Utf16Be)
-    } else if enc == WINDOWS_1251 {
-        Ok(TextEncoding::Windows1251)
-    } else if enc == KOI8_R {
-        Ok(TextEncoding::Koi8R)
-    } else if enc == WINDOWS_1252 {
-        Ok(TextEncoding::Windows1252)
-    } else if enc.is_single_byte() {
-        Ok(TextEncoding::Other(enc))
-    } else {
-        Err(format!("unsupported encoding: {label}"))
-    }
+    TextEncoding::from_label(label)
 }
 
 pub(crate) fn bom_len_for_encoding(encoding: TextEncoding, head: &[u8]) -> usize {
-    match encoding {
-        TextEncoding::Utf8 if head.starts_with(&UTF8_BOM) => UTF8_BOM.len(),
-        TextEncoding::Utf16Le if head.starts_with(&UTF16LE_BOM) => UTF16LE_BOM.len(),
-        TextEncoding::Utf16Be if head.starts_with(&UTF16BE_BOM) => UTF16BE_BOM.len(),
-        _ => 0,
-    }
+    encoding.bom_len(head)
 }
 
 pub(crate) fn decode_without_bom(encoding: TextEncoding, bytes: &[u8]) -> String {
-    match encoding {
-        TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-        _ => encoding
-            .encoding_rs()
-            .decode_without_bom_handling(bytes)
-            .0
-            .into_owned(),
-    }
+    encoding.decode_without_bom(bytes)
 }
 
 pub(crate) fn skip_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {

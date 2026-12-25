@@ -5,13 +5,12 @@ use ads_reveal::{
     LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta,
     ResolvedLocatorSpan, SpanVerifyStatus, is_external_analyzer_locator,
 };
-use ads_types::LocatorSegment;
 use memchr::{memchr, memrchr};
 use zeroize::Zeroizing;
 
-use crate::csv::{MAX_QUOTED_FIELD_BYTES, ParseRowOutcome, detect_delimiter, parse_single_row};
+use crate::csv::{MAX_QUOTED_FIELD_BYTES, detect_delimiter};
+use crate::locate::{locate_csv_cell_in_line, parse_csv_header_row};
 use crate::source::RandomAccessSource;
-use crate::structured::looks_like_header_row;
 use crate::text::{DetectedSample, TextEncoding, detect_text_encoding};
 
 use super::verify_util::{
@@ -74,7 +73,7 @@ fn read_csv_header_info(
         let even_len = body_head.len() & !1;
         let head_utf8 = Zeroizing::new(decode_without_bom(encoding, &body_head[..even_len]));
         let delim = detect_delimiter(head_utf8.as_bytes(), prefer_tsv);
-        let (has_hdr, hdrs, h_line) = parse_header_row(
+        let (has_hdr, hdrs, h_line) = parse_csv_header_row(
             head_utf8.as_bytes(),
             0,
             delim,
@@ -85,7 +84,7 @@ fn read_csv_header_info(
     } else {
         let delim = detect_delimiter(body_head, prefer_tsv);
         let (has_hdr, hdrs, h_line) =
-            parse_header_row(body_head, bom_u64, delim, !has_more, encoding);
+            parse_csv_header_row(body_head, bom_u64, delim, !has_more, encoding);
         (delim, has_hdr, hdrs, h_line)
     };
     let is_rtf = crate::rtf::is_rtf_magic(&head);
@@ -453,7 +452,7 @@ fn resolve_csv_flat_span(
         let span_e = u64::try_from(match_end_utf8).unwrap_or(u64::MAX);
         line_utf8.push_str(&suffix_str);
 
-        let (col_idx, cell_range) = locate_csv_col_and_cell_range(
+        let (col_idx, cell_range) = locate_csv_cell_in_line(
             line_utf8.as_bytes(),
             0,
             hdr.delimiter,
@@ -482,7 +481,7 @@ fn resolve_csv_flat_span(
         }
         (col_idx, prefix_str, suffix_str)
     } else {
-        let (col_idx, cell_range) = locate_csv_col_and_cell_range(
+        let (col_idx, cell_range) = locate_csv_cell_in_line(
             &win.win_bytes[win.line_start_rel..win.line_end_with_nl],
             win.win_start + u64::try_from(win.line_start_rel).unwrap_or(0),
             hdr.delimiter,
@@ -713,88 +712,6 @@ pub(crate) fn resolve_csv_encoding(
             bom_len_for_encoding(TextEncoding::Utf8, head),
         )),
     }
-}
-
-fn parse_header_row(
-    body: &[u8],
-    base_offset: u64,
-    delimiter: u8,
-    is_eof: bool,
-    encoding: TextEncoding,
-) -> (bool, Vec<String>, Option<String>) {
-    let mut pos = 0usize;
-    while pos < body.len() {
-        match parse_single_row(body, pos, base_offset, delimiter, &[], 0, is_eof, encoding) {
-            ParseRowOutcome::Complete { next_pos, row } => {
-                if row.is_blank {
-                    pos = next_pos;
-                    continue;
-                }
-                let mut raw_end = next_pos;
-                if raw_end > pos && body[raw_end - 1] == b'\n' {
-                    raw_end -= 1;
-                }
-                if raw_end > pos && body[raw_end - 1] == b'\r' {
-                    raw_end -= 1;
-                }
-                let headers: Vec<String> = row.fields.into_iter().map(|f| f.value).collect();
-                let header_strs: Vec<&str> = headers.iter().map(String::as_str).collect();
-                if looks_like_header_row(&header_strs) {
-                    let header_line = decode_without_bom(encoding, &body[pos..raw_end]);
-                    return (true, headers, Some(header_line));
-                }
-                return (false, Vec::new(), None);
-            }
-            ParseRowOutcome::Incomplete { .. } => {
-                return (false, Vec::new(), None);
-            }
-        }
-    }
-    (false, Vec::new(), None)
-}
-
-fn locate_csv_col_and_cell_range(
-    line_bytes: &[u8],
-    line_base: u64,
-    delimiter: u8,
-    headers: &[String],
-    encoding: TextEncoding,
-    raw_start: u64,
-    raw_end: u64,
-) -> (u32, Option<(u64, u64)>) {
-    if let ParseRowOutcome::Complete { row, .. } = parse_single_row(
-        line_bytes, 0, line_base, delimiter, headers, 1, true, encoding,
-    ) {
-        for (idx, field) in row.fields.iter().enumerate() {
-            if let Some(LocatorSegment::FileByteRange { start, end }) =
-                field.locator_segments.last()
-                && *start <= raw_start
-                && raw_end <= *end
-            {
-                return (u32::try_from(idx).unwrap_or(u32::MAX), Some((*start, *end)));
-            }
-        }
-    }
-
-    // Fallback: count unquoted delimiters before raw_start.
-    let rel = usize::try_from(raw_start.saturating_sub(line_base)).unwrap_or(line_bytes.len());
-    let prefix = &line_bytes[..rel.min(line_bytes.len())];
-    let mut col = 0u32;
-    let mut in_quotes = false;
-    let mut i = 0usize;
-    while i < prefix.len() {
-        if prefix[i] == b'"' {
-            if in_quotes && i + 1 < prefix.len() && prefix[i + 1] == b'"' {
-                i += 2;
-                continue;
-            }
-            in_quotes = !in_quotes;
-        } else if !in_quotes && prefix[i] == delimiter {
-            col = col.saturating_add(1);
-        }
-        i += 1;
-    }
-    (col, None)
 }
 
 fn unescape_raw_quoted_cell(raw: &[u8], encoding: TextEncoding) -> String {

@@ -43,7 +43,6 @@ use crate::source::RandomAccessSource;
 pub(crate) use container_resolver::is_docx_text_part;
 use container_resolver::{ResolveEnv, resolve_segments_recursive};
 pub(crate) use csv_resolver::resolve_csv_encoding;
-pub(crate) use structured::SourceReader;
 pub(crate) use verify_util::{
     CatalogRule, decode_without_bom, lookup_rule, verify_raw_slice_in_window,
     verify_utf8_span_window,

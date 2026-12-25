@@ -40,7 +40,7 @@ const BIN_SKIP_BUF_LEN: usize = 4096;
 /// Returns `true` if `head` starts with the RTF magic `{\rtf` (after optional UTF-8 BOM
 /// and leading ASCII whitespace).
 #[must_use]
-pub(crate) fn is_rtf_magic(head: &[u8]) -> bool {
+pub fn is_rtf_magic(head: &[u8]) -> bool {
     let (_, without_bom) = strip_utf8_bom(head);
     let trimmed = trim_ascii_leading_ws(without_bom);
     trimmed.starts_with(b"{\\rtf")

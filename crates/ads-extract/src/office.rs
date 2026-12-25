@@ -44,7 +44,7 @@ pub(crate) const ODF_MIME_PRESENTATION: &str = "application/vnd.oasis.opendocume
 /// Returns `true` when `head` begins with a ZIP signature (`PK\x03\x04`, `PK\x05\x06`, `PK\x07\x08`).
 #[inline]
 #[must_use]
-pub(crate) fn is_zip_magic(head: &[u8]) -> bool {
+pub fn is_zip_magic(head: &[u8]) -> bool {
     head.starts_with(b"PK\x03\x04")
         || head.starts_with(b"PK\x05\x06")
         || head.starts_with(b"PK\x07\x08")
@@ -53,7 +53,7 @@ pub(crate) fn is_zip_magic(head: &[u8]) -> bool {
 /// Returns `true` when `head` begins with the OLE2 Compound Binary File signature.
 #[inline]
 #[must_use]
-pub(crate) fn is_ole2_magic(head: &[u8]) -> bool {
+pub fn is_ole2_magic(head: &[u8]) -> bool {
     head.starts_with(&OLE2_MAGIC)
 }
 
@@ -195,7 +195,9 @@ fn parse_valid_zip_name(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-pub(crate) fn has_xml_ext(name: &str) -> bool {
+/// Returns `true` when `name` carries an `.xml` extension (case-insensitive ASCII).
+#[must_use]
+pub fn has_xml_ext(name: &str) -> bool {
     std::path::Path::new(name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
@@ -413,7 +415,10 @@ pub(crate) fn open_office_zip(
     }))
 }
 
-pub(crate) fn find_zip_entry<'a>(
+/// Looks up a non-directory ZIP entry in `archive` by exact path first, falling back to
+/// ASCII case-insensitive path matching.
+#[must_use]
+pub fn find_zip_entry<'a>(
     archive: &'a ZipArchive,
     exact_path: &str,
 ) -> Option<&'a crate::zip::ZipEntryMeta> {
@@ -425,7 +430,9 @@ pub(crate) fn find_zip_entry<'a>(
     })
 }
 
-pub(crate) fn is_supported_zip_entry(entry: &crate::zip::ZipEntryMeta) -> bool {
+/// Returns `true` when `entry` is an unencrypted file entry using `STORE` or `DEFLATE`.
+#[must_use]
+pub fn is_supported_zip_entry(entry: &crate::zip::ZipEntryMeta) -> bool {
     !entry.is_dir
         && !entry.is_encrypted
         && (entry.compression_method == ZIP_METHOD_STORE
@@ -1025,7 +1032,8 @@ pub(crate) fn decode_xml_bytes(
         .map_err(|e| ExtractError::Corrupt(e.to_string()))
 }
 
-pub(crate) fn resolve_xml_text_event<'a>(
+/// Decodes a `quick-xml` text, `CDATA`, or general/character entity reference event into UTF-8.
+pub fn resolve_xml_text_event<'a>(
     event: &'a Event<'a>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<Option<Cow<'a, str>>, ExtractError> {
@@ -1053,7 +1061,8 @@ pub(crate) fn resolve_xml_text_event<'a>(
     }
 }
 
-pub(crate) fn decode_attr_value(
+/// Decodes an XML attribute value byte slice under `decoder`, resolving predefined and numeric entities.
+pub fn decode_attr_value(
     raw: &[u8],
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<String, ExtractError> {

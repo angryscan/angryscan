@@ -108,6 +108,60 @@ impl<T: RandomAccessSource + ?Sized> RandomAccessSource for Arc<T> {
     }
 }
 
+/// Sequential [`io::Read`] cursor adapter over a [`RandomAccessSource`].
+pub struct RandomAccessReader<'a> {
+    source: &'a dyn RandomAccessSource,
+    pos: u64,
+    total_len: u64,
+}
+
+impl<'a> RandomAccessReader<'a> {
+    /// Creates a [`RandomAccessReader`] positioned at byte offset `0` of `source`.
+    #[must_use]
+    pub fn new(source: &'a dyn RandomAccessSource) -> Self {
+        Self {
+            source,
+            pos: 0,
+            total_len: source.len(),
+        }
+    }
+
+    /// Creates a [`RandomAccessReader`] positioned at `start` (clamped to `source.len()`).
+    #[must_use]
+    pub fn from_offset(source: &'a dyn RandomAccessSource, start: u64) -> Self {
+        let total_len = source.len();
+        Self {
+            source,
+            pos: start.min(total_len),
+            total_len,
+        }
+    }
+}
+
+impl io::Read for RandomAccessReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        let rem = self.total_len - self.pos;
+        let want = usize::try_from(rem).unwrap_or(usize::MAX).min(buf.len());
+        let n = self.source.read_at(self.pos, &mut buf[..want])?;
+        self.pos = self
+            .pos
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        Ok(n)
+    }
+}
+
+impl fmt::Debug for RandomAccessReader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RandomAccessReader")
+            .field("pos", &self.pos)
+            .field("total_len", &self.total_len)
+            .finish()
+    }
+}
+
 fn read_slice_at(slice: &[u8], offset: u64, buf: &mut [u8]) -> usize {
     if buf.is_empty() {
         return 0;

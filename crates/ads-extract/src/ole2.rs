@@ -207,7 +207,9 @@ impl<'a, 'b> Ole2ByteSource<'a, 'b> {
     }
 }
 
-pub(crate) fn ole2_source_has_encrypted_package(
+/// Returns `true` when `source` is an OLE2 Compound Binary File containing an `EncryptedPackage`
+/// stream (standard MS-OFFCRYPTO encrypted OOXML wrapper).
+pub fn ole2_source_has_encrypted_package(
     source: &dyn RandomAccessSource,
 ) -> Result<bool, ExtractError> {
     let file_len = source.len();

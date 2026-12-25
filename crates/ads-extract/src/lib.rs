@@ -11,8 +11,9 @@ pub mod email;
 pub mod emitter;
 pub mod html;
 pub mod json;
+pub mod locate;
 pub mod odf;
-mod office;
+pub mod office;
 pub mod ole2;
 pub mod ooxml;
 pub mod pdf;
@@ -74,7 +75,7 @@ pub use rtf::{MAX_RTF_DEPTH, RtfExtractor};
 pub use sevenz::SevenzExtractor;
 pub use source::{
     DEFAULT_SEQUENTIAL_REPLAY_CAP, ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo,
-    RandomAccessSource,
+    RandomAccessReader, RandomAccessSource,
 };
 pub use structured::looks_like_header_row;
 pub use text::{

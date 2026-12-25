@@ -693,11 +693,16 @@ impl FormatExtractor for XlsxExtractor {
 
 /// Auxiliary XML part categories scanned in `XLSX` containers alongside worksheets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum XlsxAuxPartKind {
+pub enum XlsxAuxPartKind {
+    /// `xl/revisions/revisionLog*.xml`
     RevisionLog,
+    /// `xl/comments*.xml`
     Comments,
+    /// `xl/threadedComments/threadedComment*.xml`
     ThreadedComments,
+    /// `xl/pivotCache/pivotCacheDefinition*.xml`
     PivotCacheDefinition,
+    /// `xl/pivotCache/pivotCacheRecords*.xml`
     PivotCacheRecords,
 }
 
@@ -719,7 +724,10 @@ fn matches_single_level_prefix_xml(name: &str, prefix: &str) -> bool {
         && has_xml_ext(name)
 }
 
-pub(crate) fn classify_xlsx_aux_part(name: &str) -> Option<XlsxAuxPartKind> {
+/// Classifies an `XLSX` archive entry path into an [`XlsxAuxPartKind`], if it is a supported
+/// auxiliary XML part (`revisions`, `comments`, `threadedComments`, or `pivotCache`).
+#[must_use]
+pub fn classify_xlsx_aux_part(name: &str) -> Option<XlsxAuxPartKind> {
     if matches_single_level_prefix_xml(name, "xl/revisions/revisionLog") {
         Some(XlsxAuxPartKind::RevisionLog)
     } else if matches_single_level_prefix_xml(name, "xl/comments") {
@@ -1539,10 +1547,14 @@ fn extract_xlsx_sheets_parallel(
     Ok(any_truncated)
 }
 
+/// Logical value storage representation of an `XLSX` `<c>` worksheet cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum XlsxCellType {
+pub enum XlsxCellType {
+    /// `t="s"`: shared string index into `xl/sharedStrings.xml`.
     SharedString,
+    /// `t="inlineStr"`: inline `<is><t>...</t></is>` rich/plain text.
     InlineStr,
+    /// Numeric, boolean, formula string (`t="str"`), error (`t="e"`), or untyped `<v>` value.
     StringOrNumber,
 }
 
@@ -1923,7 +1935,8 @@ fn resolve_xlsx_cell_value(
     }
 }
 
-pub(crate) fn parse_row_attr(
+/// Parses the optional 1-based `r="..."` row number attribute from an `XLSX` `<row>` start tag.
+pub fn parse_row_attr(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<Option<u32>, ExtractError> {
@@ -1937,7 +1950,8 @@ pub(crate) fn parse_row_attr(
     Ok(None)
 }
 
-pub(crate) fn parse_cell_attrs(
+/// Parses `(col_1_based, row_1_based, cell_type)` from an `XLSX` `<c>` cell start tag (`r="..."`, `t="..."`).
+pub fn parse_cell_attrs(
     tag: &BytesStart<'_>,
     decoder: quick_xml::encoding::Decoder,
 ) -> Result<(Option<u32>, Option<u32>, XlsxCellType), ExtractError> {

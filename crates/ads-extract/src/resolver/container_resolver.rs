@@ -1,6 +1,6 @@
 //! Recursive container/archive unwrapping and leaf format dispatch for [`super::FormatLocatorResolver`].
 
-use std::io::{self, Read};
+use std::io;
 use std::sync::Arc;
 
 use ads_reveal::{
@@ -8,40 +8,33 @@ use ads_reveal::{
     ResolvedContextMeta, SpanVerifyStatus,
 };
 use ads_types::LocatorSegment;
-use bzip2_rs::DecoderReader as Bzip2DecoderReader;
-use flate2::read::MultiGzDecoder;
 
-use crate::archive::{
-    CompressedCountingReader, ContainerQuotaState, MultiFrameZstdReader, QuotaLimitedReader,
-    acquire_root_admission_if_needed, classify_container_io_error, materialize_child_stream,
-};
+use crate::archive::{ContainerQuotaState, acquire_root_admission_if_needed};
 use crate::context::ExtractContext;
-use crate::contracts::{ChildStreamData, ExtractError, FormatExtractor, ProbeMatch};
+use crate::contracts::{ExtractError, FormatExtractor, ProbeMatch};
 use crate::csv::CsvExtractor;
-use crate::email::{
-    extract_eml_header_value, extract_eml_part_by_name, extract_mbox_message_by_name, is_eml_magic,
-    is_mbox_magic,
-};
 use crate::html::HtmlExtractor;
 use crate::json::JsonExtractor;
-use crate::office::{find_zip_entry, has_xml_ext, is_supported_zip_entry, is_zip_magic};
-use crate::ooxml::{OoxmlPartDialect, classify_xlsx_aux_part};
-use crate::pdf::{PdfFail, extract_pdf_embedded_file};
+use crate::locate::{
+    ContainerEntryOutcome, PdfLocateError, detect_odf_format, extract_container_entry,
+    extract_pdf_embedded_entry, extract_zip_entry, read_eml_header_value,
+};
+use crate::office::{find_zip_entry, has_xml_ext, is_zip_magic};
+use crate::ooxml::classify_xlsx_aux_part;
 use crate::rtf::is_rtf_magic;
-use crate::sevenz::{extract_7z_entry_by_name, is_7z_magic};
-use crate::source::{ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource};
+use crate::source::{PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource};
 use crate::xml::XmlExtractor;
 use crate::yaml::YamlExtractor;
 use crate::zip::ZipArchive;
 
 use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
 use super::office_pdf_resolver::{
-    resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
+    OoxmlTextPartKind, resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
     resolve_pdf_page_from_source, resolve_rtf_range_from_source, resolve_xlsx_aux_part,
     resolve_xlsx_cell,
 };
 use super::structured::{
-    SourceReader, resolve_html_file_range_from_source, resolve_html_structured_from_source,
+    resolve_html_file_range_from_source, resolve_html_structured_from_source,
     resolve_json_from_source, resolve_jsonl_from_source, resolve_xml_from_source,
     resolve_yaml_from_source,
 };
@@ -103,59 +96,6 @@ fn is_pptx_text_part(path: &str) -> bool {
         || (path.starts_with("ppt/notesSlides/notesSlide") && has_xml_ext(path))
 }
 
-fn detect_odf_format(
-    archive: &ZipArchive,
-    name_hint: Option<&str>,
-    quota: &ContainerQuotaState,
-    ctx: &ExtractContext<'_>,
-) -> Option<&'static str> {
-    if let Some(mime_entry) = find_zip_entry(archive, "mimetype")
-        && is_supported_zip_entry(mime_entry)
-        && mime_entry.uncompressed_size <= 256
-        && let Ok(mut reader) = archive.open_quota_entry_reader(
-            mime_entry,
-            ctx.depth,
-            Arc::clone(&quota.session),
-            quota.local_session(),
-            Arc::clone(&quota.tripwire),
-            ctx.cancel,
-        )
-    {
-        let mut buf = Vec::with_capacity(128);
-        if reader.by_ref().take(256).read_to_end(&mut buf).is_ok()
-            && let Ok(s) = std::str::from_utf8(&buf)
-        {
-            let trimmed = s.trim();
-            if trimmed.starts_with("application/vnd.oasis.opendocument.spreadsheet") {
-                return Some("ods");
-            }
-            if trimmed.starts_with("application/vnd.oasis.opendocument.text") {
-                return Some("odt");
-            }
-            if trimmed.starts_with("application/vnd.oasis.opendocument.presentation") {
-                return Some("odp");
-            }
-        }
-    }
-
-    match ext_lower(name_hint).as_deref() {
-        Some("ods" | "ots") => Some("ods"),
-        Some("odt" | "ott") => Some("odt"),
-        Some("odp" | "otp") => Some("odp"),
-        _ => None,
-    }
-}
-
-fn child_data_to_source(data: ChildStreamData) -> Arc<dyn RandomAccessSource> {
-    match data {
-        ChildStreamData::RandomAccess(ra) => ra,
-        ChildStreamData::Bytes(b) => Arc::new(b),
-        ChildStreamData::Reader(_) => {
-            unreachable!("materialize_child_stream never emits ChildStreamData::Reader")
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct ResolveEnv<'a> {
     pub(crate) req: &'a ResolveLocatorRequest<'a>,
@@ -196,17 +136,16 @@ fn resolve_pdf_embedded_file_with_fallback(
     ctx: &ExtractContext<'_>,
     delegates: &[Arc<dyn LocatorResolverDelegate>],
 ) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
-    let mut input = ExtractInput::from_random_access(Arc::clone(source));
-    // `extract_pdf_embedded_file` acquires root admission (when `ctx.depth == 0`) and initializes
+    // `extract_pdf_embedded_entry` acquires root admission (when `ctx.depth == 0`) and initializes
     // `ContainerQuotaState::from_context(ctx)` itself, so callers must NOT hold an outer admission
     // permit when invoking this helper.
-    let builtin_err = match extract_pdf_embedded_file(&mut input, ctx, entry_path) {
-        Ok(Some(data)) => return Ok(child_data_to_source(data)),
-        Err(PdfFail::Hard(ExtractError::Cancelled)) => return Err(ExtractError::Cancelled),
-        Err(PdfFail::Hard(ExtractError::Quota(e))) => return Err(ExtractError::Quota(e)),
+    let builtin_err = match extract_pdf_embedded_entry(source, entry_path, ctx) {
+        Ok(Some(child)) => return Ok(child),
+        Err(PdfLocateError::Hard(ExtractError::Cancelled)) => return Err(ExtractError::Cancelled),
+        Err(PdfLocateError::Hard(ExtractError::Quota(e))) => return Err(ExtractError::Quota(e)),
         Ok(None) => ExtractError::Corrupt(format!("PDF embedded file not found: {entry_path}")),
-        Err(PdfFail::Escalate(r)) => ExtractError::Corrupt(format!("PDF error: {r:?}")),
-        Err(PdfFail::Hard(e)) => e,
+        Err(PdfLocateError::Escalate(r)) => ExtractError::Corrupt(format!("PDF error: {r:?}")),
+        Err(PdfLocateError::Hard(e)) => e,
     };
 
     if !delegates.is_empty() {
@@ -327,59 +266,37 @@ fn resolve_archive_entry_step(
             );
         }
 
-        if head.starts_with(&[0x1F, 0x8B]) {
-            extract_gzip_child(&**source, entry_path, &quota, ctx)
-        } else if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-            extract_zstd_child(&**source, entry_path, &quota, ctx)
-        } else if head.len() >= 4 && head.starts_with(b"BZh") && (b'1'..=b'9').contains(&head[3]) {
-            extract_bzip2_child(&**source, entry_path, &quota, ctx)
-        } else if is_7z_magic(&head) || ext_lower(name_hint).as_deref() == Some("7z") {
-            match extract_7z_entry_by_name(source, entry_path, &quota, ctx) {
-                Ok(child) => Ok(child),
-                Err(e) => {
-                    if !matches!(e, ExtractError::Cancelled | ExtractError::Quota(_))
-                        && let Some(delegated) = try_delegates_archive_entry(
-                            env.delegates,
-                            source,
-                            name_hint,
-                            entry_path,
-                            ctx,
-                        )
-                    {
-                        delegated
-                    } else {
-                        Err(e)
-                    }
+        let ext = ext_lower(name_hint);
+        match extract_container_entry(source, &head, ext.as_deref(), entry_path, &quota, ctx) {
+            Ok(ContainerEntryOutcome::Extracted(child)) => Ok(child),
+            Ok(ContainerEntryOutcome::DelegateFallback(err)) => {
+                try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
+                    .unwrap_or(Err(err))
+            }
+            Ok(ContainerEntryOutcome::UnsupportedFormat) => {
+                if crate::has_safe_pdf_header_with_hints(
+                    &head,
+                    ext.as_deref(),
+                    ctx.mime_hint.as_deref(),
+                ) {
+                    drop(quota);
+                    drop(admission_permit);
+                    resolve_pdf_embedded_file_with_fallback(
+                        source,
+                        name_hint,
+                        entry_path,
+                        ctx,
+                        env.delegates,
+                    )
+                } else if let Some(delegated) =
+                    try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
+                {
+                    delegated
+                } else {
+                    return ResolveOutcome::UnsupportedLocator;
                 }
             }
-        } else if (head.len() >= 262 && &head[257..262] == b"ustar")
-            || ext_lower(name_hint).as_deref() == Some("tar")
-        {
-            extract_tar_child(&**source, entry_path, &quota, ctx)
-        } else if is_mbox_magic(&head) || ext_lower(name_hint).as_deref() == Some("mbox") {
-            extract_mbox_message_by_name(&**source, entry_path, &quota, ctx)
-        } else if is_eml_magic(&head) || ext_lower(name_hint).as_deref() == Some("eml") {
-            extract_eml_part_by_name(&**source, entry_path, &quota, ctx)
-        } else if crate::has_safe_pdf_header_with_hints(
-            &head,
-            ext_lower(name_hint).as_deref(),
-            ctx.mime_hint.as_deref(),
-        ) {
-            drop(quota);
-            drop(admission_permit);
-            resolve_pdf_embedded_file_with_fallback(
-                source,
-                name_hint,
-                entry_path,
-                ctx,
-                env.delegates,
-            )
-        } else if let Some(delegated) =
-            try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
-        {
-            delegated
-        } else {
-            return ResolveOutcome::UnsupportedLocator;
+            Err(err) => Err(err),
         }
     };
 
@@ -420,7 +337,7 @@ fn try_resolve_ooxml_zip_leaf(
                 return Some(resolve_ooxml_text_part(
                     archive,
                     path,
-                    OoxmlPartDialect::Docx,
+                    OoxmlTextPartKind::Docx,
                     *start,
                     *end,
                     arch_owned(),
@@ -437,7 +354,7 @@ fn try_resolve_ooxml_zip_leaf(
                 return Some(resolve_ooxml_text_part(
                     archive,
                     path,
-                    OoxmlPartDialect::Docx,
+                    OoxmlTextPartKind::Docx,
                     start,
                     end,
                     arch_owned(),
@@ -466,7 +383,7 @@ fn try_resolve_ooxml_zip_leaf(
                 return Some(resolve_ooxml_text_part(
                     archive,
                     path,
-                    OoxmlPartDialect::Pptx,
+                    OoxmlTextPartKind::Pptx,
                     *start,
                     *end,
                     arch_owned(),
@@ -483,7 +400,7 @@ fn try_resolve_ooxml_zip_leaf(
                 return Some(resolve_ooxml_text_part(
                     archive,
                     path,
-                    OoxmlPartDialect::Pptx,
+                    OoxmlTextPartKind::Pptx,
                     start,
                     end,
                     arch_owned(),
@@ -584,7 +501,8 @@ fn try_resolve_odf_zip_leaf(
     rule: CatalogRule<'_>,
     master_key: &LedgerMasterKey,
 ) -> Option<ResolveOutcome> {
-    let odf_fmt = detect_odf_format(archive, name_hint, quota, ctx)?;
+    let odf_ext = ext_lower(name_hint);
+    let odf_fmt = detect_odf_format(archive, odf_ext.as_deref(), quota, ctx)?;
     let arch_owned = archive_path.map(str::to_owned);
     let (base_segments, utf8_span) = ads_reveal::strip_trailing_utf8_span(segments);
     match (base_segments, utf8_span) {
@@ -722,214 +640,26 @@ fn unwrap_zip_entry_and_recurse(
     if segments.len() < 2 {
         return ResolveOutcome::UnsupportedLocator;
     }
-    let Some(entry) = find_zip_entry(archive, entry_path) else {
-        return ResolveOutcome::IoError(format!("ZIP archive entry not found: {entry_path}"));
-    };
-    let child_source = if is_supported_zip_entry(entry) {
-        let entry_reader = match archive.open_entry_reader(entry) {
-            Ok(r) => r,
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
-        };
-        let counter = entry_reader.compressed_counter();
-        let io_error = entry_reader.io_error();
-        let mut guarded = QuotaLimitedReader::new(
-            entry_reader,
-            counter,
-            0,
-            ctx.depth,
-            Arc::clone(&quota.session),
-            quota.local_session(),
-            Arc::clone(&quota.tripwire),
-            ctx.cancel,
-            Some(io_error),
-        );
-        match materialize_child_stream(&mut guarded, Some(entry.uncompressed_size), ctx) {
-            Ok(d) => child_data_to_source(d),
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    let child_source = match extract_zip_entry(archive, entry_path, quota, ctx) {
+        Ok(Some(child)) => child,
+        Ok(None) => {
+            if let Some(delegated) =
+                try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
+            {
+                match delegated {
+                    Ok(src) => src,
+                    Err(e) => return ResolveOutcome::IoError(e.to_string()),
+                }
+            } else {
+                return ResolveOutcome::IoError(format!(
+                    "unsupported or encrypted ZIP archive entry: {entry_path}"
+                ));
+            }
         }
-    } else if let Some(delegated) =
-        try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
-    {
-        match delegated {
-            Ok(src) => src,
-            Err(e) => return ResolveOutcome::IoError(e.to_string()),
-        }
-    } else {
-        return ResolveOutcome::IoError(format!(
-            "unsupported or encrypted ZIP archive entry: {entry_path}"
-        ));
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
     };
 
     advance_to_child_entry(&child_source, entry_path, segments, archive_chain, ctx, env)
-}
-
-fn extract_gzip_child(
-    source: &dyn RandomAccessSource,
-    entry_path: &str,
-    quota: &ContainerQuotaState,
-    ctx: &ExtractContext<'_>,
-) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
-    let counting = CompressedCountingReader::new(
-        SourceReader::new(source),
-        Arc::clone(&quota.tripwire),
-        ctx.cancel,
-    );
-    let counter = counting.counter();
-    let io_error = counting.io_error();
-    let decoder = MultiGzDecoder::new(counting);
-    let actual_name = decoder
-        .header()
-        .and_then(|h| h.filename())
-        .filter(|n| !n.is_empty())
-        .map_or_else(
-            || String::from("gzip"),
-            |n| String::from_utf8_lossy(n).into_owned(),
-        );
-    if actual_name != entry_path && entry_path != "gzip" {
-        return Err(ExtractError::Corrupt(format!(
-            "GZIP entry '{actual_name}' does not match requested '{entry_path}'"
-        )));
-    }
-    let mut guarded = QuotaLimitedReader::new(
-        decoder,
-        counter,
-        0,
-        ctx.depth,
-        Arc::clone(&quota.session),
-        quota.local_session(),
-        Arc::clone(&quota.tripwire),
-        ctx.cancel,
-        Some(io_error),
-    );
-    let child_data = materialize_child_stream(&mut guarded, None, ctx)?;
-    Ok(child_data_to_source(child_data))
-}
-
-fn extract_zstd_child(
-    source: &dyn RandomAccessSource,
-    entry_path: &str,
-    quota: &ContainerQuotaState,
-    ctx: &ExtractContext<'_>,
-) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
-    if entry_path != "zstd" {
-        return Err(ExtractError::Corrupt(format!(
-            "ZSTD entry must be 'zstd', got '{entry_path}'"
-        )));
-    }
-    let counting = CompressedCountingReader::new(
-        SourceReader::new(source),
-        Arc::clone(&quota.tripwire),
-        ctx.cancel,
-    );
-    let counter = counting.counter();
-    let io_error = counting.io_error();
-    let decoder = MultiFrameZstdReader::new(counting)
-        .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
-    let mut guarded = QuotaLimitedReader::new(
-        decoder,
-        counter,
-        0,
-        ctx.depth,
-        Arc::clone(&quota.session),
-        quota.local_session(),
-        Arc::clone(&quota.tripwire),
-        ctx.cancel,
-        Some(io_error),
-    );
-    let child_data = materialize_child_stream(&mut guarded, None, ctx)?;
-    Ok(child_data_to_source(child_data))
-}
-
-fn extract_bzip2_child(
-    source: &dyn RandomAccessSource,
-    entry_path: &str,
-    quota: &ContainerQuotaState,
-    ctx: &ExtractContext<'_>,
-) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
-    if entry_path != "bzip2" {
-        return Err(ExtractError::Corrupt(format!(
-            "BZIP2 entry must be 'bzip2', got '{entry_path}'"
-        )));
-    }
-    let counting = CompressedCountingReader::new(
-        SourceReader::new(source),
-        Arc::clone(&quota.tripwire),
-        ctx.cancel,
-    );
-    let counter = counting.counter();
-    let io_error = counting.io_error();
-    let decoder = Bzip2DecoderReader::new(counting);
-    let mut guarded = QuotaLimitedReader::new(
-        decoder,
-        counter,
-        0,
-        ctx.depth,
-        Arc::clone(&quota.session),
-        quota.local_session(),
-        Arc::clone(&quota.tripwire),
-        ctx.cancel,
-        Some(io_error),
-    );
-    let child_data = materialize_child_stream(&mut guarded, None, ctx)?;
-    Ok(child_data_to_source(child_data))
-}
-
-fn extract_tar_child(
-    source: &dyn RandomAccessSource,
-    target_path: &str,
-    quota: &ContainerQuotaState,
-    ctx: &ExtractContext<'_>,
-) -> Result<Arc<dyn RandomAccessSource>, ExtractError> {
-    let counting = CompressedCountingReader::new(
-        SourceReader::new(source),
-        Arc::clone(&quota.tripwire),
-        ctx.cancel,
-    );
-    let counter = counting.counter();
-    let io_error = counting.io_error();
-    let mut archive = tar::Archive::new(counting);
-    let entries = archive
-        .entries()
-        .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
-
-    for entry_res in entries {
-        ctx.check_cancelled()?;
-        quota.tripwire.check()?;
-        let entry = entry_res
-            .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path_str = entry
-            .path()
-            .map(|p| p.to_string_lossy().into_owned())
-            .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
-        if path_str != target_path {
-            continue;
-        }
-        let entry_size = entry
-            .header()
-            .size()
-            .map_err(|err| classify_container_io_error(&err, ctx, &quota.tripwire, &io_error))?;
-        let initial_compressed = counter.load(std::sync::atomic::Ordering::Relaxed);
-        let mut guarded = QuotaLimitedReader::new(
-            entry,
-            Arc::clone(&counter),
-            initial_compressed,
-            ctx.depth,
-            Arc::clone(&quota.session),
-            quota.local_session(),
-            Arc::clone(&quota.tripwire),
-            ctx.cancel,
-            Some(Arc::clone(&io_error)),
-        );
-        let child_data = materialize_child_stream(&mut guarded, Some(entry_size), ctx)?;
-        return Ok(child_data_to_source(child_data));
-    }
-
-    Err(ExtractError::Corrupt(format!(
-        "TAR archive entry not found: {target_path}"
-    )))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1103,7 +833,7 @@ fn resolve_leaf_segments(
                 Ok(q) => q,
                 Err(e) => return ResolveOutcome::IoError(e.to_string()),
             };
-            let header_val = match extract_eml_header_value(&**source, column, &quota, ctx) {
+            let header_val = match read_eml_header_value(&**source, column, &quota, ctx) {
                 Ok(Some(v)) => v,
                 Ok(None) => String::new(),
                 Err(e) => return ResolveOutcome::IoError(e.to_string()),
