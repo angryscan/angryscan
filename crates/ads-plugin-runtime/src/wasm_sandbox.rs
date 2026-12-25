@@ -19,13 +19,14 @@ use ads_plugin::{
     ADS_SKIP_REASON_BINARY_UNSUPPORTED, ADS_SKIP_REASON_ENCRYPTED,
     ADS_SKIP_REASON_ESCALATION_UNAVAILABLE, ADS_SKIP_REASON_NONE,
     ADS_SKIP_REASON_PRE_SCAN_FILTERED, ADS_SKIP_REASON_UNCHANGED_INCREMENTAL,
-    DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginError, PluginKind,
+    DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_CONSECUTIVE_FAULTS, PluginAbi, PluginError, PluginKind,
     PluginState, PluginSupervisor, PluginValidatorDispatcher, pool_for_kind,
 };
 use ads_types::{LocatorSegment, PluginFaultSummary};
 use ads_validate::Verdict;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, UpdateDeadline};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::native_in_process::LoadedNativePlugin;
 use crate::types::{
@@ -205,44 +206,87 @@ enum WasmCallError {
 }
 
 /// Unified channel message carrying both `host-source` pull requests and `sink`/archive events
-/// so the caller thread handles every event with zero sleep latency.
+/// so the caller thread handles every event with zero sleep latency and zero per-event channel
+/// allocation.
 enum BridgeMsg {
-    SourceTotalLen {
-        reply: mpsc::SyncSender<Option<u64>>,
-    },
-    SourceIsRandomAccess {
-        reply: mpsc::SyncSender<bool>,
-    },
-    SourceRead {
-        max_bytes: u32,
-        reply: mpsc::SyncSender<Result<Option<Vec<u8>>, String>>,
-    },
-    SourceReadAt {
-        offset: u64,
-        max_bytes: u32,
-        reply: mpsc::SyncSender<Result<Option<Vec<u8>>, String>>,
-    },
-    ExtractorEvent {
-        event: wit_extractor::ads::plugin::types::ExtractorEvent,
-        ack: mpsc::SyncSender<Result<(), WasmCallError>>,
-    },
-    Escalate {
-        reason_code: u32,
-        detail: String,
-    },
-    Skipped {
-        reason_code: u32,
-    },
-    ArchiveChunk {
-        data: Vec<u8>,
-        ack: mpsc::SyncSender<Result<(), WasmCallError>>,
-    },
+    SourceTotalLen,
+    SourceIsRandomAccess,
+    SourceRead { max_bytes: u32 },
+    SourceReadAt { offset: u64, max_bytes: u32 },
+    ExtractorEvent(wit_extractor::ads::plugin::types::ExtractorEvent),
+    Escalate { reason_code: u32, detail: String },
+    Skipped { reason_code: u32 },
+    ArchiveChunk(Vec<u8>),
+}
+
+/// Unified synchronous response sent over the single reused reply channel inside
+/// [`WasmSandbox::run_with_bridge`].
+enum BridgeReply {
+    TotalLen(Option<u64>),
+    IsRandomAccess(bool),
+    Read(Result<Option<Vec<u8>>, String>),
+    Ack(Result<(), WasmCallError>),
+}
+
+/// Reusable bidirectional bridge endpoint owned by [`ExtractorStoreState`] for a single
+/// [`WasmSandbox::run_with_bridge`] invocation.
+struct BridgeHandle {
+    msg_tx: mpsc::SyncSender<BridgeMsg>,
+    reply_rx: Mutex<mpsc::Receiver<BridgeReply>>,
+}
+
+impl BridgeHandle {
+    fn recv_reply(&self) -> Result<BridgeReply, ()> {
+        self.reply_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv()
+            .map_err(|_| ())
+    }
 }
 
 struct ExtractorStoreState {
     limiter: GovernorResourceLimiter,
     budget: CallBudget,
-    bridge_tx: Option<mpsc::SyncSender<BridgeMsg>>,
+    bridge: Option<BridgeHandle>,
+}
+
+impl ExtractorStoreState {
+    fn send_bridge_no_ack(&self, msg: BridgeMsg) {
+        if let Some(bridge) = &self.bridge {
+            let _ = bridge.msg_tx.send(msg);
+        }
+    }
+
+    fn send_bridge_with_ack(
+        &mut self,
+        msg: BridgeMsg,
+        sink_label: &str,
+    ) -> Result<(), WasmCallError> {
+        let Some(bridge) = &self.bridge else {
+            return Err(WasmCallError::NonFault(
+                PluginError::PluginInvocationFailed {
+                    status: 1,
+                    message: format!("{sink_label} closed"),
+                },
+            ));
+        };
+        bridge.msg_tx.send(msg).map_err(|_| {
+            WasmCallError::NonFault(PluginError::PluginInvocationFailed {
+                status: 1,
+                message: format!("{sink_label} closed"),
+            })
+        })?;
+        match bridge.recv_reply() {
+            Ok(BridgeReply::Ack(res)) => res,
+            _ => Err(WasmCallError::NonFault(
+                PluginError::PluginInvocationFailed {
+                    status: 1,
+                    message: format!("{sink_label} dropped"),
+                },
+            )),
+        }
+    }
 }
 
 impl wit_extractor::ads::plugin::host_source::Host for ExtractorStoreState {
@@ -251,28 +295,28 @@ impl wit_extractor::ads::plugin::host_source::Host for ExtractorStoreState {
         _source_id: u64,
         max_bytes: u32,
     ) -> Result<Option<Vec<u8>>, wit_extractor::ads::plugin::types::PluginError> {
-        let Some(tx) = &self.bridge_tx else {
+        let Some(bridge) = &self.bridge else {
             return Err(wit_extractor::ads::plugin::types::PluginError {
                 code: 1,
                 message: String::from("no active host-source"),
             });
         };
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(BridgeMsg::SourceRead {
-            max_bytes,
-            reply: reply_tx,
-        })
-        .map_err(|_| wit_extractor::ads::plugin::types::PluginError {
-            code: 1,
-            message: String::from("host-source bridge closed"),
-        })?;
-        reply_rx
-            .recv()
+        bridge
+            .msg_tx
+            .send(BridgeMsg::SourceRead { max_bytes })
             .map_err(|_| wit_extractor::ads::plugin::types::PluginError {
                 code: 1,
+                message: String::from("host-source bridge closed"),
+            })?;
+        match bridge.recv_reply() {
+            Ok(BridgeReply::Read(res)) => res.map_err(|message| {
+                wit_extractor::ads::plugin::types::PluginError { code: 12, message }
+            }),
+            _ => Err(wit_extractor::ads::plugin::types::PluginError {
+                code: 1,
                 message: String::from("host-source bridge dropped"),
-            })?
-            .map_err(|message| wit_extractor::ads::plugin::types::PluginError { code: 12, message })
+            }),
+        }
     }
 
     fn read_at(
@@ -281,51 +325,47 @@ impl wit_extractor::ads::plugin::host_source::Host for ExtractorStoreState {
         offset: u64,
         max_bytes: u32,
     ) -> Result<Option<Vec<u8>>, wit_extractor::ads::plugin::types::PluginError> {
-        let Some(tx) = &self.bridge_tx else {
+        let Some(bridge) = &self.bridge else {
             return Err(wit_extractor::ads::plugin::types::PluginError {
                 code: 1,
                 message: String::from("no active host-source"),
             });
         };
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(BridgeMsg::SourceReadAt {
-            offset,
-            max_bytes,
-            reply: reply_tx,
-        })
-        .map_err(|_| wit_extractor::ads::plugin::types::PluginError {
-            code: 1,
-            message: String::from("host-source bridge closed"),
-        })?;
-        reply_rx
-            .recv()
+        bridge
+            .msg_tx
+            .send(BridgeMsg::SourceReadAt { offset, max_bytes })
             .map_err(|_| wit_extractor::ads::plugin::types::PluginError {
                 code: 1,
+                message: String::from("host-source bridge closed"),
+            })?;
+        match bridge.recv_reply() {
+            Ok(BridgeReply::Read(res)) => res.map_err(|message| {
+                wit_extractor::ads::plugin::types::PluginError { code: 12, message }
+            }),
+            _ => Err(wit_extractor::ads::plugin::types::PluginError {
+                code: 1,
                 message: String::from("host-source bridge dropped"),
-            })?
-            .map_err(|message| wit_extractor::ads::plugin::types::PluginError { code: 12, message })
+            }),
+        }
     }
 
     fn total_len(&mut self, _source_id: u64) -> Option<u64> {
-        let tx = self.bridge_tx.as_ref()?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(BridgeMsg::SourceTotalLen { reply: reply_tx })
-            .ok()?;
-        reply_rx.recv().ok().flatten()
+        let bridge = self.bridge.as_ref()?;
+        bridge.msg_tx.send(BridgeMsg::SourceTotalLen).ok()?;
+        match bridge.recv_reply() {
+            Ok(BridgeReply::TotalLen(len)) => len,
+            _ => None,
+        }
     }
 
     fn is_random_access(&mut self, _source_id: u64) -> bool {
-        let Some(tx) = self.bridge_tx.as_ref() else {
+        let Some(bridge) = self.bridge.as_ref() else {
             return false;
         };
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if tx
-            .send(BridgeMsg::SourceIsRandomAccess { reply: reply_tx })
-            .is_err()
-        {
+        if bridge.msg_tx.send(BridgeMsg::SourceIsRandomAccess).is_err() {
             return false;
         }
-        reply_rx.recv().unwrap_or(false)
+        matches!(bridge.recv_reply(), Ok(BridgeReply::IsRandomAccess(true)))
     }
 }
 
@@ -383,13 +423,95 @@ impl Drop for EpochTicker {
     }
 }
 
+/// Pre-linked `wasmtime` Component Model `InstancePre` bound to its WIT world exports once during
+/// [`WasmSandbox`] construction. Every invocation instantiates into a brand-new, clean-slate
+/// [`Store`] — dirty linear memory is never pooled or retained across calls.
+enum PreparedComponent {
+    Extractor(wit_extractor::ExtractorPluginPre<ExtractorStoreState>),
+    Validator(wit_validator::ValidatorPluginPre<SimpleStoreState>),
+    Analyzer(wit_analyzer::AnalyzerPluginPre<SimpleStoreState>),
+}
+
+impl PreparedComponent {
+    fn build(
+        engine: &Engine,
+        kind: PluginKind,
+        component: &Component,
+    ) -> Result<Self, PluginError> {
+        match kind {
+            PluginKind::Extractor => {
+                let mut linker = Linker::new(engine);
+                wit_extractor::ads::plugin::host_source::add_to_linker(&mut linker, |s| s)
+                    .map_err(|err| PluginError::PluginInitFailed {
+                        status: 1,
+                        message: format!(
+                            "failed to register WASM host-source linker imports: {err}"
+                        ),
+                    })?;
+                let instance_pre = linker.instantiate_pre(component).map_err(|err| {
+                    PluginError::PluginInitFailed {
+                        status: 1,
+                        message: format!("failed to pre-link WASM extractor component: {err}"),
+                    }
+                })?;
+                let typed_pre =
+                    wit_extractor::ExtractorPluginPre::new(instance_pre).map_err(|err| {
+                        PluginError::PluginInitFailed {
+                            status: 1,
+                            message: format!("failed to bind WASM extractor exports: {err}"),
+                        }
+                    })?;
+                Ok(Self::Extractor(typed_pre))
+            }
+            PluginKind::Validator => {
+                let linker = Linker::new(engine);
+                let instance_pre = linker.instantiate_pre(component).map_err(|err| {
+                    PluginError::PluginInitFailed {
+                        status: 1,
+                        message: format!("failed to pre-link WASM validator component: {err}"),
+                    }
+                })?;
+                let typed_pre =
+                    wit_validator::ValidatorPluginPre::new(instance_pre).map_err(|err| {
+                        PluginError::PluginInitFailed {
+                            status: 1,
+                            message: format!("failed to bind WASM validator exports: {err}"),
+                        }
+                    })?;
+                Ok(Self::Validator(typed_pre))
+            }
+            PluginKind::Analyzer => {
+                let linker = Linker::new(engine);
+                let instance_pre = linker.instantiate_pre(component).map_err(|err| {
+                    PluginError::PluginInitFailed {
+                        status: 1,
+                        message: format!("failed to pre-link WASM analyzer component: {err}"),
+                    }
+                })?;
+                let typed_pre =
+                    wit_analyzer::AnalyzerPluginPre::new(instance_pre).map_err(|err| {
+                        PluginError::PluginInitFailed {
+                            status: 1,
+                            message: format!("failed to bind WASM analyzer exports: {err}"),
+                        }
+                    })?;
+                Ok(Self::Analyzer(typed_pre))
+            }
+            other => Err(PluginError::IncompatibleAbiForKind {
+                kind: other,
+                abi: PluginAbi::WasmWit,
+            }),
+        }
+    }
+}
+
 /// Compiled `wasmtime` Component Model (`ads:plugin@1.2.0`) sandbox for a single plugin module.
 pub struct WasmSandbox {
     plugin_id: String,
     kind: PluginKind,
     pool_kind: PoolKind,
     engine: Engine,
-    component: Component,
+    prepared: PreparedComponent,
     governor: Arc<MemoryGovernor>,
     config: WasmSandboxConfig,
     cfg_json: Mutex<Option<String>>,
@@ -491,6 +613,7 @@ impl WasmSandbox {
                 message: format!("failed to compile WASM component: {err}"),
             }
         })?;
+        let prepared = PreparedComponent::build(&engine, kind, &component)?;
         let ticker = EpochTicker::start(engine.clone(), config.epoch_tick_interval)?;
         let plugin_id_str = plugin_id.into();
         Ok(Self {
@@ -498,7 +621,7 @@ impl WasmSandbox {
             kind,
             pool_kind: pool_for_kind(kind),
             engine,
-            component,
+            prepared,
             governor,
             config,
             cfg_json: Mutex::new(None),
@@ -635,9 +758,9 @@ impl WasmSandbox {
         let res = self.run_with_bridge(
             source,
             cancel,
-            |bridge_tx, local_cancel| {
+            |bridge, local_cancel| {
                 let (mut store, instance) =
-                    self.instantiate_extractor(Some(bridge_tx.clone()), local_cancel)?;
+                    self.instantiate_extractor(Some(bridge), local_cancel)?;
                 let wit_ctx = to_wit_extract_context(ctx);
                 let handle = instance
                     .ads_plugin_extractor()
@@ -671,7 +794,7 @@ impl WasmSandbox {
                             }
                             wit_extractor::ads::plugin::types::ExtractorEvent::Escalate(esc) => {
                                 let reason_code = map_wit_escalate_reason(&esc.reason);
-                                let _ = bridge_tx.send(BridgeMsg::Escalate {
+                                store.data().send_bridge_no_ack(BridgeMsg::Escalate {
                                     reason_code,
                                     detail: esc.detail.clone(),
                                 });
@@ -682,30 +805,16 @@ impl WasmSandbox {
                             }
                             wit_extractor::ads::plugin::types::ExtractorEvent::Skipped(reason) => {
                                 let reason_code = map_wit_skip_reason(&reason);
-                                let _ = bridge_tx.send(BridgeMsg::Skipped { reason_code });
+                                store
+                                    .data()
+                                    .send_bridge_no_ack(BridgeMsg::Skipped { reason_code });
                                 return Ok(RuntimeExtractOutcome::Skipped { reason_code });
                             }
                             other => {
-                                let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-                                bridge_tx
-                                    .send(BridgeMsg::ExtractorEvent {
-                                        event: other,
-                                        ack: ack_tx,
-                                    })
-                                    .map_err(|_| {
-                                        WasmCallError::NonFault(
-                                            PluginError::PluginInvocationFailed {
-                                                status: 1,
-                                                message: String::from("WASM event sink closed"),
-                                            },
-                                        )
-                                    })?;
-                                ack_rx.recv().map_err(|_| {
-                                    WasmCallError::NonFault(PluginError::PluginInvocationFailed {
-                                        status: 1,
-                                        message: String::from("WASM event sink dropped"),
-                                    })
-                                })??;
+                                store.data_mut().send_bridge_with_ack(
+                                    BridgeMsg::ExtractorEvent(other),
+                                    "WASM event sink",
+                                )?;
                             }
                         }
                     }
@@ -717,20 +826,21 @@ impl WasmSandbox {
                 loop_res
             },
             |msg| match msg {
-                BridgeMsg::ExtractorEvent { event, ack } => {
-                    let res = apply_wasm_event(event, sink, &mut children);
-                    let _ = ack.send(res);
+                BridgeMsg::ExtractorEvent(event) => {
+                    Some(apply_wasm_event(event, sink, &mut children))
                 }
                 BridgeMsg::Escalate {
                     reason_code,
                     detail,
                 } => {
                     let _ = sink.escalate(reason_code, &detail);
+                    None
                 }
                 BridgeMsg::Skipped { reason_code } => {
                     let _ = sink.skip(reason_code);
+                    None
                 }
-                _ => {}
+                _ => None,
             },
         );
 
@@ -761,9 +871,9 @@ impl WasmSandbox {
         let res = self.run_with_bridge(
             source,
             cancel,
-            |bridge_tx, local_cancel| {
+            |bridge, local_cancel| {
                 let (mut store, instance) =
-                    self.instantiate_extractor(Some(bridge_tx), local_cancel)?;
+                    self.instantiate_extractor(Some(bridge), local_cancel)?;
                 let opt = instance
                     .ads_plugin_extractor()
                     .call_resolve_locator_text(&mut store, 1, &wit_segs)
@@ -779,7 +889,7 @@ impl WasmSandbox {
                     header_line: r.header_line,
                 }))
             },
-            |_| {},
+            |_| None,
         );
         self.finish_supervised(res, cancel)
     }
@@ -814,9 +924,9 @@ impl WasmSandbox {
         let res = self.run_with_bridge(
             source,
             cancel,
-            |bridge_tx, local_cancel| {
+            |bridge, local_cancel| {
                 let (mut store, instance) =
-                    self.instantiate_extractor(Some(bridge_tx.clone()), local_cancel)?;
+                    self.instantiate_extractor(Some(bridge), local_cancel)?;
                 let handle_opt = instance
                     .ads_plugin_extractor()
                     .call_resolve_archive_entry(&mut store, 1, &entry_owned)
@@ -842,24 +952,10 @@ impl WasmSandbox {
                             break;
                         };
                         if !bytes.is_empty() {
-                            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-                            bridge_tx
-                                .send(BridgeMsg::ArchiveChunk {
-                                    data: bytes,
-                                    ack: ack_tx,
-                                })
-                                .map_err(|_| {
-                                    WasmCallError::NonFault(PluginError::PluginInvocationFailed {
-                                        status: 1,
-                                        message: String::from("archive entry sink closed"),
-                                    })
-                                })?;
-                            ack_rx.recv().map_err(|_| {
-                                WasmCallError::NonFault(PluginError::PluginInvocationFailed {
-                                    status: 1,
-                                    message: String::from("archive entry sink dropped"),
-                                })
-                            })??;
+                            store.data_mut().send_bridge_with_ack(
+                                BridgeMsg::ArchiveChunk(bytes),
+                                "archive entry sink",
+                            )?;
                         }
                     }
                     Ok(())
@@ -869,10 +965,11 @@ impl WasmSandbox {
                     .call_close_stream(&mut store, handle);
                 pull_res
             },
-            |msg| {
-                if let BridgeMsg::ArchiveChunk { data, ack } = msg {
-                    let _ = ack.send(child_stream.write(&data).map_err(WasmCallError::NonFault));
+            |msg| match msg {
+                BridgeMsg::ArchiveChunk(data) => {
+                    Some(child_stream.write(&data).map_err(WasmCallError::NonFault))
                 }
+                _ => None,
             },
         );
         match res {
@@ -905,11 +1002,19 @@ impl WasmSandbox {
             .collect();
 
         let res = self.with_local_cancel(sig, |local_cancel| {
+            let PreparedComponent::Validator(pre) = &self.prepared else {
+                return Err(WasmCallError::NonFault(
+                    PluginError::PluginInvocationFailed {
+                        status: 1,
+                        message: format!(
+                            "WASM sandbox '{}' was compiled as {:?}, not Validator",
+                            self.plugin_id, self.kind
+                        ),
+                    },
+                ));
+            };
             let mut store = self.new_simple_store(local_cancel);
-            let linker = Linker::new(&self.engine);
-            let instance =
-                wit_validator::ValidatorPlugin::instantiate(&mut store, &self.component, &linker)
-                    .map_err(map_wasm_trap)?;
+            let instance = pre.instantiate(&mut store).map_err(map_wasm_trap)?;
             if let Some(cfg) = self.current_cfg_json() {
                 instance
                     .ads_plugin_lifecycle()
@@ -972,11 +1077,19 @@ impl WasmSandbox {
             .collect();
 
         let res = self.with_local_cancel(sig, |local_cancel| {
+            let PreparedComponent::Analyzer(pre) = &self.prepared else {
+                return Err(WasmCallError::NonFault(
+                    PluginError::PluginInvocationFailed {
+                        status: 1,
+                        message: format!(
+                            "WASM sandbox '{}' was compiled as {:?}, not Analyzer",
+                            self.plugin_id, self.kind
+                        ),
+                    },
+                ));
+            };
             let mut store = self.new_simple_store(local_cancel);
-            let linker = Linker::new(&self.engine);
-            let instance =
-                wit_analyzer::AnalyzerPlugin::instantiate(&mut store, &self.component, &linker)
-                    .map_err(map_wasm_trap)?;
+            let instance = pre.instantiate(&mut store).map_err(map_wasm_trap)?;
             if let Some(cfg) = self.current_cfg_json() {
                 instance
                     .ads_plugin_lifecycle()
@@ -1094,9 +1207,20 @@ impl WasmSandbox {
 
     fn instantiate_extractor(
         &self,
-        bridge_tx: Option<mpsc::SyncSender<BridgeMsg>>,
+        bridge: Option<BridgeHandle>,
         local_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<(Store<ExtractorStoreState>, wit_extractor::ExtractorPlugin), WasmCallError> {
+        let PreparedComponent::Extractor(pre) = &self.prepared else {
+            return Err(WasmCallError::NonFault(
+                PluginError::PluginInvocationFailed {
+                    status: 1,
+                    message: format!(
+                        "WASM sandbox '{}' was compiled as {:?}, not Extractor",
+                        self.plugin_id, self.kind
+                    ),
+                },
+            ));
+        };
         let state = ExtractorStoreState {
             limiter: GovernorResourceLimiter::new(
                 Arc::clone(&self.governor),
@@ -1105,7 +1229,7 @@ impl WasmSandbox {
                 self.config.max_table_elements,
             ),
             budget: CallBudget::new(self.config.call_deadline, local_cancel),
-            bridge_tx,
+            bridge,
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limiter);
@@ -1119,12 +1243,7 @@ impl WasmSandbox {
             Ok(UpdateDeadline::Continue(1))
         });
 
-        let mut linker = Linker::new(&self.engine);
-        wit_extractor::ads::plugin::host_source::add_to_linker(&mut linker, |s| s)
-            .map_err(map_wasm_trap)?;
-        let instance =
-            wit_extractor::ExtractorPlugin::instantiate(&mut store, &self.component, &linker)
-                .map_err(map_wasm_trap)?;
+        let instance = pre.instantiate(&mut store).map_err(map_wasm_trap)?;
         if let Some(cfg) = self.current_cfg_json() {
             instance
                 .ads_plugin_lifecycle()
@@ -1190,75 +1309,114 @@ impl WasmSandbox {
         source: &mut dyn RuntimeExtractorSource,
         cancel: Option<CancelSignal<'_>>,
         wasm_fn: F,
-        mut on_event: OnEvent,
+        on_event: OnEvent,
     ) -> Result<T, WasmCallError>
     where
         T: Send,
-        F: FnOnce(mpsc::SyncSender<BridgeMsg>, Option<Arc<AtomicBool>>) -> Result<T, WasmCallError>
-            + Send,
-        OnEvent: FnMut(BridgeMsg),
+        F: FnOnce(BridgeHandle, Option<Arc<AtomicBool>>) -> Result<T, WasmCallError> + Send,
+        OnEvent: FnMut(BridgeMsg) -> Option<Result<(), WasmCallError>>,
     {
-        let (bridge_tx, bridge_rx) = mpsc::sync_channel::<BridgeMsg>(16);
-        let local_cancel = cancel.map(|c| Arc::new(AtomicBool::new(c.is_cancelled())));
         let poll_interval = self
             .config
             .epoch_tick_interval
             .max(Duration::from_millis(1));
+        run_bridge_session(poll_interval, source, cancel, wasm_fn, on_event)
+    }
+}
 
-        thread::scope(|scope| {
-            let wasm_cancel = local_cancel.clone();
-            let handle = scope.spawn(move || wasm_fn(bridge_tx, wasm_cancel));
+fn run_bridge_session<T, F, OnEvent>(
+    poll_interval: Duration,
+    source: &mut dyn RuntimeExtractorSource,
+    cancel: Option<CancelSignal<'_>>,
+    wasm_fn: F,
+    mut on_event: OnEvent,
+) -> Result<T, WasmCallError>
+where
+    T: Send,
+    F: FnOnce(BridgeHandle, Option<Arc<AtomicBool>>) -> Result<T, WasmCallError> + Send,
+    OnEvent: FnMut(BridgeMsg) -> Option<Result<(), WasmCallError>>,
+{
+    const DEFAULT_READ_CAP: usize = 64 * 1024;
+    const MAX_READ_CAP: usize = 256 * 1024;
 
+    let (msg_tx, msg_rx) = mpsc::sync_channel::<BridgeMsg>(16);
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<BridgeReply>(1);
+    let bridge = BridgeHandle {
+        msg_tx,
+        reply_rx: Mutex::new(reply_rx),
+    };
+    let mut read_buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let local_cancel = cancel.map(|c| Arc::new(AtomicBool::new(c.is_cancelled())));
+
+    let mut dispatch_msg = |msg: BridgeMsg| match msg {
+        BridgeMsg::SourceTotalLen => {
+            let _ = reply_tx.send(BridgeReply::TotalLen(source.total_len()));
+        }
+        BridgeMsg::SourceIsRandomAccess => {
+            let _ = reply_tx.send(BridgeReply::IsRandomAccess(source.is_random_access()));
+        }
+        BridgeMsg::SourceRead { max_bytes } => {
+            let cap = usize::try_from(max_bytes)
+                .unwrap_or(DEFAULT_READ_CAP)
+                .min(MAX_READ_CAP);
+            if read_buf.len() < cap {
+                read_buf.resize(cap, 0);
+            }
+            let res = match source.read(&mut read_buf[..cap]) {
+                Ok(0) => Ok(None),
+                Ok(n) => {
+                    let used = n.min(cap);
+                    let chunk = read_buf[..used].to_vec();
+                    read_buf[..used].zeroize();
+                    Ok(Some(chunk))
+                }
+                Err(e) => {
+                    read_buf[..cap].zeroize();
+                    Err(e.to_string())
+                }
+            };
+            let _ = reply_tx.send(BridgeReply::Read(res));
+        }
+        BridgeMsg::SourceReadAt { offset, max_bytes } => {
+            let cap = usize::try_from(max_bytes)
+                .unwrap_or(DEFAULT_READ_CAP)
+                .min(MAX_READ_CAP);
+            if read_buf.len() < cap {
+                read_buf.resize(cap, 0);
+            }
+            let res = match source.read_at(offset, &mut read_buf[..cap]) {
+                Ok(0) => Ok(None),
+                Ok(n) => {
+                    let used = n.min(cap);
+                    let chunk = read_buf[..used].to_vec();
+                    read_buf[..used].zeroize();
+                    Ok(Some(chunk))
+                }
+                Err(e) => {
+                    read_buf[..cap].zeroize();
+                    Err(e.to_string())
+                }
+            };
+            let _ = reply_tx.send(BridgeReply::Read(res));
+        }
+        other => {
+            if let Some(ack_res) = on_event(other) {
+                let _ = reply_tx.send(BridgeReply::Ack(ack_res));
+            }
+        }
+    };
+
+    thread::scope(|scope| {
+        let wasm_cancel = local_cancel.clone();
+        let handle = scope.spawn(move || wasm_fn(bridge, wasm_cancel));
+
+        if let (Some(ext), Some(loc)) = (cancel, local_cancel.as_ref()) {
             loop {
-                if let (Some(ext), Some(loc)) = (cancel, local_cancel.as_ref())
-                    && ext.is_cancelled()
-                {
+                if ext.is_cancelled() {
                     loc.store(true, Ordering::Relaxed);
                 }
-                match bridge_rx.recv_timeout(poll_interval) {
-                    Ok(msg) => match msg {
-                        BridgeMsg::SourceTotalLen { reply } => {
-                            let _ = reply.send(source.total_len());
-                        }
-                        BridgeMsg::SourceIsRandomAccess { reply } => {
-                            let _ = reply.send(source.is_random_access());
-                        }
-                        BridgeMsg::SourceRead { max_bytes, reply } => {
-                            let cap = usize::try_from(max_bytes)
-                                .unwrap_or(64 * 1024)
-                                .min(256 * 1024);
-                            let mut buf = vec![0u8; cap];
-                            let res = match source.read(&mut buf) {
-                                Ok(0) => Ok(None),
-                                Ok(n) => {
-                                    buf.truncate(n);
-                                    Ok(Some(buf))
-                                }
-                                Err(e) => Err(e.to_string()),
-                            };
-                            let _ = reply.send(res);
-                        }
-                        BridgeMsg::SourceReadAt {
-                            offset,
-                            max_bytes,
-                            reply,
-                        } => {
-                            let cap = usize::try_from(max_bytes)
-                                .unwrap_or(64 * 1024)
-                                .min(256 * 1024);
-                            let mut buf = vec![0u8; cap];
-                            let res = match source.read_at(offset, &mut buf) {
-                                Ok(0) => Ok(None),
-                                Ok(n) => {
-                                    buf.truncate(n);
-                                    Ok(Some(buf))
-                                }
-                                Err(e) => Err(e.to_string()),
-                            };
-                            let _ = reply.send(res);
-                        }
-                        other => on_event(other),
-                    },
+                match msg_rx.recv_timeout(poll_interval) {
+                    Ok(msg) => dispatch_msg(msg),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if handle.is_finished() {
                             break;
@@ -1267,18 +1425,22 @@ impl WasmSandbox {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-
-            while let Ok(msg) = bridge_rx.try_recv() {
-                on_event(msg);
+        } else {
+            while let Ok(msg) = msg_rx.recv() {
+                dispatch_msg(msg);
             }
-            handle.join().unwrap_or_else(|_| {
-                Err(WasmCallError::Fault(PluginError::PluginInvocationFailed {
-                    status: 255,
-                    message: String::from("WASM execution thread panicked"),
-                }))
-            })
+        }
+
+        while let Ok(msg) = msg_rx.try_recv() {
+            dispatch_msg(msg);
+        }
+        handle.join().unwrap_or_else(|_| {
+            Err(WasmCallError::Fault(PluginError::PluginInvocationFailed {
+                status: 255,
+                message: String::from("WASM execution thread panicked"),
+            }))
         })
-    }
+    })
 }
 
 /// Registers a [`WasmSandbox`] (`validator-plugin`) inside [`PluginValidatorDispatcher`].
@@ -1616,5 +1778,183 @@ fn to_wit_locator_segment(
             column: column.clone(),
             byte_range: byte_range.map(|(start, end)| FileByteRangeDto { start, end }),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_mem::MemoryProfile;
+
+    use super::*;
+    use wit_extractor::ads::plugin::host_source::Host as _;
+
+    struct ZeroizeVerifyingSource {
+        data: Vec<u8>,
+        pos: usize,
+        seen_buf_ptrs: Vec<usize>,
+    }
+
+    impl ZeroizeVerifyingSource {
+        fn new(data: &[u8]) -> Self {
+            Self {
+                data: data.to_vec(),
+                pos: 0,
+                seen_buf_ptrs: Vec::new(),
+            }
+        }
+    }
+
+    impl RuntimeExtractorSource for ZeroizeVerifyingSource {
+        fn total_len(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+
+        fn is_random_access(&self) -> bool {
+            true
+        }
+
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, PluginError> {
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "reused bridge read buffer must be zeroized before every read"
+            );
+            self.seen_buf_ptrs.push(buf.as_ptr() as usize);
+            let avail = &self.data[self.pos..];
+            let n = avail.len().min(buf.len()).min(7);
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, PluginError> {
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "reused bridge read buffer must be zeroized before every read_at"
+            );
+            self.seen_buf_ptrs.push(buf.as_ptr() as usize);
+            let off = usize::try_from(offset).unwrap_or(usize::MAX);
+            if off >= self.data.len() {
+                return Ok(0);
+            }
+            let avail = &self.data[off..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn bridge_session_reuses_single_zeroized_read_buffer_and_single_reply_channel() {
+        let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+        let mut src = ZeroizeVerifyingSource::new(b"SECRET_STREAM_PAYLOAD");
+        let mut archive_chunks: Vec<Vec<u8>> = Vec::new();
+        let mut skipped_reason: Option<u32> = None;
+
+        let assembled = run_bridge_session(
+            Duration::from_millis(10),
+            &mut src,
+            None,
+            |bridge, local_cancel| {
+                let mut state = ExtractorStoreState {
+                    limiter: GovernorResourceLimiter::new(
+                        governor,
+                        pool_for_kind(PluginKind::Extractor),
+                        4 * 1024 * 1024,
+                        1024,
+                    ),
+                    budget: CallBudget::new(Duration::from_secs(5), local_cancel),
+                    bridge: Some(bridge),
+                };
+
+                assert_eq!(state.total_len(1), Some(21));
+                assert!(state.is_random_access(1));
+
+                let mut out = Vec::new();
+                while let Some(chunk) = state
+                    .read(1, 64 * 1024)
+                    .expect("host-source read over reused bridge")
+                {
+                    state.send_bridge_with_ack(
+                        BridgeMsg::ArchiveChunk(chunk.clone()),
+                        "test archive sink",
+                    )?;
+                    out.extend_from_slice(&chunk);
+                }
+                let slice_at = state
+                    .read_at(1, 7, 64 * 1024)
+                    .expect("host-source read_at")
+                    .expect("non-empty read_at");
+                assert_eq!(slice_at, b"STREAM_PAYLOAD");
+                assert_eq!(state.read_at(1, 999, 64 * 1024).expect("eof read_at"), None);
+                state.send_bridge_no_ack(BridgeMsg::Skipped {
+                    reason_code: ADS_SKIP_REASON_ENCRYPTED,
+                });
+                Ok(out)
+            },
+            |msg| match msg {
+                BridgeMsg::ArchiveChunk(bytes) => {
+                    archive_chunks.push(bytes);
+                    Some(Ok(()))
+                }
+                BridgeMsg::Skipped { reason_code } => {
+                    skipped_reason = Some(reason_code);
+                    None
+                }
+                _ => None,
+            },
+        )
+        .unwrap_or_else(|_| panic!("bridge session failed"));
+
+        assert_eq!(assembled, b"SECRET_STREAM_PAYLOAD");
+        assert_eq!(
+            archive_chunks,
+            vec![
+                b"SECRET_".to_vec(),
+                b"STREAM_".to_vec(),
+                b"PAYLOAD".to_vec()
+            ]
+        );
+        assert_eq!(skipped_reason, Some(ADS_SKIP_REASON_ENCRYPTED));
+        // 3 streaming reads + 1 EOF read + 1 read_at + 1 EOF read_at = 6 calls, all using the exact same heap buffer!
+        assert_eq!(src.seen_buf_ptrs.len(), 6);
+        let first_ptr = src.seen_buf_ptrs[0];
+        assert!(
+            src.seen_buf_ptrs.iter().all(|&p| p == first_ptr),
+            "expected all 6 reads to reuse 1 read_buf allocation, saw {:?}",
+            src.seen_buf_ptrs
+        );
+    }
+
+    #[test]
+    fn from_bytes_prelink_rejects_unsupported_kind_and_missing_world_exports() {
+        // Minimal valid empty WASM component binary header (`\0asm` + component layer v1 `0d 00 01 00`).
+        const EMPTY_COMPONENT: &[u8] = b"\0asm\x0d\x00\x01\x00";
+        let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+
+        let kind_err = WasmSandbox::from_bytes(
+            "bad.exporter.wasm",
+            PluginKind::Exporter,
+            EMPTY_COMPONENT,
+            Arc::clone(&governor),
+            WasmSandboxConfig::default(),
+        )
+        .expect_err("Exporter kind is incompatible with WasmWit");
+        assert!(matches!(
+            kind_err,
+            PluginError::IncompatibleAbiForKind {
+                kind: PluginKind::Exporter,
+                abi: PluginAbi::WasmWit,
+            }
+        ));
+
+        let bind_err = WasmSandbox::from_bytes(
+            "empty.validator.wasm",
+            PluginKind::Validator,
+            EMPTY_COMPONENT,
+            governor,
+            WasmSandboxConfig::default(),
+        )
+        .expect_err("empty component missing validator exports must fail during InstancePre build");
+        assert!(matches!(bind_err, PluginError::PluginInitFailed { .. }));
     }
 }
