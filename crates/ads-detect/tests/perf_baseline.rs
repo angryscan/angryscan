@@ -1,5 +1,5 @@
 //! Release performance baselines for `ads-detect` and `ads-engine-rust`
-//! (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-04`, `PERF-05`).
+//! (`PERF-01`, `PERF-02`, `PERF-03`, `PERF-04`, `PERF-05`, `PERF-19`).
 //!
 //! Run with:
 //! `cargo test --release -p ads-detect --test perf_baseline -- --ignored --nocapture`
@@ -1151,6 +1151,175 @@ fn perf_05_folded_anchor_searcher_case_insensitive() {
         secs * 1000.0,
         mib / secs,
         stats.allocations,
+        stats.bytes_allocated,
+    );
+}
+
+#[test]
+#[ignore = "release performance baseline (PERF-19): cargo test --release -p ads-detect --test perf_baseline perf_19_multi_pack_context_scorer_120_detectors -- --ignored --nocapture --test-threads=1"]
+fn perf_19_multi_pack_context_scorer_120_detectors() {
+    let _guard = BENCH_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // 120 detectors across 4 packs (~600 unique context keywords total: mix of 2..=4 small
+    // keyword sets and 6..=10 medium keyword sets, ASCII + Cyrillic, positive + negative weights).
+    // Detectors are validator-less and rely on context_weights to cross report_threshold, so
+    // PERF-03 fast-validator prefiltering does not skip score_folded_window.
+    let prefixes = [
+        "ACC", "REF", "DOC", "INV", "ORD", "TKT", "POL", "CLM", "EMP", "VND", "CUS", "PRJ", "CTR",
+        "BIL", "PAY", "TRN", "LED", "AUD", "REG", "LIC",
+    ];
+    let pack_sources = [
+        (PackSourceKind::Builtin, "ads.bench.perf19.pack0", 0usize),
+        (PackSourceKind::External, "ads.bench.perf19.pack1", 30usize),
+        (PackSourceKind::External, "ads.bench.perf19.pack2", 60usize),
+        (PackSourceKind::External, "ads.bench.perf19.pack3", 90usize),
+    ];
+
+    let dicts = InMemoryDictionaryProvider::new();
+    let mut sources = Vec::with_capacity(pack_sources.len());
+    let mut total_keywords = 0usize;
+
+    for &(source_kind, pack_id, base_idx) in &pack_sources {
+        let mut owned_keys = Vec::with_capacity(30);
+        let mut owned_patterns = Vec::with_capacity(30);
+        let mut owned_scorings = Vec::with_capacity(30);
+
+        for local_idx in 0..30usize {
+            let det_idx = base_idx + local_idx;
+            let pfx = prefixes[det_idx % prefixes.len()];
+            let sub = det_idx / prefixes.len();
+            owned_keys.push(format!("corp.ctx.det_{det_idx:03}"));
+            owned_patterns.push(format!(r"{pfx}{sub}-[0-9]{{6}}"));
+
+            let mut scoring = make_scoring(-2.6, 0.75, 0.2, 64, 48);
+            // Half of rules get 3 keywords (Small tier), half get 7 keywords (Packed tier)
+            // => 60 * 3 + 60 * 7 = 600 unique context keywords across the 120 detectors.
+            let kw_count = if det_idx % 2 == 0 { 3 } else { 7 };
+            for kw_slot in 0..kw_count {
+                let kw = if kw_slot == 0 {
+                    format!("ctxkw_{det_idx:03}_primary")
+                } else if kw_slot == 1 {
+                    format!("реквизит_{det_idx:03}")
+                } else if kw_slot == kw_count - 1 {
+                    format!("mock_{det_idx:03}")
+                } else {
+                    format!(" domain_{det_idx:03}_tag{kw_slot}")
+                        .trim()
+                        .to_owned()
+                };
+                let weight = if kw_slot == kw_count - 1 && kw_count > 3 {
+                    -2.5
+                } else {
+                    4.2
+                };
+                scoring.context_weights.insert(kw, weight);
+            }
+            // Also share a few ambient keywords on disjoint detectors so the old plan-wide AC
+            // experiences realistic cross-detector keyword hits in surrounding log prose.
+            if det_idx >= 110 {
+                for ambient in [
+                    "service",
+                    "gateway",
+                    "account",
+                    "billing",
+                    "клиент",
+                    "статус",
+                    "обработка",
+                    "регион",
+                ] {
+                    scoring.context_weights.insert(ambient.to_owned(), 1.5);
+                }
+            }
+            total_keywords += scoring.context_weights.len();
+            owned_scorings.push(scoring);
+        }
+
+        let det_specs: Vec<DetSpec<'_>> = (0..30usize)
+            .map(|i| DetSpec {
+                key: &owned_keys[i],
+                category: "custom",
+                jurisdiction: "global",
+                pattern: &owned_patterns[i],
+                boundary: BoundaryRule::symmetric(BoundarySpec::WordAscii),
+                normalizer: Normalizer::Raw,
+                validators: Vec::new(),
+                recognizer: RecognizerSpec::Regex,
+                scoring: owned_scorings[i].clone(),
+            })
+            .collect();
+
+        let pack = build_pack(pack_id, &det_specs, &dicts);
+        sources.push((source_kind, pack));
+    }
+
+    let compile_started = Instant::now();
+    let plan = DetectionPlan::from_sources(sources, &BTreeSet::new())
+        .expect("compile 120-detector multi-pack plan");
+    let compile_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(plan.detector_count(), 120);
+
+    let min_budget = ScratchBudget::new(ADS_SCRATCH_MIN_BYTES).expect("4096 B min budget");
+    let _min_scratch =
+        DetectionScratch::new(&plan, min_budget).expect("4096 B scratch on 120-detector plan");
+
+    let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).expect("scratch");
+
+    // Build a deterministic ~2 MiB block packed with validator-less candidates for rules 0..100
+    // surrounded by ambient RU/EN prose (which triggers cross-rule keywords from rules 110..120),
+    // with ~4% positive context-matched hits.
+    let mut block = String::with_capacity(2 * 1024 * 1024 + 4096);
+    let mut line_idx = 0usize;
+    while block.len() < 2 * 1024 * 1024 {
+        let det_a = (line_idx * 3) % 100;
+        let det_b = (line_idx * 3 + 1) % 100;
+        let pfx_a = prefixes[det_a % prefixes.len()];
+        let sub_a = det_a / prefixes.len();
+        let pfx_b = prefixes[det_b % prefixes.len()];
+        let sub_b = det_b / prefixes.len();
+        let num = 100_000 + (line_idx % 900_000);
+
+        if line_idx % 25 == 24 {
+            let _ = writeln!(
+                block,
+                "service gateway статус регион {line_idx}: реквизит_{det_a:03} {pfx_a}{sub_a}-{num:06} обработка клиент ctxkw_{det_b:03}_primary {pfx_b}{sub_b}-{num:06}"
+            );
+        } else {
+            let _ = writeln!(
+                block,
+                "service gateway billing account {line_idx}: клиент статус обработка регион ref={pfx_a}{sub_a}-{num:06} corr={pfx_b}{sub_b}-{num:06}"
+            );
+        }
+        line_idx += 1;
+    }
+
+    let warm = scan_text_with_profile(&plan, &mut scratch, &block, ScanProfile::Balanced, None)
+        .expect("warmup");
+    assert!(warm.findings.len() > 500);
+
+    let iterations = 16usize;
+    let total_bytes = block.len() * iterations;
+    let mut total_findings = 0usize;
+
+    let alloc_region = Region::new(GLOBAL);
+    let started = Instant::now();
+    for _ in 0..iterations {
+        let out = scan_text_with_profile(&plan, &mut scratch, &block, ScanProfile::Balanced, None)
+            .expect("scan_text");
+        total_findings += out.findings.len();
+    }
+    let elapsed = started.elapsed();
+    let stats = alloc_region.change();
+    assert_eq!(total_findings, 20_640);
+
+    let secs = elapsed.as_secs_f64();
+    let mib = total_bytes as f64 / (1024.0 * 1024.0);
+    let mib_per_sec = mib / secs;
+
+    eprintln!(
+        "[PERF-19] multi_pack_context_scorer_120_detectors: detectors=120, keywords={total_keywords}, compile_ms={compile_ms:.2}, total_mib={mib:.2}, wall_ms={:.2}, mib_per_sec={mib_per_sec:.2}, findings={total_findings}, heap_allocs={}, heap_reallocs={}, heap_bytes={}",
+        secs * 1000.0,
+        stats.allocations,
+        stats.reallocations,
         stats.bytes_allocated,
     );
 }
