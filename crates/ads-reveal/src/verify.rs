@@ -1,14 +1,16 @@
 //! Live 4-step span+boundary verification and streaming truncated-locator matcher.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 pub use ads_engine_rust::UserSigBoundary;
 use ads_engine_rust::{
-    EngineProgram, EngineScratch, RuleInput, ScanWindowContext, UserDictionaryInput,
-    UserSignatureInput, align_utf8_left, eq_folded_ascii_cyrillic, fold_ascii_cyrillic_str,
+    DEFAULT_SCRATCH_MAX_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext,
+    UserDictionaryInput, UserSignatureInput, align_utf8_left, eq_folded_ascii_cyrillic,
+    fold_ascii_cyrillic_str,
 };
 use ads_mask::MaskConfig;
 use ads_pack::{Detector, Pack, RecognizerSpec, ResolvedCatalog, ScoringConfig};
@@ -429,28 +431,52 @@ impl DetectorCatalog for InMemoryDetectorCatalog {
     }
 }
 
+/// Resolved rule entry looked up from a [`DetectorCatalog`] for live span verification and
+/// candidate search.
 #[derive(Clone, Copy)]
-pub(crate) enum ResolvedCatalogRule<'a> {
+pub enum ResolvedCatalogRule<'a> {
+    /// Compiled pack [`Detector`] paired with its optional [`DictionaryProvider`].
     Detector {
+        /// Pack detector definition.
         detector: &'a Detector,
+        /// Optional dictionary provider bound to the detector's pack.
         dictionaries: Option<&'a dyn DictionaryProvider>,
     },
+    /// User-defined literal signature rule.
     UserSignature(&'a UserSignatureSpec),
+    /// User-defined linear regular expression rule.
     UserRegex(&'a UserRegexSpec),
+    /// User-defined literal dictionary rule.
     UserDictionary(&'a UserDictionarySpec),
 }
 
-impl ResolvedCatalogRule<'_> {
+impl fmt::Debug for ResolvedCatalogRule<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Detector { detector, .. } => f
+                .debug_struct("ResolvedCatalogRule::Detector")
+                .field("key", &detector.key)
+                .finish_non_exhaustive(),
+            Self::UserSignature(sig) => f.debug_tuple("UserSignature").field(&sig.key).finish(),
+            Self::UserRegex(regex) => f.debug_tuple("UserRegex").field(&regex.key).finish(),
+            Self::UserDictionary(dict) => f.debug_tuple("UserDictionary").field(&dict.key).finish(),
+        }
+    }
+}
+
+impl<'a> ResolvedCatalogRule<'a> {
+    /// Returns `true` when this rule requires `pcre2` and cannot be verified by the linear L0 engine.
     #[must_use]
-    pub(crate) const fn is_pcre2(&self) -> bool {
+    pub const fn is_pcre2(&self) -> bool {
         match self {
             Self::Detector { detector, .. } => detector.pattern.is_pcre2(),
             Self::UserSignature(_) | Self::UserRegex(_) | Self::UserDictionary(_) => false,
         }
     }
 
+    /// Returns the rule's default [`MaskConfig`].
     #[must_use]
-    pub(crate) const fn mask_default(&self) -> MaskConfig {
+    pub const fn mask_default(&self) -> MaskConfig {
         match self {
             Self::Detector { detector, .. } => detector.mask_default,
             Self::UserSignature(sig) => sig.mask_default,
@@ -459,8 +485,9 @@ impl ResolvedCatalogRule<'_> {
         }
     }
 
+    /// Returns the canonical detector/rule key string.
     #[must_use]
-    pub(crate) fn detector_key(&self) -> &str {
+    pub fn detector_key(&self) -> &'a str {
         match self {
             Self::Detector { detector, .. } => detector.key.as_str(),
             Self::UserSignature(sig) => sig.key.as_str(),
@@ -468,9 +495,46 @@ impl ResolvedCatalogRule<'_> {
             Self::UserDictionary(dict) => dict.key.as_str(),
         }
     }
+
+    /// Returns the maximum UTF-8 byte length of a single match for this rule (`0` if `pcre2`).
+    #[must_use]
+    pub fn max_match_bytes(&self) -> usize {
+        match self {
+            Self::Detector { detector, .. } => detector
+                .pattern
+                .as_linear()
+                .map_or(0, LinearPattern::max_match_bytes),
+            Self::UserSignature(sig) => {
+                if sig.case_insensitive {
+                    sig.literal
+                        .len()
+                        .max(sig.literal.to_lowercase().len())
+                        .max(sig.literal.len().saturating_mul(2))
+                } else {
+                    sig.literal.len()
+                }
+            }
+            Self::UserRegex(regex) => regex.pattern.max_match_bytes(),
+            Self::UserDictionary(dict) => dict.max_entry_bytes(),
+        }
+    }
+
+    /// Returns the effective maximum UTF-8 span byte length, substituting
+    /// [`EXTERNAL_ANALYZER_MAX_SPAN_BYTES`] when `is_external_analyzer` is `true`.
+    #[must_use]
+    pub fn effective_max_match_bytes(&self, is_external_analyzer: bool) -> usize {
+        if is_external_analyzer {
+            EXTERNAL_ANALYZER_MAX_SPAN_BYTES
+        } else {
+            self.max_match_bytes()
+        }
+    }
 }
 
-pub(crate) fn lookup_catalog_rule<'a>(
+/// Looks up `detector_key` across detectors, user signatures, user regexes, and user dictionaries
+/// in `catalog`.
+#[must_use]
+pub fn lookup_catalog_rule<'a>(
     catalog: &'a dyn DetectorCatalog,
     detector_key: &str,
 ) -> Option<ResolvedCatalogRule<'a>> {
@@ -1217,6 +1281,323 @@ pub(crate) fn verify_live_rule_span(
         master_key,
         expected_value_hmac,
     )
+}
+
+/// Verifies a candidate UTF-8 byte `span` inside `text` against `rule`, live boundaries,
+/// validators, and `expected_value_hmac`.
+///
+/// `at_text_start` and `at_text_end` indicate whether the edges of `text` correspond to true
+/// start/end boundaries of the enclosing document or logical stream.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_rule_utf8_span_window(
+    text: &str,
+    span: Range<usize>,
+    at_text_start: bool,
+    at_text_end: bool,
+    rule: ResolvedCatalogRule<'_>,
+    is_external_analyzer: bool,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<SpanVerifyStatus, UnsupportedDetectorError> {
+    let invalid_status = if is_external_analyzer {
+        SpanVerifyStatus::Unverifiable
+    } else {
+        SpanVerifyStatus::NotAMatch
+    };
+    if span.start > span.end
+        || span.end > text.len()
+        || !text.is_char_boundary(span.start)
+        || !text.is_char_boundary(span.end)
+    {
+        return Ok(invalid_status);
+    }
+    let window = ByteWindowSlice {
+        bytes: text.as_bytes(),
+        span,
+        at_file_start: at_text_start,
+        at_file_end: at_text_end,
+    };
+    verify_live_rule_span_window(
+        &window,
+        rule,
+        is_external_analyzer,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+}
+
+/// Error returned when compiling or searching a [`ResolvedCatalogRule`] over in-memory UTF-8 text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleSearchError {
+    /// The rule requires `pcre2` and cannot be executed by the linear L0 engine.
+    UnsupportedDetector,
+    /// Engine compilation or scratch allocation failed.
+    Engine(String),
+}
+
+/// Candidate UTF-8 byte span yielded by [`CompiledRuleMatcher::scan_candidates`] paired with the
+/// matching input rule indices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleCandidate<'a> {
+    /// Candidate UTF-8 byte range inside the scanned text.
+    pub span: Range<usize>,
+    /// Indices into the `rules` slice passed to [`CompiledRuleMatcher::compile`].
+    pub target_slots: &'a [usize],
+}
+
+/// Pre-compiled multi-rule linear text matcher mapping candidate spans back to input rule indices.
+pub struct CompiledRuleMatcher {
+    program: EngineProgram,
+    scratch: EngineScratch,
+    rule_to_target_slots: Vec<Vec<usize>>,
+}
+
+impl fmt::Debug for CompiledRuleMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledRuleMatcher")
+            .field("compiled_rule_count", &self.rule_to_target_slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompiledRuleMatcher {
+    /// Compiles one or more [`ResolvedCatalogRule`] entries (deduplicating identical keys) into a
+    /// reusable matcher with pre-allocated scratch memory.
+    #[allow(clippy::too_many_lines)]
+    pub fn compile(rules: &[ResolvedCatalogRule<'_>]) -> Result<Self, RuleSearchError> {
+        let mut det_slots: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut det_entries: Vec<DetectorSlot<'_>> = Vec::new();
+        let mut regex_slots: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut regex_entries: Vec<(&UserRegexSpec, Vec<usize>)> = Vec::new();
+        let mut sig_slots: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut sig_entries: Vec<(&UserSignatureSpec, Vec<usize>)> = Vec::new();
+        let mut dict_slots: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut dict_entries: Vec<(&UserDictionarySpec, Vec<usize>)> = Vec::new();
+
+        for (slot_idx, &rule) in rules.iter().enumerate() {
+            match rule {
+                ResolvedCatalogRule::Detector {
+                    detector,
+                    dictionaries,
+                } => {
+                    if detector.pattern.is_pcre2() {
+                        return Err(RuleSearchError::UnsupportedDetector);
+                    }
+                    push_slot_target(
+                        &mut det_slots,
+                        &mut det_entries,
+                        detector.key.as_str(),
+                        (detector, dictionaries),
+                        slot_idx,
+                    );
+                }
+                ResolvedCatalogRule::UserRegex(regex) => {
+                    push_slot_target(
+                        &mut regex_slots,
+                        &mut regex_entries,
+                        regex.key.as_str(),
+                        regex,
+                        slot_idx,
+                    );
+                }
+                ResolvedCatalogRule::UserSignature(sig) => {
+                    push_slot_target(
+                        &mut sig_slots,
+                        &mut sig_entries,
+                        sig.key.as_str(),
+                        sig,
+                        slot_idx,
+                    );
+                }
+                ResolvedCatalogRule::UserDictionary(dict) => {
+                    push_slot_target(
+                        &mut dict_slots,
+                        &mut dict_entries,
+                        dict.key.as_str(),
+                        dict,
+                        slot_idx,
+                    );
+                }
+            }
+        }
+
+        let empty_dicts = InMemoryDictionaryProvider::new();
+        let synthetic_regex_detectors: Vec<Detector> = regex_entries
+            .iter()
+            .map(|&(regex, _)| regex.to_synthetic_detector())
+            .collect();
+        let mut rule_inputs: Vec<RuleInput<'_>> =
+            Vec::with_capacity(det_entries.len() + synthetic_regex_detectors.len());
+        for &((detector, dictionaries), _) in &det_entries {
+            rule_inputs.push(RuleInput {
+                detector,
+                dictionaries: dictionaries.unwrap_or(&empty_dicts),
+            });
+        }
+        for detector in &synthetic_regex_detectors {
+            rule_inputs.push(RuleInput {
+                detector,
+                dictionaries: &empty_dicts,
+            });
+        }
+        let sig_inputs: Vec<UserSignatureInput<'_>> = sig_entries
+            .iter()
+            .map(|&(sig, _)| UserSignatureInput {
+                literal: &sig.literal,
+                boundary_mode: sig.boundary_mode,
+                case_insensitive: sig.case_insensitive,
+            })
+            .collect();
+        let dict_inputs: Vec<UserDictionaryInput<'_>> = dict_entries
+            .iter()
+            .map(|&(dict, _)| UserDictionaryInput {
+                entries: dict.entries(),
+                boundary_mode: dict.boundary_mode,
+                case_insensitive: dict.case_insensitive,
+            })
+            .collect();
+
+        let mut rule_to_target_slots = Vec::with_capacity(
+            det_entries.len() + regex_entries.len() + sig_entries.len() + dict_entries.len(),
+        );
+        for (_, slots) in det_entries {
+            rule_to_target_slots.push(slots);
+        }
+        for (_, slots) in regex_entries {
+            rule_to_target_slots.push(slots);
+        }
+        for (_, slots) in sig_entries {
+            rule_to_target_slots.push(slots);
+        }
+        for (_, slots) in dict_entries {
+            rule_to_target_slots.push(slots);
+        }
+
+        let program =
+            EngineProgram::compile_with_dictionaries(&rule_inputs, &sig_inputs, &dict_inputs)
+                .map_err(|e| RuleSearchError::Engine(e.to_string()))?;
+        let scratch = EngineScratch::new(&program, DEFAULT_SCRATCH_MAX_BYTES)
+            .map_err(|e| RuleSearchError::Engine(e.to_string()))?;
+
+        Ok(Self {
+            program,
+            scratch,
+            rule_to_target_slots,
+        })
+    }
+
+    /// Scans `text` as a complete logical unit (`is_bof = true, is_eof = true`) and yields each
+    /// candidate UTF-8 byte range paired with the matching input rule indices.
+    pub fn scan_candidates(
+        &mut self,
+        text: &str,
+        is_cell: bool,
+    ) -> Result<Vec<RuleCandidate<'_>>, String> {
+        if text.is_empty() || self.rule_to_target_slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ctx = ScanWindowContext {
+            text,
+            core_range: 0..text.len(),
+            is_bof: true,
+            is_eof: true,
+            is_cell,
+        };
+        let candidates = self
+            .program
+            .scan_window(&mut self.scratch, &ctx)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(candidates.len());
+        for &cand in candidates {
+            if let Some(slots) = self.rule_to_target_slots.get(cand.rule_index) {
+                out.push(RuleCandidate {
+                    span: cand.start..cand.end,
+                    target_slots: slots.as_slice(),
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Searches `text` for candidate matches of `rule` and runs 4-step live verification on each
+/// candidate, returning the highest-priority `(span, matched_value, status)`.
+pub fn search_and_verify_rule_in_text(
+    text: &str,
+    is_cell: bool,
+    rule: ResolvedCatalogRule<'_>,
+    custom_validator: Option<&dyn CustomValidator>,
+    master_key: &LedgerMasterKey,
+    expected_value_hmac: Hmac256,
+) -> Result<(Range<usize>, Zeroizing<String>, SpanVerifyStatus), RuleSearchError> {
+    if text.is_empty() {
+        return Ok((
+            0..0,
+            Zeroizing::new(String::new()),
+            SpanVerifyStatus::NotAMatch,
+        ));
+    }
+
+    let mut rule_matcher = CompiledRuleMatcher::compile(&[rule])?;
+    let candidates = rule_matcher
+        .scan_candidates(text, is_cell)
+        .map_err(RuleSearchError::Engine)?;
+
+    let mut best_mismatch: Option<(Range<usize>, SpanVerifyStatus)> = None;
+    for cand in candidates {
+        let span = cand.span;
+        let status = verify_rule_utf8_span_window(
+            text,
+            span.clone(),
+            true,
+            true,
+            rule,
+            false,
+            custom_validator,
+            master_key,
+            expected_value_hmac,
+        )
+        .map_err(|_| RuleSearchError::UnsupportedDetector)?;
+        match status {
+            SpanVerifyStatus::Verified | SpanVerifyStatus::UnverifiedPluginError => {
+                let value = Zeroizing::new(String::from(&text[span.clone()]));
+                return Ok((span, value, status));
+            }
+            SpanVerifyStatus::Unverifiable => {
+                best_mismatch = Some((span, status));
+            }
+            SpanVerifyStatus::ValueChanged => {
+                if !matches!(best_mismatch, Some((_, SpanVerifyStatus::Unverifiable))) {
+                    best_mismatch = Some((span, status));
+                }
+            }
+            SpanVerifyStatus::BoundaryBroken => {
+                if !matches!(
+                    best_mismatch,
+                    Some((
+                        _,
+                        SpanVerifyStatus::Unverifiable | SpanVerifyStatus::ValueChanged
+                    ))
+                ) {
+                    best_mismatch = Some((span, status));
+                }
+            }
+            SpanVerifyStatus::NotAMatch => {}
+        }
+    }
+
+    if let Some((span, status)) = best_mismatch {
+        let value = Zeroizing::new(String::from(&text[span.clone()]));
+        Ok((span, value, status))
+    } else {
+        Ok((
+            0..0,
+            Zeroizing::new(String::new()),
+            SpanVerifyStatus::NotAMatch,
+        ))
+    }
 }
 
 pub(crate) fn verify_live_rule_span_window(

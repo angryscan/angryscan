@@ -1,112 +1,38 @@
-//! Shared live 4-step span verification, `EngineProgram` substring search, encoding
-//! resolution, and context-window helpers for format-aware [`LocatorResolver`]s.
+//! Shared live span verification delegation, encoding resolution, and context-window helpers
+//! for format-aware [`ads_reveal::LocatorResolver`]s.
 
 use std::ops::Range;
 
-use ads_engine_rust::{
-    DEFAULT_SCRATCH_MAX_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext,
-    UserDictionaryInput, UserSignatureInput, eq_folded_ascii_cyrillic, fold_ascii_cyrillic_str,
+use ads_reveal::verify::{
+    RuleSearchError, lookup_catalog_rule, search_and_verify_rule_in_text,
+    verify_rule_utf8_span_window,
 };
-use ads_pack::Detector;
-use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_reveal::{
-    DetectorCatalog, EXTERNAL_ANALYZER_MAX_SPAN_BYTES, KeyLookup, LedgerMasterKey,
-    ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta, ResolvedLocatorSpan,
-    SpanVerifyStatus, UserDictionarySpec, UserRegexSpec, UserSigBoundary, UserSignatureSpec,
-    is_external_analyzer_locator, verify_live_span_with_flags,
+    DetectorCatalog, KeyLookup, LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome,
+    ResolvedContextMeta, ResolvedLocatorSpan, SpanVerifyStatus, is_external_analyzer_locator,
 };
-use ads_types::{FindingFlags, Hmac256, NORMALIZER_VERSION_V1};
-use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
+use ads_types::Hmac256;
+use ads_validate::CustomValidator;
 use zeroize::Zeroizing;
 
 use ads_extract::source::{PROBE_HEAD_MAX_BYTES, RandomAccessSource};
 use ads_extract::text::{DetectedSample, TextEncoding, detect_text_encoding};
 
+pub(crate) use ads_reveal::verify::ResolvedCatalogRule as CatalogRule;
+
 pub(crate) const MAX_CONTEXT_RADIUS_CHARS: usize = 65_536;
-
-#[derive(Clone, Copy)]
-pub(crate) enum CatalogRule<'a> {
-    Detector {
-        detector: &'a Detector,
-        dictionaries: Option<&'a dyn DictionaryProvider>,
-    },
-    UserSignature(&'a UserSignatureSpec),
-    UserRegex(&'a UserRegexSpec),
-    UserDictionary(&'a UserDictionarySpec),
-}
-
-impl<'a> CatalogRule<'a> {
-    pub(crate) fn effective_max_match_bytes(self, is_external_analyzer: bool) -> usize {
-        if is_external_analyzer {
-            EXTERNAL_ANALYZER_MAX_SPAN_BYTES
-        } else {
-            self.max_match_bytes()
-        }
-    }
-
-    pub(crate) fn max_match_bytes(self) -> usize {
-        match self {
-            Self::Detector { detector, .. } => detector
-                .pattern
-                .as_linear()
-                .map_or(0, ads_pattern::LinearPattern::max_match_bytes),
-            Self::UserSignature(sig) => {
-                if sig.case_insensitive {
-                    sig.literal
-                        .len()
-                        .max(sig.literal.to_lowercase().len())
-                        .max(sig.literal.len().saturating_mul(2))
-                } else {
-                    sig.literal.len()
-                }
-            }
-            Self::UserRegex(regex) => regex.pattern.max_match_bytes(),
-            Self::UserDictionary(dict) => dict.max_entry_bytes(),
-        }
-    }
-
-    pub(crate) const fn mask_default(self) -> ads_reveal::MaskConfig {
-        match self {
-            Self::Detector { detector, .. } => detector.mask_default,
-            Self::UserSignature(sig) => sig.mask_default,
-            Self::UserRegex(regex) => regex.mask_default,
-            Self::UserDictionary(dict) => dict.mask_default,
-        }
-    }
-
-    pub(crate) fn detector_key(self) -> &'a str {
-        match self {
-            Self::Detector { detector, .. } => detector.key.as_str(),
-            Self::UserSignature(sig) => sig.key.as_str(),
-            Self::UserRegex(regex) => regex.key.as_str(),
-            Self::UserDictionary(dict) => dict.key.as_str(),
-        }
-    }
-}
 
 pub(crate) fn lookup_rule<'a>(
     catalog: &'a dyn DetectorCatalog,
     detector_key: &str,
 ) -> Result<CatalogRule<'a>, Box<ResolveOutcome>> {
-    if let Some((detector, dictionaries)) = catalog.get_detector(detector_key) {
-        if detector.pattern.is_pcre2() {
-            return Err(Box::new(ResolveOutcome::UnsupportedDetector));
-        }
-        return Ok(CatalogRule::Detector {
-            detector,
-            dictionaries,
-        });
+    let Some(rule) = lookup_catalog_rule(catalog, detector_key) else {
+        return Err(Box::new(ResolveOutcome::DetectorNotFound));
+    };
+    if rule.is_pcre2() {
+        return Err(Box::new(ResolveOutcome::UnsupportedDetector));
     }
-    if let Some(sig) = catalog.get_user_signature(detector_key) {
-        return Ok(CatalogRule::UserSignature(sig));
-    }
-    if let Some(regex) = catalog.get_user_regex(detector_key) {
-        return Ok(CatalogRule::UserRegex(regex));
-    }
-    if let Some(dict) = catalog.get_user_dictionary(detector_key) {
-        return Ok(CatalogRule::UserDictionary(dict));
-    }
-    Err(Box::new(ResolveOutcome::DetectorNotFound))
+    Ok(rule)
 }
 
 pub(crate) fn preflight_rule_and_key<'a>(
@@ -121,124 +47,6 @@ pub(crate) fn preflight_rule_and_key<'a>(
     Ok((rule, master_key))
 }
 
-const fn user_sig_boundary_rule(mode: UserSigBoundary) -> BoundaryRule {
-    match mode {
-        UserSigBoundary::Substring => BoundaryRule::new(BoundarySpec::None, BoundarySpec::None),
-        UserSigBoundary::WordPrefix => {
-            BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::None)
-        }
-        UserSigBoundary::WholeWord => {
-            BoundaryRule::new(BoundarySpec::WordUnicode, BoundarySpec::WordUnicode)
-        }
-    }
-}
-
-fn verify_user_signature_span(
-    text: &str,
-    span: Range<usize>,
-    is_at_start: bool,
-    is_at_end: bool,
-    sig: &UserSignatureSpec,
-    master_key: &LedgerMasterKey,
-    expected_value_hmac: Hmac256,
-) -> SpanVerifyStatus {
-    if span.start > span.end
-        || span.end > text.len()
-        || !text.is_char_boundary(span.start)
-        || !text.is_char_boundary(span.end)
-    {
-        return SpanVerifyStatus::NotAMatch;
-    }
-    let span_str = &text[span.start..span.end];
-    if sig.literal.is_empty() {
-        return SpanVerifyStatus::NotAMatch;
-    }
-    let matched = if sig.case_insensitive {
-        let folded = fold_ascii_cyrillic_str(&sig.literal);
-        eq_folded_ascii_cyrillic(span_str.as_bytes(), folded.as_bytes())
-    } else {
-        span_str == sig.literal
-    };
-    if !matched {
-        return SpanVerifyStatus::NotAMatch;
-    }
-
-    let boundary = user_sig_boundary_rule(sig.boundary_mode);
-    let starts_at_bof = is_at_start && span.start == 0;
-    let ends_at_eof = is_at_end && span.end == text.len();
-    if !boundary.check_boundaries(text, span.start, span.end, starts_at_bof, ends_at_eof) {
-        return SpanVerifyStatus::BoundaryBroken;
-    }
-
-    let normalized = sig.normalizer().normalize(span_str);
-    let actual_hmac =
-        master_key.compute_value_hmac(&sig.key, NORMALIZER_VERSION_V1, normalized.as_bytes());
-    if actual_hmac == expected_value_hmac {
-        SpanVerifyStatus::Verified
-    } else {
-        SpanVerifyStatus::ValueChanged
-    }
-}
-
-fn verify_user_regex_span(
-    text: &str,
-    span: Range<usize>,
-    is_at_start: bool,
-    is_at_end: bool,
-    regex: &UserRegexSpec,
-    master_key: &LedgerMasterKey,
-    expected_value_hmac: Hmac256,
-) -> SpanVerifyStatus {
-    if span.start > span.end
-        || span.end > text.len()
-        || !text.is_char_boundary(span.start)
-        || !text.is_char_boundary(span.end)
-    {
-        return SpanVerifyStatus::NotAMatch;
-    }
-    let span_str = &text[span.start..span.end];
-    if !regex.pattern.is_anchored_match(span_str) {
-        return SpanVerifyStatus::NotAMatch;
-    }
-
-    let boundary = user_sig_boundary_rule(regex.boundary_mode);
-    let starts_at_bof = is_at_start && span.start == 0;
-    let ends_at_eof = is_at_end && span.end == text.len();
-    if !boundary.check_boundaries(text, span.start, span.end, starts_at_bof, ends_at_eof) {
-        return SpanVerifyStatus::BoundaryBroken;
-    }
-
-    let normalized = regex.normalizer.normalize(span_str);
-    let actual_hmac =
-        master_key.compute_value_hmac(&regex.key, NORMALIZER_VERSION_V1, normalized.as_bytes());
-    if actual_hmac == expected_value_hmac {
-        SpanVerifyStatus::Verified
-    } else {
-        SpanVerifyStatus::ValueChanged
-    }
-}
-
-fn verify_user_dictionary_span(
-    text: &str,
-    span: Range<usize>,
-    is_at_start: bool,
-    is_at_end: bool,
-    dict: &UserDictionarySpec,
-    master_key: &LedgerMasterKey,
-    expected_value_hmac: Hmac256,
-) -> SpanVerifyStatus {
-    let starts_at_bof = is_at_start && span.start == 0;
-    let ends_at_eof = is_at_end && span.end == text.len();
-    dict.verify_span_in_text(
-        text,
-        span,
-        starts_at_bof,
-        ends_at_eof,
-        master_key,
-        expected_value_hmac,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_utf8_span_window(
     text: &str,
@@ -251,144 +59,20 @@ pub(crate) fn verify_utf8_span_window(
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<SpanVerifyStatus, Box<ResolveOutcome>> {
-    let invalid_status = if is_external_analyzer {
-        SpanVerifyStatus::Unverifiable
-    } else {
-        SpanVerifyStatus::NotAMatch
-    };
-    if span.start > span.end
-        || span.end > text.len()
-        || !text.is_char_boundary(span.start)
-        || !text.is_char_boundary(span.end)
-    {
-        return Ok(invalid_status);
-    }
-
-    let flags = if is_external_analyzer {
-        FindingFlags::EXTERNAL_ANALYZER
-    } else {
-        FindingFlags::EMPTY
-    };
-
-    match rule {
-        CatalogRule::Detector {
-            detector,
-            dictionaries,
-        } => {
-            if (is_at_start || span.start > 0) && (is_at_end || span.end < text.len()) {
-                verify_live_span_with_flags(
-                    text.as_bytes(),
-                    span,
-                    detector,
-                    flags,
-                    dictionaries,
-                    custom_validator,
-                    master_key,
-                    expected_value_hmac,
-                )
-                .map_err(|_| Box::new(ResolveOutcome::UnsupportedDetector))
-            } else {
-                let mut adjusted = Zeroizing::new(String::with_capacity(text.len() + 2));
-                let mut shift = 0usize;
-                if !is_at_start && span.start == 0 {
-                    adjusted.push(' ');
-                    shift = 1;
-                }
-                adjusted.push_str(text);
-                if !is_at_end && span.end == text.len() {
-                    adjusted.push(' ');
-                }
-                verify_live_span_with_flags(
-                    adjusted.as_bytes(),
-                    (span.start + shift)..(span.end + shift),
-                    detector,
-                    flags,
-                    dictionaries,
-                    custom_validator,
-                    master_key,
-                    expected_value_hmac,
-                )
-                .map_err(|_| Box::new(ResolveOutcome::UnsupportedDetector))
-            }
-        }
-        CatalogRule::UserSignature(sig) => Ok(verify_user_signature_span(
-            text,
-            span,
-            is_at_start,
-            is_at_end,
-            sig,
-            master_key,
-            expected_value_hmac,
-        )),
-        CatalogRule::UserRegex(regex) => Ok(verify_user_regex_span(
-            text,
-            span,
-            is_at_start,
-            is_at_end,
-            regex,
-            master_key,
-            expected_value_hmac,
-        )),
-        CatalogRule::UserDictionary(dict) => Ok(verify_user_dictionary_span(
-            text,
-            span,
-            is_at_start,
-            is_at_end,
-            dict,
-            master_key,
-            expected_value_hmac,
-        )),
-    }
+    verify_rule_utf8_span_window(
+        text,
+        span,
+        is_at_start,
+        is_at_end,
+        rule,
+        is_external_analyzer,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+    .map_err(|_| Box::new(ResolveOutcome::UnsupportedDetector))
 }
 
-fn compile_catalog_rule_program(
-    rule: CatalogRule<'_>,
-) -> Result<EngineProgram, Box<ResolveOutcome>> {
-    let empty_dicts = InMemoryDictionaryProvider::new();
-    let synthetic_det = match rule {
-        CatalogRule::UserRegex(regex) => Some(regex.to_synthetic_detector()),
-        _ => None,
-    };
-    match rule {
-        CatalogRule::Detector {
-            detector,
-            dictionaries,
-        } => EngineProgram::compile(
-            &[RuleInput {
-                detector,
-                dictionaries: dictionaries.unwrap_or(&empty_dicts),
-            }],
-            &[],
-        ),
-        CatalogRule::UserSignature(sig) => EngineProgram::compile(
-            &[],
-            &[UserSignatureInput {
-                literal: &sig.literal,
-                boundary_mode: sig.boundary_mode,
-                case_insensitive: sig.case_insensitive,
-            }],
-        ),
-        CatalogRule::UserRegex(_) => EngineProgram::compile(
-            &[RuleInput {
-                detector: synthetic_det.as_ref().expect("synthetic detector built"),
-                dictionaries: &empty_dicts,
-            }],
-            &[],
-        ),
-        CatalogRule::UserDictionary(dict) => EngineProgram::compile_with_dictionaries(
-            &[],
-            &[],
-            &[UserDictionaryInput {
-                entries: dict.entries(),
-                boundary_mode: dict.boundary_mode,
-                case_insensitive: dict.case_insensitive,
-            }],
-        ),
-    }
-    .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn search_and_verify_in_text(
     text: &str,
     is_cell: bool,
@@ -397,81 +81,18 @@ pub(crate) fn search_and_verify_in_text(
     master_key: &LedgerMasterKey,
     expected_value_hmac: Hmac256,
 ) -> Result<(Range<usize>, Zeroizing<String>, SpanVerifyStatus), Box<ResolveOutcome>> {
-    if text.is_empty() {
-        return Ok((
-            0..0,
-            Zeroizing::new(String::new()),
-            SpanVerifyStatus::NotAMatch,
-        ));
-    }
-
-    let program = compile_catalog_rule_program(rule)?;
-
-    let mut scratch = EngineScratch::new(&program, DEFAULT_SCRATCH_MAX_BYTES)
-        .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))?;
-    let ctx = ScanWindowContext {
+    search_and_verify_rule_in_text(
         text,
-        core_range: 0..text.len(),
-        is_bof: true,
-        is_eof: true,
         is_cell,
-    };
-    let candidates = program
-        .scan_window(&mut scratch, &ctx)
-        .map_err(|e| Box::new(ResolveOutcome::IoError(e.to_string())))?;
-
-    let mut best_mismatch: Option<(Range<usize>, SpanVerifyStatus)> = None;
-    for &cand in candidates {
-        let span = cand.start..cand.end;
-        let status = verify_utf8_span_window(
-            text,
-            span.clone(),
-            true,
-            true,
-            rule,
-            false,
-            custom_validator,
-            master_key,
-            expected_value_hmac,
-        )?;
-        match status {
-            SpanVerifyStatus::Verified | SpanVerifyStatus::UnverifiedPluginError => {
-                let matched = Zeroizing::new(String::from(&text[span.clone()]));
-                return Ok((span, matched, status));
-            }
-            SpanVerifyStatus::Unverifiable => {
-                best_mismatch = Some((span, status));
-            }
-            SpanVerifyStatus::ValueChanged => {
-                if !matches!(best_mismatch, Some((_, SpanVerifyStatus::Unverifiable))) {
-                    best_mismatch = Some((span, status));
-                }
-            }
-            SpanVerifyStatus::BoundaryBroken => {
-                if !matches!(
-                    best_mismatch,
-                    Some((
-                        _,
-                        SpanVerifyStatus::Unverifiable | SpanVerifyStatus::ValueChanged
-                    ))
-                ) {
-                    best_mismatch = Some((span, status));
-                }
-            }
-            SpanVerifyStatus::NotAMatch => {}
-        }
-    }
-
-    if let Some((span, status)) = best_mismatch {
-        let matched = Zeroizing::new(String::from(&text[span.clone()]));
-        Ok((span, matched, status))
-    } else {
-        Ok((
-            0..0,
-            Zeroizing::new(String::new()),
-            SpanVerifyStatus::NotAMatch,
-        ))
-    }
+        rule,
+        custom_validator,
+        master_key,
+        expected_value_hmac,
+    )
+    .map_err(|err| match err {
+        RuleSearchError::UnsupportedDetector => Box::new(ResolveOutcome::UnsupportedDetector),
+        RuleSearchError::Engine(msg) => Box::new(ResolveOutcome::IoError(msg)),
+    })
 }
 
 pub(crate) fn resolve_text_from_cell_or_node(

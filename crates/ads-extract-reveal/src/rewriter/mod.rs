@@ -7,23 +7,17 @@ pub mod docx;
 mod ooxml_util;
 pub mod xlsx;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use ads_engine_rust::{
-    DEFAULT_SCRATCH_MAX_BYTES, EngineProgram, EngineScratch, RuleInput, ScanWindowContext,
-    UserDictionaryInput, UserSignatureInput,
-};
 use ads_mem::{MemoryGovernor, MemoryProfile};
-use ads_pack::Detector;
+use ads_reveal::verify::{CompiledRuleMatcher, RuleSearchError};
 use ads_reveal::{
     DetectorCatalog, FormatRewriter, KeyLookup, LedgerMasterKey, MaskConfig, MaskDispatcher,
-    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, UserDictionarySpec, UserRegexSpec,
-    UserSignatureSpec, apply_mask_for_detector,
+    MaskItem, MaskOptions, MaskOutcome, SpanVerifyStatus, apply_mask_for_detector,
 };
 use ads_types::{FindingFlags, Hmac256};
-use ads_validate::{CustomValidator, DictionaryProvider, InMemoryDictionaryProvider};
+use ads_validate::CustomValidator;
 use zeroize::Zeroizing;
 
 use crate::resolver::{CatalogRule, lookup_rule, verify_utf8_span_window};
@@ -262,145 +256,20 @@ pub(crate) struct VerifiedTextMatch {
     pub(crate) target_index: usize,
 }
 
-struct CompiledTextMatcher<'a> {
-    program: EngineProgram,
-    rule_to_target_slots: Vec<Vec<usize>>,
-    _phantom: std::marker::PhantomData<&'a ()>,
-}
-
-#[allow(clippy::too_many_lines)]
-fn compile_text_matcher<'a>(
-    targets: &[&PreparedTarget<'a>],
-) -> RewriteResult<CompiledTextMatcher<'a>> {
-    let mut det_slots: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut det_entries: Vec<(&Detector, Option<&dyn DictionaryProvider>, Vec<usize>)> = Vec::new();
-    let mut regex_slots: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut regex_entries: Vec<(&UserRegexSpec, Vec<usize>)> = Vec::new();
-    let mut sig_slots: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut sig_entries: Vec<(&UserSignatureSpec, Vec<usize>)> = Vec::new();
-    let mut dict_slots: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut dict_entries: Vec<(&UserDictionarySpec, Vec<usize>)> = Vec::new();
-
-    for (slot_idx, target) in targets.iter().enumerate() {
-        match target.rule {
-            CatalogRule::Detector {
-                detector,
-                dictionaries,
-            } => {
-                if let Some(&idx) = det_slots.get(detector.key.as_str()) {
-                    det_entries[idx].2.push(slot_idx);
-                } else {
-                    let idx = det_entries.len();
-                    det_slots.insert(detector.key.as_str(), idx);
-                    det_entries.push((detector, dictionaries, vec![slot_idx]));
-                }
-            }
-            CatalogRule::UserRegex(regex) => {
-                if let Some(&idx) = regex_slots.get(regex.key.as_str()) {
-                    regex_entries[idx].1.push(slot_idx);
-                } else {
-                    let idx = regex_entries.len();
-                    regex_slots.insert(regex.key.as_str(), idx);
-                    regex_entries.push((regex, vec![slot_idx]));
-                }
-            }
-            CatalogRule::UserSignature(sig) => {
-                if let Some(&idx) = sig_slots.get(sig.key.as_str()) {
-                    sig_entries[idx].1.push(slot_idx);
-                } else {
-                    let idx = sig_entries.len();
-                    sig_slots.insert(sig.key.as_str(), idx);
-                    sig_entries.push((sig, vec![slot_idx]));
-                }
-            }
-            CatalogRule::UserDictionary(dict) => {
-                if let Some(&idx) = dict_slots.get(dict.key.as_str()) {
-                    dict_entries[idx].1.push(slot_idx);
-                } else {
-                    let idx = dict_entries.len();
-                    dict_slots.insert(dict.key.as_str(), idx);
-                    dict_entries.push((dict, vec![slot_idx]));
-                }
-            }
-        }
-    }
-
-    let empty_dicts = InMemoryDictionaryProvider::new();
-    let synthetic_regex_detectors: Vec<Detector> = regex_entries
-        .iter()
-        .map(|&(regex, _)| regex.to_synthetic_detector())
-        .collect();
-    let mut rule_inputs: Vec<RuleInput<'_>> =
-        Vec::with_capacity(det_entries.len() + synthetic_regex_detectors.len());
-    for &(detector, dictionaries, _) in &det_entries {
-        rule_inputs.push(RuleInput {
-            detector,
-            dictionaries: dictionaries.unwrap_or(&empty_dicts),
-        });
-    }
-    for detector in &synthetic_regex_detectors {
-        rule_inputs.push(RuleInput {
-            detector,
-            dictionaries: &empty_dicts,
-        });
-    }
-    let sig_inputs: Vec<UserSignatureInput<'_>> = sig_entries
-        .iter()
-        .map(|&(sig, _)| UserSignatureInput {
-            literal: &sig.literal,
-            boundary_mode: sig.boundary_mode,
-            case_insensitive: sig.case_insensitive,
-        })
-        .collect();
-    let dict_inputs: Vec<UserDictionaryInput<'_>> = dict_entries
-        .iter()
-        .map(|&(dict, _)| UserDictionaryInput {
-            entries: dict.entries(),
-            boundary_mode: dict.boundary_mode,
-            case_insensitive: dict.case_insensitive,
-        })
-        .collect();
-
-    let mut rule_to_target_slots = Vec::with_capacity(
-        det_entries.len() + regex_entries.len() + sig_entries.len() + dict_entries.len(),
-    );
-    for (_, _, slots) in det_entries {
-        rule_to_target_slots.push(slots);
-    }
-    for (_, slots) in regex_entries {
-        rule_to_target_slots.push(slots);
-    }
-    for (_, slots) in sig_entries {
-        rule_to_target_slots.push(slots);
-    }
-    for (_, slots) in dict_entries {
-        rule_to_target_slots.push(slots);
-    }
-
-    let program = EngineProgram::compile_with_dictionaries(&rule_inputs, &sig_inputs, &dict_inputs)
-        .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
-
-    Ok(CompiledTextMatcher {
-        program,
-        rule_to_target_slots,
-        _phantom: std::marker::PhantomData,
-    })
-}
-
 pub(crate) struct PreparedTextMatcher<'a> {
-    matcher: CompiledTextMatcher<'a>,
-    scratch: EngineScratch,
+    matcher: CompiledRuleMatcher,
     targets: Vec<&'a PreparedTarget<'a>>,
 }
 
 impl<'a> PreparedTextMatcher<'a> {
     pub(crate) fn new(targets: &[&'a PreparedTarget<'a>]) -> RewriteResult<Self> {
-        let matcher = compile_text_matcher(targets)?;
-        let scratch = EngineScratch::new(&matcher.program, DEFAULT_SCRATCH_MAX_BYTES)
-            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+        let rules: Vec<CatalogRule<'a>> = targets.iter().map(|t| t.rule).collect();
+        let matcher = CompiledRuleMatcher::compile(&rules).map_err(|err| match err {
+            RuleSearchError::UnsupportedDetector => Box::new(MaskOutcome::UnsupportedDetector),
+            RuleSearchError::Engine(msg) => Box::new(MaskOutcome::IoError(msg)),
+        })?;
         Ok(Self {
             matcher,
-            scratch,
             targets: targets.to_vec(),
         })
     }
@@ -448,31 +317,20 @@ impl<'a> PreparedTextMatcher<'a> {
             return Ok((Vec::new(), false));
         }
 
-        let ctx = ScanWindowContext {
-            text,
-            core_range: 0..text.len(),
-            is_bof: true,
-            is_eof: true,
-            is_cell,
-        };
         let candidates = self
             .matcher
-            .program
-            .scan_window(&mut self.scratch, &ctx)
-            .map_err(|e| Box::new(MaskOutcome::IoError(e.to_string())))?;
+            .scan_candidates(text, is_cell)
+            .map_err(|msg| Box::new(MaskOutcome::IoError(msg)))?;
 
         let mut found = Vec::new();
         let mut saw_unverified_plugin = false;
 
-        for &cand in candidates {
-            let Some(slots) = self.matcher.rule_to_target_slots.get(cand.rule_index) else {
-                continue;
-            };
-            for &slot_idx in slots {
+        for cand in candidates {
+            for &slot_idx in cand.target_slots {
                 let target = self.targets[slot_idx];
                 match verify_utf8_span_for_mask(
                     text,
-                    cand.start..cand.end,
+                    cand.span.clone(),
                     true,
                     true,
                     target,
@@ -485,8 +343,8 @@ impl<'a> PreparedTextMatcher<'a> {
                             target.detector_key(),
                         );
                         found.push(VerifiedTextMatch {
-                            start: cand.start,
-                            end: cand.end,
+                            start: cand.span.start,
+                            end: cand.span.end,
                             masked_value,
                             target_index: slot_idx,
                         });

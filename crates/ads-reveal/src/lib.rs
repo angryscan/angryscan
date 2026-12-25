@@ -59,10 +59,12 @@ pub use vault::{
     VAULT_MAGIC, validate_secret_key,
 };
 pub use verify::{
-    DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog, EXTERNAL_ANALYZER_MAX_SPAN_BYTES,
-    InMemoryDetectorCatalog, SpanVerifyStatus, UnsupportedDetectorError, UserDictionarySpec,
-    UserRegexSpec, UserSigBoundary, UserSignatureSpec, extract_flat_file_range,
-    extract_leaf_and_byte_range, has_trailing_utf8_span, is_external_analyzer_locator,
-    is_external_analyzer_segments, strip_trailing_utf8_span, trailing_utf8_span, verify_live_span,
-    verify_live_span_with_flags,
+    CompiledRuleMatcher, DEFAULT_STREAMING_CHUNK_BYTES, DetectorCatalog,
+    EXTERNAL_ANALYZER_MAX_SPAN_BYTES, InMemoryDetectorCatalog, ResolvedCatalogRule, RuleCandidate,
+    RuleSearchError, SpanVerifyStatus, UnsupportedDetectorError, UserDictionarySpec, UserRegexSpec,
+    UserSigBoundary, UserSignatureSpec, extract_flat_file_range, extract_leaf_and_byte_range,
+    has_trailing_utf8_span, is_external_analyzer_locator, is_external_analyzer_segments,
+    lookup_catalog_rule, search_and_verify_rule_in_text, strip_trailing_utf8_span,
+    trailing_utf8_span, verify_live_span, verify_live_span_with_flags,
+    verify_rule_utf8_span_window,
 };

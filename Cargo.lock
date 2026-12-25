@@ -241,7 +241,6 @@ name = "ads-extract-reveal"
 version = "0.1.0"
 dependencies = [
  "ads-detect",
- "ads-engine-rust",
  "ads-extract",
  "ads-mask",
  "ads-mem",
