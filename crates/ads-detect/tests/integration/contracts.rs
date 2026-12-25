@@ -2408,3 +2408,11 @@ fn pem_4kib_striped_overlap_matches_unstriped_and_preserves_external_conflict_pa
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn record_field_reexports_ads_types_record_field() {
+    let from_types: ads_types::RecordField<'_> = ads_types::RecordField::new("email", "a@b.test");
+    let from_contracts: ads_detect::contracts::RecordField<'_> = from_types;
+    let from_root: RecordField<'_> = from_contracts;
+    assert_eq!(from_root, from_types);
+}

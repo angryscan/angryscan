@@ -12,6 +12,7 @@ mod rust_backend;
 pub mod scorer;
 mod text;
 
+pub use ads_types::RecordField;
 pub use ads_validate::CustomValidator;
 pub use contracts::{
     AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, BackendDiagnostics,
@@ -20,10 +21,10 @@ pub use contracts::{
     CandidateScratch, CandidateSpan, CompiledUserDictionary, CompiledUserRegex, DenseDfaStatus,
     DetectionPlanDiagnostics, Engine, EngineTier, ExternalSpanSignal, Finding,
     FlushedStreamComponents, MAX_USER_DICTIONARY_ENTRIES, MAX_USER_DICTIONARY_ENTRY_BYTES,
-    PlanOptions, Program, RecordField, RuleEnginePlacement, RustEngineDiagnostics, ScanOutput,
-    ScanProfile, ScanWindowContext, Scratch, StreamFinding, USER_RULE_RAW_LOGIT,
-    UserDictionaryRule, UserRegexRule, UserRuleDiagnostic, UserSigBoundary, UserSignature,
-    WindowScanOutput, WindowSlice,
+    PlanOptions, Program, RuleEnginePlacement, RustEngineDiagnostics, ScanOutput, ScanProfile,
+    ScanWindowContext, Scratch, StreamFinding, USER_RULE_RAW_LOGIT, UserDictionaryRule,
+    UserRegexRule, UserRuleDiagnostic, UserSigBoundary, UserSignature, WindowScanOutput,
+    WindowSlice,
 };
 pub use error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
 pub use plan::{

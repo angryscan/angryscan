@@ -12,6 +12,7 @@ pub use ads_engine_rust::{
 use ads_mask::MaskConfig;
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedDetector};
 use ads_pattern::{BoundaryRule, BoundarySpec, LinearPattern, PatternError};
+pub use ads_types::RecordField;
 use ads_types::{
     DetectorId, FindingFlags, Normalizer, PluginFaultSummary, Severity, StreamOverlapWindow,
 };
@@ -558,15 +559,6 @@ pub struct PlanOptions {
     pub user_regexes: Vec<UserRegexRule>,
     /// Dynamic user dictionaries appended to the plan (1 [`DetectorId`] per dictionary).
     pub user_dictionaries: Vec<UserDictionaryRule>,
-}
-
-/// Named field/column input passed to record-level scanning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecordField<'a> {
-    /// Column or field name (matched case-insensitively against `field_weights` / `field_token_weights`).
-    pub name: &'a str,
-    /// UTF-8 field value to scan.
-    pub value: &'a str,
 }
 
 /// Verified, scored, conflict-resolved detection finding.
