@@ -5,10 +5,9 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use ads_detect::RecordField;
 use ads_mem::{PoolError, QuotaError};
 use ads_sink::{ErrorKind, SinkError, SkipReason, StructuralUnit};
-use ads_types::LocatorSegment;
+use ads_types::{LocatorSegment, RecordField};
 
 use crate::context::ExtractContext;
 use crate::emitter::AttemptEmitter;
@@ -204,7 +203,7 @@ impl ProbeMatch {
 /// Owned named field/value pair emitted inside [`ExtractEvent::RecordBatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedRecordField {
-    /// Column or field name passed to `ads_detect::scan_record`.
+    /// Column or field name passed to record scanning (`scan_record`).
     pub name: String,
     /// UTF-8 field text to scan.
     pub value: String,
@@ -237,7 +236,7 @@ impl OwnedRecordField {
         self
     }
 
-    /// Borrows this field as an [`ads_detect::RecordField`] for `scan_record`.
+    /// Borrows this field as a [`RecordField`] for `scan_record`.
     #[must_use]
     pub fn as_detect_field(&self) -> RecordField<'_> {
         RecordField {

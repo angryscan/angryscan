@@ -28,6 +28,7 @@ pub mod xml;
 pub mod yaml;
 pub mod zip;
 
+pub use ads_types::RecordField;
 pub use archive::{
     BoundedChildSpillWriter, Bzip2Extractor, ContainerQuotaState, GzipExtractor,
     MAX_IN_MEMORY_CHILD_BYTES, QuotaLimitedReader, QuotaTripwire, SpilledTempFileSource,

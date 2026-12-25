@@ -5,14 +5,12 @@
     clippy::struct_excessive_bools
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use ads_detect::{DetectionPlan, Engine, RustEngine, ScratchBudget, scan_text};
 use ads_extract::{
     AttemptEmitter, Bzip2Extractor, CancelToken, ChildStreamData, EscalateReason, ExtractContext,
     ExtractError, ExtractEvent, ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink,
@@ -20,20 +18,11 @@ use ads_extract::{
     OwnedRecordField, ProbeInfo, ProbeMatch, QuotaTripwire, RandomAccessSource, TarExtractor,
     ZipArchive, ZipExtractor, ZstdExtractor,
 };
-use ads_mask::{MaskConfig, MaskStrategy};
 use ads_mem::{
     AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities, PoolKind, QuotaError,
 };
-use ads_pack::{
-    ADSPACK_MAGIC, Pack, PackLoadLimits, RecognizerSpec, ScoringConfig, TrustStore,
-    compute_pack_key_id,
-};
-use ads_pattern::{BoundaryRule, BoundarySpec};
 use ads_sink::{ErrorKind, SkipReason, StructuralUnit};
-use ads_types::{LocatorSegment, Normalizer};
-use ads_validate::{InMemoryDictionaryProvider, ValidatorSpec};
-use ciborium::cbor;
-use ed25519_dalek::{Signer, SigningKey};
+use ads_types::LocatorSegment;
 use flate2::Compression;
 use flate2::write::{DeflateEncoder, GzEncoder};
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
@@ -113,97 +102,69 @@ fn default_governor() -> Arc<MemoryGovernor> {
     governor_with_slots(4, 4 * 1024 * 1024, AntiBombLimits::default())
 }
 
-fn build_email_plan() -> &'static DetectionPlan {
-    static PLAN: OnceLock<DetectionPlan> = OnceLock::new();
-    PLAN.get_or_init(|| {
-        let sk = SigningKey::from_bytes(&[42u8; 32]);
-        let scoring = ScoringConfig {
-            prior: -3.0,
-            report_threshold: 0.5,
-            pattern_llr: 4.5,
-            field_weights: BTreeMap::new(),
-            context_weights: BTreeMap::new(),
-            left_ctx: 0,
-            right_ctx: 0,
-            full_cell_llr: 0.0,
-            field_token_weights: BTreeMap::new(),
-            peer_detector_weights: BTreeMap::new(),
-            high_recall_threshold: None,
-            external_llr_weight: 1.0,
+fn is_word_ascii(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_email_local(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn find_ascii_email_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let Some(rel_at) = bytes[cursor..].iter().position(|&b| b == b'@') else {
+            break;
         };
-        let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
-        let normalizer = Normalizer::Raw;
-        let validators: Vec<ValidatorSpec> = Vec::new();
-        let recognizer = RecognizerSpec::Regex;
-        let mask_val = ciborium::Value::serialized(&MaskConfig {
-            strategy: MaskStrategy::Redact,
-            keep_first: 0,
-            keep_last: 0,
-            mask_char: '*',
-        })
-        .unwrap();
-
-        let det = cbor!({
-            "key" => "pii.email",
-            "version" => "1.0.0",
-            "severity" => "high",
-            "category" => "pii",
-            "jurisdiction" => "global",
-            "pattern" => r"[a-zA-Z0-9._%+-]{2,20}@[a-zA-Z0-9.-]{2,20}\.[a-zA-Z]{2,6}",
-            "capabilities_required" => [],
-            "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
-            "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
-            "normalizer_version" => 1u64,
-            "validators" => ciborium::Value::serialized(&validators).unwrap(),
-            "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
-            "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
-            "mask_default" => mask_val
-        })
-        .unwrap();
-
-        let dicts = InMemoryDictionaryProvider::new();
-        let payload = cbor!({
-            "pack_id" => "ads.test.archive",
-            "pack_version" => "1.0.0",
-            "min_engine_abi" => 1u64,
-            "detectors" => [det],
-            "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
-            "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
-        })
-        .unwrap();
-
-        let mut cbor_bytes = Vec::new();
-        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
-        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
-
-        let vk = sk.verifying_key();
-        let key_id = compute_pack_key_id(vk.as_bytes());
-        let mut header = Vec::with_capacity(64);
-        header.extend_from_slice(ADSPACK_MAGIC);
-        header.extend_from_slice(&64u32.to_le_bytes());
-        header.extend_from_slice(&0u32.to_le_bytes());
-        header.extend_from_slice(&key_id);
-        header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
-        header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
-
-        let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
-        signed_msg.extend_from_slice(&header);
-        signed_msg.extend_from_slice(&compressed);
-        let sig = sk.sign(&signed_msg);
-
-        let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
-        container.extend_from_slice(&header);
-        container.extend_from_slice(&sig.to_bytes());
-        container.extend_from_slice(&compressed);
-
-        let mut trust = TrustStore::empty();
-        trust.add_pubkey(vk.as_bytes()).unwrap();
-        let pack =
-            Arc::new(Pack::from_bytes(&container, &trust, &PackLoadLimits::default()).unwrap());
-        RustEngine::new()
-            .compile_pack(pack, &BTreeSet::new())
-            .unwrap()
-    })
+        let at = cursor + rel_at;
+        let mut start = at;
+        while start > cursor && (at - start) < 20 && is_email_local(bytes[start - 1]) {
+            start -= 1;
+        }
+        while start < at && start > 0 && is_word_ascii(bytes[start - 1]) {
+            start += 1;
+        }
+        let local_len = at - start;
+        let mut best_end = None;
+        if (2..=20).contains(&local_len) {
+            let max_dom_end = bytes.len().min(at + 1 + 27);
+            let mut dom_end = at + 1;
+            while dom_end < max_dom_end && is_email_domain(bytes[dom_end]) {
+                dom_end += 1;
+            }
+            let mut end = dom_end;
+            while end > at + 4 {
+                if (end == bytes.len() || !is_word_ascii(bytes[end]))
+                    && let Some(rel_dot) = bytes[at + 1..end].iter().rposition(|&b| b == b'.')
+                {
+                    let dot = at + 1 + rel_dot;
+                    let host_len = dot - (at + 1);
+                    let tld = &bytes[dot + 1..end];
+                    if (2..=20).contains(&host_len)
+                        && (2..=6).contains(&tld.len())
+                        && tld.iter().all(u8::is_ascii_alphabetic)
+                    {
+                        best_end = Some(end);
+                        break;
+                    }
+                }
+                end -= 1;
+            }
+        }
+        if let Some(end) = best_end {
+            spans.push((start, end));
+            cursor = end;
+        } else {
+            cursor = at + 1;
+        }
+    }
+    spans
 }
 
 struct ZipInputEntry<'a> {
@@ -655,22 +616,18 @@ fn encode_bzip2_single_block(input: &[u8]) -> Vec<u8> {
 }
 
 fn scan_chunks_for_emails(chunks: &[CapturedTextChunk]) -> Vec<(String, Vec<LocatorSegment>)> {
-    let plan = build_email_plan();
-    let engine = RustEngine::new();
-    let mut scratch = engine.new_scratch(plan, ScratchBudget::default()).unwrap();
     let mut hits = Vec::new();
     for (text, locators, base_offset, _) in chunks {
-        let out = scan_text(plan, &mut scratch, text, None).unwrap();
-        for f in out.findings {
+        for (start_byte, end_byte) in find_ascii_email_spans(text) {
             let mut segs = locators.clone();
             if let Some(LocatorSegment::FileByteRange { start, .. }) = segs.last_mut() {
                 let abs_base = base_offset.unwrap_or(*start);
                 *segs.last_mut().unwrap() = LocatorSegment::FileByteRange {
-                    start: abs_base + f.start as u64,
-                    end: abs_base + f.end as u64,
+                    start: abs_base + start_byte as u64,
+                    end: abs_base + end_byte as u64,
                 };
             }
-            hits.push((text[f.start..f.end].to_owned(), segs));
+            hits.push((text[start_byte..end_byte].to_owned(), segs));
         }
     }
     hits
