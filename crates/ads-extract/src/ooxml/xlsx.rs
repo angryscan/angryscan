@@ -1383,8 +1383,85 @@ fn normalize_xl_target(raw: &str) -> String {
     }
 }
 
+const MAX_RETAINED_CELL_CAPACITY: usize = 4096;
+const MAX_DENSE_HEADER_COL: usize = 1024;
+const HEADER_STACK_COLS: usize = 32;
+const PARALLEL_BATCH_ROWS: usize = 64;
+const MAX_PARALLEL_RECYCLED_CHUNKS: usize = 32;
+
+#[derive(Default)]
+struct ParallelRowChunk {
+    rows: Vec<Vec<OwnedRecordField>>,
+    len: usize,
+}
+
+impl ParallelRowChunk {
+    fn push_row(&mut self, fields: &[OwnedRecordField]) {
+        if self.len == self.rows.len() {
+            self.rows.push(fields.to_vec());
+        } else {
+            let dst_row = &mut self.rows[self.len];
+            for (dst, src) in dst_row.iter_mut().zip(fields.iter()) {
+                dst.name.clear();
+                dst.name.push_str(&src.name);
+                dst.value.clear();
+                if dst.value.capacity() > MAX_RETAINED_CELL_CAPACITY && src.value.len() <= 1024 {
+                    dst.value.shrink_to(MAX_RETAINED_CELL_CAPACITY);
+                }
+                dst.value.push_str(&src.value);
+                sync_xlsx_locator_segments(&mut dst.locator_segments, &src.locator_segments);
+                dst.offset_map = None;
+            }
+            if dst_row.len() > fields.len() {
+                dst_row.truncate(fields.len());
+            } else if dst_row.len() < fields.len() {
+                dst_row.extend_from_slice(&fields[dst_row.len()..]);
+            }
+        }
+        self.len += 1;
+    }
+}
+
+fn sync_xlsx_locator_segments(dst: &mut Vec<LocatorSegment>, src: &[LocatorSegment]) {
+    if dst.len() == 2
+        && src.len() == 2
+        && let (
+            LocatorSegment::ArchiveEntry { path: dst_path },
+            LocatorSegment::ArchiveEntry { path: src_path },
+        ) = (&mut dst[0], &src[0])
+    {
+        if dst_path != src_path {
+            dst_path.clear();
+            dst_path.push_str(src_path);
+        }
+        if let (
+            LocatorSegment::SpreadsheetCell {
+                sheet: dst_sheet,
+                row: dst_r,
+                col: dst_c,
+            },
+            LocatorSegment::SpreadsheetCell {
+                sheet: src_sheet,
+                row: src_r,
+                col: src_c,
+            },
+        ) = (&mut dst[1], &src[1])
+        {
+            if dst_sheet != src_sheet {
+                dst_sheet.clear();
+                dst_sheet.push_str(src_sheet);
+            }
+            *dst_r = *src_r;
+            *dst_c = *src_c;
+            return;
+        }
+    }
+    dst.clear();
+    dst.extend_from_slice(src);
+}
+
 enum ParallelSheetMsg {
-    Batch(Vec<OwnedRecordField>),
+    BatchChunk(ParallelRowChunk),
     SheetDone {
         compressed_size: u64,
         truncated: bool,
@@ -1418,7 +1495,7 @@ fn extract_xlsx_sheets_sequential(
             ctx,
             per_sheet_cap,
             &abort,
-            &mut |batch| emitter.emit(ExtractEvent::RecordBatch { fields: batch }),
+            &mut |fields| emitter.emit_record_batch_slice(fields),
         )?
         else {
             return Err(ExtractError::Cancelled);
@@ -1436,6 +1513,90 @@ fn extract_xlsx_sheets_sequential(
     Ok(any_truncated)
 }
 
+struct ParallelWorkerShared<'a> {
+    archive: &'a ZipArchive,
+    sheets: &'a [SheetTarget],
+    sst: &'a SharedStringTable,
+    quota: &'a ContainerQuotaState,
+    ctx: &'a ExtractContext<'a>,
+    per_sheet_cap: Option<u64>,
+    next_idx: &'a AtomicUsize,
+    abort: &'a AtomicBool,
+    free_chunks: &'a Mutex<Vec<ParallelRowChunk>>,
+}
+
+impl ParallelWorkerShared<'_> {
+    fn take_free_chunk(&self) -> ParallelRowChunk {
+        self.free_chunks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default()
+    }
+
+    fn run_worker(
+        &self,
+        permit: CpuThreadPermit<'_>,
+        tx: &mpsc::SyncSender<Result<ParallelSheetMsg, ExtractError>>,
+    ) {
+        let _permit = permit;
+        let mut pending = ParallelRowChunk::default();
+        loop {
+            if self.abort.load(Ordering::Relaxed) {
+                break;
+            }
+            let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(sheet) = self.sheets.get(idx) else {
+                break;
+            };
+            pending.len = 0;
+            let res = extract_single_xlsx_sheet(
+                self.archive,
+                sheet,
+                self.sst,
+                self.quota,
+                self.ctx,
+                self.per_sheet_cap,
+                self.abort,
+                &mut |fields| {
+                    pending.push_row(fields);
+                    if pending.len >= PARALLEL_BATCH_ROWS {
+                        let full = std::mem::replace(&mut pending, self.take_free_chunk());
+                        tx.send(Ok(ParallelSheetMsg::BatchChunk(full)))
+                            .map_err(|_| ExtractError::Cancelled)?;
+                    }
+                    Ok(())
+                },
+            );
+            match res {
+                Ok(SheetExtractOutcome::Done { truncated }) => {
+                    if pending.len > 0 {
+                        let rem = std::mem::replace(&mut pending, self.take_free_chunk());
+                        if tx.send(Ok(ParallelSheetMsg::BatchChunk(rem))).is_err() {
+                            break;
+                        }
+                    }
+                    if tx
+                        .send(Ok(ParallelSheetMsg::SheetDone {
+                            compressed_size: sheet.compressed_size,
+                            truncated,
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(SheetExtractOutcome::Aborted) => break,
+                Err(err) => {
+                    self.abort.store(true, Ordering::Relaxed);
+                    let _ = tx.send(Err(err));
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_xlsx_sheets_parallel(
     archive: &ZipArchive,
@@ -1451,6 +1612,18 @@ fn extract_xlsx_sheets_parallel(
     let abort = AtomicBool::new(false);
     let total_u64 = u64::try_from(sheets.len()).unwrap_or(u64::MAX);
     let (tx, rx) = mpsc::sync_channel::<Result<ParallelSheetMsg, ExtractError>>(32);
+    let free_chunks: Mutex<Vec<ParallelRowChunk>> = Mutex::new(Vec::new());
+    let shared = ParallelWorkerShared {
+        archive,
+        sheets,
+        sst,
+        quota,
+        ctx,
+        per_sheet_cap,
+        next_idx: &next_idx,
+        abort: &abort,
+        free_chunks: &free_chunks,
+    };
 
     let mut any_truncated = false;
     let mut done_sheets = 0u64;
@@ -1459,62 +1632,28 @@ fn extract_xlsx_sheets_parallel(
     std::thread::scope(|scope| {
         for permit in permits {
             let tx_w = tx.clone();
-            let next_ref = &next_idx;
-            let abort_ref = &abort;
-            scope.spawn(move || {
-                let _permit = permit;
-                loop {
-                    if abort_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(sheet) = sheets.get(idx) else {
-                        break;
-                    };
-                    let res = extract_single_xlsx_sheet(
-                        archive,
-                        sheet,
-                        sst,
-                        quota,
-                        ctx,
-                        per_sheet_cap,
-                        abort_ref,
-                        &mut |batch| {
-                            tx_w.send(Ok(ParallelSheetMsg::Batch(batch)))
-                                .map_err(|_| ExtractError::Cancelled)
-                        },
-                    );
-                    match res {
-                        Ok(SheetExtractOutcome::Done { truncated }) => {
-                            if tx_w
-                                .send(Ok(ParallelSheetMsg::SheetDone {
-                                    compressed_size: sheet.compressed_size,
-                                    truncated,
-                                }))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(SheetExtractOutcome::Aborted) => break,
-                        Err(err) => {
-                            abort_ref.store(true, Ordering::Relaxed);
-                            let _ = tx_w.send(Err(err));
-                            break;
-                        }
-                    }
-                }
-            });
+            let shared_ref = &shared;
+            scope.spawn(move || shared_ref.run_worker(permit, &tx_w));
         }
         drop(tx);
 
         for msg in rx {
             match msg {
-                Ok(ParallelSheetMsg::Batch(fields)) => {
-                    if let Err(err) = emitter.emit(ExtractEvent::RecordBatch { fields }) {
-                        first_err.get_or_insert(err);
-                        abort.store(true, Ordering::Relaxed);
+                Ok(ParallelSheetMsg::BatchChunk(mut chunk)) => {
+                    for row in &chunk.rows[..chunk.len] {
+                        if let Err(err) = emitter.emit_record_batch_slice(row) {
+                            first_err.get_or_insert(err);
+                            abort.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                    if first_err.is_some() {
                         break;
+                    }
+                    chunk.len = 0;
+                    let mut guard = free_chunks.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.len() < MAX_PARALLEL_RECYCLED_CHUNKS {
+                        guard.push(chunk);
                     }
                 }
                 Ok(ParallelSheetMsg::SheetDone {
@@ -1578,7 +1717,7 @@ fn extract_single_xlsx_sheet<F>(
     emit_batch: &mut F,
 ) -> Result<SheetExtractOutcome, ExtractError>
 where
-    F: FnMut(Vec<OwnedRecordField>) -> Result<(), ExtractError>,
+    F: FnMut(&[OwnedRecordField]) -> Result<(), ExtractError>,
 {
     ctx.check_cancelled()?;
     if abort.load(Ordering::Relaxed) {
@@ -1656,15 +1795,158 @@ enum HeaderRowStatus {
     Headerless,
 }
 
+#[derive(Default)]
+struct SheetHeaderTable {
+    dense: Vec<Option<String>>,
+    sparse: HashMap<u32, String>,
+}
+
+impl SheetHeaderTable {
+    fn insert(&mut self, col: u32, val: String) {
+        if let Ok(idx1) = usize::try_from(col)
+            && (1..=MAX_DENSE_HEADER_COL).contains(&idx1)
+        {
+            if self.dense.len() < idx1 {
+                self.dense.resize_with(idx1, || None);
+            }
+            self.dense[idx1 - 1] = Some(val);
+        } else {
+            self.sparse.insert(col, val);
+        }
+    }
+
+    #[inline]
+    fn get(&self, col: u32) -> Option<&str> {
+        if let Ok(idx1) = usize::try_from(col)
+            && (1..=MAX_DENSE_HEADER_COL).contains(&idx1)
+        {
+            self.dense.get(idx1 - 1).and_then(Option::as_deref)
+        } else {
+            self.sparse.get(&col).map(String::as_str)
+        }
+    }
+}
+
+#[derive(Default)]
+struct SheetRowSlotBuffer {
+    slots: Vec<OwnedRecordField>,
+    cols: Vec<u32>,
+    cached_header_cols: Vec<Option<u32>>,
+    active_len: usize,
+}
+
+impl SheetRowSlotBuffer {
+    #[inline]
+    fn clear_row(&mut self) {
+        self.active_len = 0;
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.active_len == 0
+    }
+
+    #[inline]
+    fn push_cell(&mut self, sheet: &SheetTarget, col: u32, value: &str) {
+        let idx = self.active_len;
+        if idx == self.slots.len() {
+            self.slots.push(OwnedRecordField {
+                name: String::new(),
+                value: String::new(),
+                locator_segments: vec![
+                    LocatorSegment::ArchiveEntry {
+                        path: sheet.zip_path.clone(),
+                    },
+                    LocatorSegment::SpreadsheetCell {
+                        sheet: sheet.sheet_name.clone(),
+                        row: 0,
+                        col: 0,
+                    },
+                ],
+                offset_map: None,
+            });
+            self.cols.push(0);
+            self.cached_header_cols.push(None);
+        }
+        let slot = &mut self.slots[idx];
+        slot.value.clear();
+        if slot.value.capacity() > MAX_RETAINED_CELL_CAPACITY && value.len() <= 1024 {
+            slot.value.shrink_to(MAX_RETAINED_CELL_CAPACITY);
+        }
+        slot.value.push_str(value);
+        self.cols[idx] = col;
+        self.active_len = idx + 1;
+    }
+
+    fn looks_like_header(&self) -> bool {
+        let active = &self.slots[..self.active_len];
+        let mut stack_strs = [""; HEADER_STACK_COLS];
+        let heap_strs: Vec<&str>;
+        let cell_strs: &[&str] = if active.len() <= HEADER_STACK_COLS {
+            for (dst, src) in stack_strs.iter_mut().zip(active.iter()) {
+                *dst = src.value.as_str();
+            }
+            &stack_strs[..active.len()]
+        } else {
+            heap_strs = active.iter().map(|f| f.value.as_str()).collect();
+            &heap_strs
+        };
+        looks_like_header_row(cell_strs)
+    }
+
+    fn record_headers_into(&self, headers: &mut SheetHeaderTable) {
+        for idx in 0..self.active_len {
+            headers.insert(self.cols[idx], self.slots[idx].value.clone());
+        }
+    }
+
+    fn finalize_row<'a>(
+        &'a mut self,
+        row_num: u32,
+        has_headers: bool,
+        headers: &SheetHeaderTable,
+    ) -> &'a [OwnedRecordField] {
+        for idx in 0..self.active_len {
+            let col = self.cols[idx];
+            let slot = &mut self.slots[idx];
+            if has_headers {
+                if self.cached_header_cols[idx] != Some(col) {
+                    slot.name.clear();
+                    if let Some(h) = headers.get(col) {
+                        slot.name.push_str(h);
+                    } else {
+                        use std::fmt::Write as _;
+                        let _ = write!(slot.name, "col_{col}");
+                    }
+                    self.cached_header_cols[idx] = Some(col);
+                }
+            } else if !slot.name.is_empty() {
+                slot.name.clear();
+                self.cached_header_cols[idx] = None;
+            }
+            if let Some(LocatorSegment::SpreadsheetCell {
+                row: dst_row,
+                col: dst_col,
+                ..
+            }) = slot.locator_segments.get_mut(1)
+            {
+                *dst_row = row_num;
+                *dst_col = col;
+            }
+        }
+        &self.slots[..self.active_len]
+    }
+}
+
 struct XlsxSheetState<'a> {
     sheet: &'a SheetTarget,
     sst: &'a SharedStringTable,
     xml_depth: usize,
-    headers: HashMap<u32, String>,
+    headers: SheetHeaderTable,
     header_status: HeaderRowStatus,
     in_row: bool,
     cur_row: u32,
-    row_cells: Vec<(u32, String)>,
+    row_buf: SheetRowSlotBuffer,
     in_cell: bool,
     cur_col: u32,
     cell_row: u32,
@@ -1681,11 +1963,11 @@ impl<'a> XlsxSheetState<'a> {
             sheet,
             sst,
             xml_depth: 0,
-            headers: HashMap::new(),
+            headers: SheetHeaderTable::default(),
             header_status: HeaderRowStatus::Unchecked,
             in_row: false,
             cur_row: 0,
-            row_cells: Vec::new(),
+            row_buf: SheetRowSlotBuffer::default(),
             in_cell: false,
             cur_col: 0,
             cell_row: 0,
@@ -1706,7 +1988,7 @@ impl<'a> XlsxSheetState<'a> {
         emit_batch: &mut F,
     ) -> Result<bool, ExtractError>
     where
-        F: FnMut(Vec<OwnedRecordField>) -> Result<(), ExtractError>,
+        F: FnMut(&[OwnedRecordField]) -> Result<(), ExtractError>,
     {
         match event {
             Event::Start(start) => self.on_start(start, decoder, pos, byte_cap),
@@ -1751,7 +2033,7 @@ impl<'a> XlsxSheetState<'a> {
                     return Ok(true);
                 }
                 self.in_row = true;
-                self.row_cells.clear();
+                self.row_buf.clear_row();
                 self.cur_col = 0;
                 self.cur_row = parse_row_attr(start, decoder)?
                     .unwrap_or_else(|| self.cur_row.saturating_add(1));
@@ -1760,7 +2042,7 @@ impl<'a> XlsxSheetState<'a> {
                 self.in_cell = true;
                 self.capture_phase = CellCapturePhase::None;
                 self.phonetic_depth = 0;
-                self.cell_buf.clear();
+                self.clear_cell_buf();
                 let (parsed_col, parsed_row, ctype) = parse_cell_attrs(start, decoder)?;
                 self.cell_col = parsed_col.unwrap_or_else(|| self.cur_col.saturating_add(1));
                 self.cur_col = self.cell_col;
@@ -1812,13 +2094,51 @@ impl<'a> XlsxSheetState<'a> {
         Ok(false)
     }
 
+    #[inline]
+    fn clear_cell_buf(&mut self) {
+        self.cell_buf.clear();
+        if self.cell_buf.capacity() > MAX_RETAINED_CELL_CAPACITY {
+            self.cell_buf.shrink_to(MAX_RETAINED_CELL_CAPACITY);
+        }
+    }
+
+    fn resolve_and_push_current_cell(&mut self) -> Result<(), ExtractError> {
+        match self.cell_type {
+            XlsxCellType::SharedString => {
+                let trimmed = self.cell_buf.trim();
+                if trimmed.is_empty() {
+                    return Ok(());
+                }
+                let idx = trimmed.parse::<usize>().map_err(|_| {
+                    ExtractError::Corrupt(format!("invalid XLSX shared string index '{trimmed}'"))
+                })?;
+                let Some(val) = self.sst.get(idx)? else {
+                    return Err(ExtractError::Corrupt(format!(
+                        "XLSX shared string index {idx} out of bounds (len={})",
+                        self.sst.len()
+                    )));
+                };
+                if !val.is_empty() {
+                    self.row_buf.push_cell(self.sheet, self.cell_col, &val);
+                }
+            }
+            XlsxCellType::InlineStr | XlsxCellType::StringOrNumber => {
+                if !self.cell_buf.is_empty() {
+                    self.row_buf
+                        .push_cell(self.sheet, self.cell_col, &self.cell_buf);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn on_end<F>(
         &mut self,
         end: &quick_xml::events::BytesEnd<'_>,
         emit_batch: &mut F,
     ) -> Result<(), ExtractError>
     where
-        F: FnMut(Vec<OwnedRecordField>) -> Result<(), ExtractError>,
+        F: FnMut(&[OwnedRecordField]) -> Result<(), ExtractError>,
     {
         self.xml_depth = self.xml_depth.saturating_sub(1);
         match end.local_name().as_ref() {
@@ -1849,56 +2169,29 @@ impl<'a> XlsxSheetState<'a> {
             b"c" if self.in_cell => {
                 self.in_cell = false;
                 self.capture_phase = CellCapturePhase::None;
-                let resolved = resolve_xlsx_cell_value(self.cell_type, &self.cell_buf, self.sst)?;
-                if !resolved.is_empty() {
-                    self.row_cells.push((self.cell_col, resolved));
-                }
-                self.cell_buf.clear();
+                let res = self.resolve_and_push_current_cell();
+                self.clear_cell_buf();
+                res?;
             }
             b"row" if self.in_row => {
                 self.in_row = false;
-                if self.row_cells.is_empty() {
+                if self.row_buf.is_empty() {
                     return Ok(());
                 }
                 if matches!(self.header_status, HeaderRowStatus::Unchecked) {
-                    let cell_strs: Vec<&str> =
-                        self.row_cells.iter().map(|(_, v)| v.as_str()).collect();
-                    if looks_like_header_row(&cell_strs) {
+                    if self.row_buf.looks_like_header() {
                         self.header_status = HeaderRowStatus::HasHeaders;
-                        for (col, val) in self.row_cells.drain(..) {
-                            self.headers.insert(col, val);
-                        }
+                        self.row_buf.record_headers_into(&mut self.headers);
+                        self.row_buf.clear_row();
                         return Ok(());
                     }
                     self.header_status = HeaderRowStatus::Headerless;
                 }
                 let has_headers = matches!(self.header_status, HeaderRowStatus::HasHeaders);
-                let mut fields = Vec::with_capacity(self.row_cells.len());
                 let row_num = self.cell_row.max(self.cur_row);
-                for (col, val) in self.row_cells.drain(..) {
-                    let field_name = if has_headers {
-                        self.headers
-                            .get(&col)
-                            .cloned()
-                            .unwrap_or_else(|| format!("col_{col}"))
-                    } else {
-                        String::new()
-                    };
-                    fields.push(OwnedRecordField::new(
-                        field_name,
-                        val,
-                        vec![
-                            LocatorSegment::ArchiveEntry {
-                                path: self.sheet.zip_path.clone(),
-                            },
-                            LocatorSegment::SpreadsheetCell {
-                                sheet: self.sheet.sheet_name.clone(),
-                                row: row_num,
-                                col,
-                            },
-                        ],
-                    ));
-                }
+                let fields = self
+                    .row_buf
+                    .finalize_row(row_num, has_headers, &self.headers);
                 if !fields.is_empty() {
                     emit_batch(fields)?;
                 }
@@ -1909,29 +2202,18 @@ impl<'a> XlsxSheetState<'a> {
     }
 }
 
-fn resolve_xlsx_cell_value(
-    cell_type: XlsxCellType,
-    raw: &str,
-    sst: &SharedStringTable,
-) -> Result<String, ExtractError> {
-    match cell_type {
-        XlsxCellType::SharedString => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Ok(String::new());
-            }
-            let idx = trimmed.parse::<usize>().map_err(|_| {
-                ExtractError::Corrupt(format!("invalid XLSX shared string index '{trimmed}'"))
-            })?;
-            let Some(val) = sst.get(idx)? else {
-                return Err(ExtractError::Corrupt(format!(
-                    "XLSX shared string index {idx} out of bounds (len={})",
-                    sst.len()
-                )));
-            };
-            Ok(val.into_owned())
-        }
-        XlsxCellType::InlineStr | XlsxCellType::StringOrNumber => Ok(raw.to_owned()),
+#[inline]
+fn decode_attr_cow(
+    raw: &[u8],
+    decoder: quick_xml::encoding::Decoder,
+) -> Result<Cow<'_, str>, ExtractError> {
+    let raw_text = decoder
+        .decode(raw)
+        .map_err(|e| ExtractError::Corrupt(e.to_string()))?;
+    if raw_text.contains('&') {
+        decode_attr_value(raw, decoder).map(Cow::Owned)
+    } else {
+        Ok(raw_text)
     }
 }
 
@@ -1943,7 +2225,7 @@ pub fn parse_row_attr(
     for attr_res in tag.attributes().with_checks(false) {
         let attr = attr_res.map_err(|e| ExtractError::Corrupt(e.to_string()))?;
         if attr.key.local_name().as_ref() == b"r" {
-            let val = decode_attr_value(&attr.value, decoder)?;
+            let val = decode_attr_cow(&attr.value, decoder)?;
             return Ok(val.trim().parse::<u32>().ok());
         }
     }
@@ -1963,13 +2245,13 @@ pub fn parse_cell_attrs(
         let attr = attr_res.map_err(|e| ExtractError::Corrupt(e.to_string()))?;
         match attr.key.local_name().as_ref() {
             b"r" => {
-                let ref_str = decode_attr_value(&attr.value, decoder)?;
+                let ref_str = decode_attr_cow(&attr.value, decoder)?;
                 let (c, r) = parse_a1_cell_ref(&ref_str);
                 col = c;
                 row = r;
             }
             b"t" => {
-                let t_str = decode_attr_value(&attr.value, decoder)?;
+                let t_str = decode_attr_cow(&attr.value, decoder)?;
                 ctype = match t_str.trim() {
                     "s" => XlsxCellType::SharedString,
                     "inlineStr" => XlsxCellType::InlineStr,

@@ -3520,3 +3520,271 @@ fn office_raster_media_gating_magic_filtering_safety_cap_and_fast_scan_across_al
         "exceeding MAX_OFFICE_RASTER_MEDIA_ENTRIES must report estimated = true, got {cap_out:?}"
     );
 }
+
+#[test]
+fn xlsx_slot_reuse_preserves_sparse_columns_far_headers_attr_entities_and_parallel_chunks() {
+    let sst_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <si><t>name</t></si>
+  <si><t>email</t></si>
+  <si><t>phone</t></si>
+  <si><t>far_header</t></si>
+  <si/>
+  <si><t>   </t></si>
+  <si><t>Alice</t></si>
+  <si><t>alice@example.com</t></si>
+</sst>"#;
+
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="SparseSheet" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+
+    // Leading blank row, sparse header row (A1=name, C1=email, E1=phone, XFD1(16384)=far_header),
+    // entity-encoded r/t attributes on row 2, shifting sparse columns on rows 3 & 4,
+    // empty SST (idx 4) skipped while whitespace SST (idx 5) preserved.
+    let sheet1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1"/></row>
+    <row r="2">
+      <c r="A2" t="s"><v>0</v></c>
+      <c r="C2" t="s"><v>1</v></c>
+      <c r="E2" t="s"><v>2</v></c>
+      <c r="XFD2" t="s"><v>3</v></c>
+    </row>
+    <row r="&#51;">
+      <c r="&#65;&#51;" t="&#115;"><v>6</v></c>
+      <c r="B3" t="s"><v>4</v></c>
+      <c r="E3" t="inlineStr"><is><t>+79990001122</t></is></c>
+      <c r="XFC3"><v>9876</v></c>
+      <c r="XFD3" t="inlineStr"><is><t>far_val</t></is></c>
+    </row>
+    <row r="4">
+      <c r="B4" t="inlineStr"><is><t>unmapped_b</t></is></c>
+      <c r="C4" t="s"><v>7</v></c>
+      <c r="D4" t="s"><v>5</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+
+    let xlsx = build_zip(&[
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: wb_xml.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: rels_xml.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/sharedStrings.xml",
+            data: sst_xml.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet1.xml",
+            data: sheet1_xml.as_bytes(),
+            method: 8,
+        },
+    ]);
+
+    let ctx = ExtractContext::new(default_governor());
+    let mut sink = CapturingSink::default();
+    let mut emitter = AttemptEmitter::new(&mut sink, None);
+    let out = XlsxExtractor::new()
+        .extract(&mut ExtractInput::from_slice(&xlsx), &ctx, &mut emitter)
+        .unwrap();
+    assert!(matches!(
+        out,
+        ExtractOutcome::Completed {
+            estimated: false,
+            ..
+        }
+    ));
+
+    assert_eq!(sink.records.len(), 2);
+
+    // Row 3 (entity r="&#51;"): A3 (col 1, "name"="Alice"), B3 empty SST skipped,
+    // E3 (col 5, "phone"="+79990001122"), XFC3 (col 16383, "col_16383"="9876"),
+    // XFD3 (col 16384, "far_header"="far_val").
+    let r3: Vec<(&str, &str, u32, u32)> = sink.records[0]
+        .iter()
+        .map(|f| {
+            let LocatorSegment::SpreadsheetCell { row, col, sheet } = &f.locator_segments[1] else {
+                panic!("expected SpreadsheetCell");
+            };
+            assert_eq!(sheet, "SparseSheet");
+            assert_eq!(
+                f.locator_segments[0],
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("xl/worksheets/sheet1.xml"),
+                }
+            );
+            (f.name.as_str(), f.value.as_str(), *row, *col)
+        })
+        .collect();
+    assert_eq!(
+        r3,
+        vec![
+            ("name", "Alice", 3, 1),
+            ("phone", "+79990001122", 3, 5),
+            ("col_16383", "9876", 3, 16_383),
+            ("far_header", "far_val", 3, 16_384),
+        ]
+    );
+
+    // Row 4 reuses slots 0..3 with shifted columns: B4 (col 2 -> "col_2"), C4 (col 3 -> "email"),
+    // D4 (col 4 -> "col_4", whitespace-only SST preserved).
+    let r4: Vec<(&str, &str, u32, u32)> = sink.records[1]
+        .iter()
+        .map(|f| {
+            let LocatorSegment::SpreadsheetCell { row, col, .. } = &f.locator_segments[1] else {
+                panic!("expected SpreadsheetCell");
+            };
+            (f.name.as_str(), f.value.as_str(), *row, *col)
+        })
+        .collect();
+    assert_eq!(
+        r4,
+        vec![
+            ("col_2", "unmapped_b", 4, 2),
+            ("email", "alice@example.com", 4, 3),
+            ("col_4", "   ", 4, 4),
+        ]
+    );
+
+    // Multi-sheet parallel chunk recycling parity (6 sheets x 150 rows with varying row widths)
+    let mut wb_multi = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+    );
+    let mut rels_multi = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+    );
+    let mut sheet_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    for s in 1..=6usize {
+        let _ = write!(
+            wb_multi,
+            r#"<sheet name="Tab_{s}" sheetId="{s}" r:id="rId{s}"/>"#
+        );
+        let _ = write!(
+            rels_multi,
+            r#"<Relationship Id="rId{s}" Type="w" Target="worksheets/sheet{s}.xml"/>"#
+        );
+        let mut sxml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>email</t></is></c><c r="B1" t="inlineStr"><is><t>city</t></is></c><c r="C1" t="inlineStr"><is><t>code</t></is></c></row>"#,
+        );
+        for r in 2..=151usize {
+            match r % 3 {
+                0 => {
+                    let _ = write!(
+                        sxml,
+                        r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>u_{s}_{r}@ex.org</t></is></c></row>"#
+                    );
+                }
+                1 => {
+                    let _ = write!(
+                        sxml,
+                        r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>u_{s}_{r}@ex.org</t></is></c><c r="B{r}" t="inlineStr"><is><t>city_{s}</t></is></c><c r="C{r}"><v>{r}</v></c><c r="D{r}"><v>extra_{s}</v></c></row>"#
+                    );
+                }
+                _ => {
+                    let _ = write!(
+                        sxml,
+                        r#"<row r="{r}"><c r="B{r}" t="inlineStr"><is><t>only_city_{s}_{r}</t></is></c><c r="D{r}"><v>only_extra_{r}</v></c></row>"#
+                    );
+                }
+            }
+        }
+        sxml.push_str("</sheetData></worksheet>");
+        sheet_blobs.push((format!("xl/worksheets/sheet{s}.xml"), sxml.into_bytes()));
+    }
+    wb_multi.push_str("</sheets></workbook>");
+    rels_multi.push_str("</Relationships>");
+
+    let mut specs = vec![
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: wb_multi.as_bytes(),
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: rels_multi.as_bytes(),
+            method: 8,
+        },
+    ];
+    for (p, b) in &sheet_blobs {
+        specs.push(ZipEntrySpec {
+            name: p.as_str(),
+            data: b.as_slice(),
+            method: 8,
+        });
+    }
+    let multi_zip = build_zip(&specs);
+
+    let seq_ctx = ExtractContext::new(governor_with_container_budget_and_threads(
+        4 * 1024 * 1024,
+        AntiBombLimits::default(),
+        1,
+    ))
+    .with_max_cpu_threads(1);
+    let mut seq_sink = CapturingSink::default();
+    let mut seq_em = AttemptEmitter::new(&mut seq_sink, None);
+    XlsxExtractor::new()
+        .extract(
+            &mut ExtractInput::from_slice(&multi_zip),
+            &seq_ctx,
+            &mut seq_em,
+        )
+        .unwrap();
+
+    let limiter = Arc::new(CpuThreadLimiter::new(4));
+    let par_ctx = ExtractContext::new(governor_with_container_budget_and_threads(
+        4 * 1024 * 1024,
+        AntiBombLimits::default(),
+        4,
+    ))
+    .with_max_cpu_threads(4)
+    .with_cpu_thread_limiter(Arc::clone(&limiter));
+    let mut par_sink = CapturingSink::default();
+    let mut par_em = AttemptEmitter::new(&mut par_sink, None);
+    XlsxExtractor::new()
+        .extract(
+            &mut ExtractInput::from_slice(&multi_zip),
+            &par_ctx,
+            &mut par_em,
+        )
+        .unwrap();
+
+    assert!(limiter.peak_active_threads() > 1);
+    assert_eq!(seq_sink.records.len(), 6 * 150);
+    assert_eq!(par_sink.records.len(), seq_sink.records.len());
+
+    let mut seq_sorted = seq_sink.records;
+    let mut par_sorted = par_sink.records;
+    let key_fn = |row: &Vec<OwnedRecordField>| match &row[0].locator_segments[1] {
+        LocatorSegment::SpreadsheetCell { sheet, row, col } => (sheet.clone(), *row, *col),
+        other => panic!("unexpected locator {other:?}"),
+    };
+    seq_sorted.sort_by_key(key_fn);
+    par_sorted.sort_by_key(key_fn);
+    assert_eq!(par_sorted, seq_sorted);
+}
