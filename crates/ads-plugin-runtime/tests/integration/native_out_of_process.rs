@@ -959,3 +959,131 @@ fn oop_pool_separate_init_deadline_succeeds_and_kills_on_exceed() {
     );
     assert_eq!(pool_slow_init.fault_summary().fault_count, 1);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn oop_cooperative_shm_cancel_via_sink_and_cancel_signal_preserves_live_worker() {
+    struct DelayedCancelSink {
+        flag: Arc<AtomicBool>,
+        inner: RecordingSink,
+    }
+
+    impl RuntimeExtractorSink<'static> for DelayedCancelSink {
+        fn emit_chunk(
+            &mut self,
+            text: &str,
+            base_offset: Option<u64>,
+            encoding: Option<&str>,
+            offset_map: Option<&RuntimeOffsetMap>,
+        ) -> Result<(), PluginError> {
+            self.inner
+                .emit_chunk(text, base_offset, encoding, offset_map)
+        }
+        fn push_locator(&mut self, segment: LocatorSegment) -> Result<(), PluginError> {
+            self.inner.push_locator(segment)
+        }
+        fn pop_locator(&mut self) {
+            self.inner.pop_locator();
+        }
+        fn open_child_stream(
+            &mut self,
+            entry_path: &str,
+            known_len: Option<u64>,
+            locator: Option<LocatorSegment>,
+            mime_hint: Option<&str>,
+        ) -> Result<Box<dyn RuntimeChildStream>, PluginError> {
+            self.inner
+                .open_child_stream(entry_path, known_len, locator, mime_hint)
+        }
+        fn emit_record_batch(&mut self, fields: &[RuntimeRecordField]) -> Result<(), PluginError> {
+            self.inner.emit_record_batch(fields)
+        }
+        fn emit_progress(&mut self, progress: &RuntimeProgressInfo) -> Result<(), PluginError> {
+            self.inner.emit_progress(progress)
+        }
+        fn escalate(&mut self, reason_code: u32, detail: &str) -> Result<(), PluginError> {
+            self.inner.escalate(reason_code, detail)
+        }
+        fn skip(&mut self, reason_code: u32) -> Result<(), PluginError> {
+            self.inner.skip(reason_code)
+        }
+        fn is_cancelled(&self) -> bool {
+            self.flag.load(Ordering::Acquire)
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        frame_deadline: Duration::from_secs(5),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let pool = OutOfProcessPool::new(
+        "test.extractor.shm_cancel",
+        PluginKind::Extractor,
+        c_fixtures::extractor_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create pool");
+
+    // 1. Cancellation strictly via `sink.is_cancelled()` (`cancel = None`) on 25ms `wait_for_bytes` wakeup.
+    let sink_cancel = Arc::new(AtomicBool::new(false));
+    let sink_trigger = Arc::clone(&sink_cancel);
+    let t1 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(45));
+        sink_trigger.store(true, Ordering::Release);
+    });
+    let mut src = MemSource::new(b"TESTFMT".to_vec());
+    let mut sink = DelayedCancelSink {
+        flag: Arc::clone(&sink_cancel),
+        inner: RecordingSink::default(),
+    };
+    let cancel_ctx = RuntimeExtractContext {
+        file_name: Some(String::from("cancel_wait")),
+        ..RuntimeExtractContext::default()
+    };
+    let out1 = pool
+        .extract_stream(&mut src, &cancel_ctx, &mut sink, None)
+        .expect("cooperative cancel_wait returns Skipped without SIGKILL");
+    t1.join().expect("join t1");
+    assert!(matches!(out1, RuntimeExtractOutcome::Skipped { .. }));
+    assert_eq!(pool.spawned_worker_count(), 1);
+    assert_eq!(pool.fault_summary().fault_count, 0);
+
+    // 2. Cancellation via `CancelSignal` (`Some(&cancel)`) also preserves the same worker (`spawned == 1`).
+    let ext_cancel = Arc::new(AtomicBool::new(false));
+    let ext_trigger = Arc::clone(&ext_cancel);
+    let t2 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(45));
+        ext_trigger.store(true, Ordering::Release);
+    });
+    let mut plain_sink = RecordingSink::default();
+    let out2 = pool
+        .extract_stream(&mut src, &cancel_ctx, &mut plain_sink, Some(&ext_cancel))
+        .expect("cooperative cancel_wait via AtomicBool returns Skipped without SIGKILL");
+    t2.join().expect("join t2");
+    assert!(matches!(out2, RuntimeExtractOutcome::Skipped { .. }));
+    assert_eq!(pool.spawned_worker_count(), 1);
+    assert_eq!(pool.fault_summary().fault_count, 0);
+
+    // 3. Subsequent uncancelled call resets `ShmHeader::call_cancelled` to 0 and completes normally on the same worker.
+    let mut ok_src = MemSource::new(b"TESTFMT:reused".to_vec());
+    let mut ok_sink = RecordingSink::default();
+    let out3 = pool
+        .extract_stream(
+            &mut ok_src,
+            &RuntimeExtractContext::default(),
+            &mut ok_sink,
+            None,
+        )
+        .expect("subsequent call must not observe stale call_cancelled");
+    assert!(matches!(out3, RuntimeExtractOutcome::Completed { .. }));
+    assert_eq!(ok_sink.chunks[0].0, "TESTFMT:reused");
+    assert_eq!(pool.spawned_worker_count(), 1);
+}

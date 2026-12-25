@@ -601,26 +601,24 @@ impl OutOfProcessPool {
         let mut cache = ReadAheadCache::new(Arc::clone(&self.governor), self.pool_kind);
         let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>> = BTreeMap::new();
         let mut next_child_id: u64 = 1;
+        let mut host_cancelled = false;
+        let mut handler = ExtractRpcHandler {
+            pool: self,
+            source,
+            cache: &mut cache,
+            sink,
+            children: &mut children,
+            next_child_id: &mut next_child_id,
+            cancel,
+        };
 
         let res = self.run_callback_rpc::<RpcExtractReq, RpcExtractResp, _>(
             &mut guard,
             call_id,
             RpcOp::ExtractStreamV2,
             &req,
-            cancel,
-            |pkt, ch, cb_read_buf| {
-                self.dispatch_extract_callback(
-                    pkt,
-                    ch,
-                    cb_read_buf,
-                    source,
-                    &mut cache,
-                    sink,
-                    &mut children,
-                    &mut next_child_id,
-                    cancel,
-                )
-            },
+            &mut host_cancelled,
+            &mut handler,
         );
 
         // Abort any leaked child streams if extraction errored or timed out.
@@ -629,7 +627,7 @@ impl OutOfProcessPool {
         }
         drop(cache);
 
-        self.finish_worker_call(guard, res, cancel)
+        self.finish_worker_call_with_cancel_state(guard, res, cancel, host_cancelled)
             .map(|r| r.outcome)
     }
 
@@ -657,18 +655,23 @@ impl OutOfProcessPool {
             segments: segments.to_vec(),
         };
         let mut cache = ReadAheadCache::new(Arc::clone(&self.governor), self.pool_kind);
+        let mut host_cancelled = false;
+        let mut handler = SourceOnlyRpcHandler {
+            pool: self,
+            source,
+            cache: &mut cache,
+            cancel,
+        };
         let res = self.run_callback_rpc::<RpcResolveLocatorReq, RpcResolveLocatorResp, _>(
             &mut guard,
             call_id,
             RpcOp::ResolveLocatorText,
             &req,
-            cancel,
-            |pkt, ch, cb_read_buf| {
-                self.dispatch_source_only_callback(pkt, ch, cb_read_buf, source, &mut cache, cancel)
-            },
+            &mut host_cancelled,
+            &mut handler,
         );
         drop(cache);
-        self.finish_worker_call(guard, res, cancel)
+        self.finish_worker_call_with_cancel_state(guard, res, cancel, host_cancelled)
             .map(|mut r| r.resolved.take())
     }
 
@@ -707,30 +710,28 @@ impl OutOfProcessPool {
         let mut cache = ReadAheadCache::new(Arc::clone(&self.governor), self.pool_kind);
         let mut children: BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>> = BTreeMap::new();
         children.insert(child_id, child_stream);
+        let mut host_cancelled = false;
+        let mut handler = ArchiveResolveRpcHandler {
+            pool: self,
+            source,
+            cache: &mut cache,
+            children: &mut children,
+            cancel,
+        };
 
         let res = self.run_callback_rpc::<RpcResolveArchiveEntryReq, (), _>(
             &mut guard,
             call_id,
             RpcOp::ResolveArchiveEntry,
             &req,
-            cancel,
-            |pkt, ch, cb_read_buf| {
-                self.dispatch_archive_resolve_callback(
-                    pkt,
-                    ch,
-                    cb_read_buf,
-                    source,
-                    &mut cache,
-                    &mut children,
-                    cancel,
-                )
-            },
+            &mut host_cancelled,
+            &mut handler,
         );
         for (_, child) in children {
             child.abort();
         }
         drop(cache);
-        self.finish_worker_call(guard, res, cancel)
+        self.finish_worker_call_with_cancel_state(guard, res, cancel, host_cancelled)
     }
 
     /// Invokes `validate_batch` on an out-of-process `Validator` plugin.
@@ -817,14 +818,22 @@ impl OutOfProcessPool {
         let req = RpcBeginExportReq {
             meta_json: meta_json.to_vec(),
         };
-        let res = self.run_callback_rpc::<RpcBeginExportReq, (), _>(
-            &mut guard,
-            call_id,
-            RpcOp::BeginExportV2,
-            &req,
-            sig,
-            |pkt, ch, _| self.dispatch_export_callback(pkt, ch, &mut *sink, sig),
-        );
+        let mut host_cancelled = false;
+        let res = {
+            let mut handler = ExportRpcHandler {
+                pool: self,
+                sink: &mut *sink,
+                cancel: sig,
+            };
+            self.run_callback_rpc::<RpcBeginExportReq, (), _>(
+                &mut guard,
+                call_id,
+                RpcOp::BeginExportV2,
+                &req,
+                &mut host_cancelled,
+                &mut handler,
+            )
+        };
         match res {
             Ok(()) => Ok(OutOfProcessExportSession {
                 pool: self,
@@ -834,7 +843,8 @@ impl OutOfProcessPool {
                 finished: false,
             }),
             Err(err) => {
-                let err = self.handle_rpc_failure(guard, err, sig);
+                let err =
+                    self.handle_rpc_failure_with_cancel_state(guard, err, sig, host_cancelled);
                 Err(err)
             }
         }
@@ -898,6 +908,10 @@ impl OutOfProcessPool {
                     return Err(err);
                 }
             }
+        }
+
+        if let Some(w) = guard.worker.as_ref() {
+            w.channel.reset_call_cancelled();
         }
 
         Ok(guard)
@@ -1094,31 +1108,24 @@ impl OutOfProcessPool {
         req: &Req,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<Resp, RpcCallError> {
-        self.run_callback_rpc(guard, call_id, op, req, cancel, |pkt, _, _| {
-            Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
-                "unexpected callback {:?} during simple RPC",
-                pkt.op
-            ))))
-        })
+        let mut host_cancelled = false;
+        let mut handler = SimpleRpcHandler { cancel };
+        self.run_callback_rpc(guard, call_id, op, req, &mut host_cancelled, &mut handler)
     }
 
-    fn run_callback_rpc<Req, Resp, F>(
+    fn run_callback_rpc<Req, Resp, H>(
         &self,
         guard: &mut WorkerGuard<'_>,
         call_id: u64,
         op: RpcOp,
         req: &Req,
-        cancel: Option<CancelSignal<'_>>,
-        mut on_callback: F,
+        host_cancelled_out: &mut bool,
+        handler: &mut H,
     ) -> Result<Resp, RpcCallError>
     where
         Req: Serialize,
         Resp: DeserializeOwned,
-        F: FnMut(
-            &RpcPacketRef<'_>,
-            &mut ShmChannel,
-            &mut Zeroizing<Vec<u8>>,
-        ) -> Result<(), RpcCallError>,
+        H: RpcCallbackHandler,
     {
         let worker = guard.worker.as_mut().ok_or_else(|| {
             RpcCallError::Ipc(IpcFault::TruncatedOrTimedOutFrame(String::from(
@@ -1126,24 +1133,39 @@ impl OutOfProcessPool {
             )))
         })?;
 
-        worker
-            .channel
-            .send_rpc_with_cancel(
+        let observed_cancel = std::cell::Cell::new(*host_cancelled_out);
+        if handler.is_cancelled() {
+            observed_cancel.set(true);
+            worker.channel.set_call_cancelled();
+        }
+
+        let send_res = {
+            let probe = || {
+                let c = handler.is_cancelled();
+                if c {
+                    observed_cancel.set(true);
+                }
+                c
+            };
+            worker.channel.send_rpc_with_probe(
                 FrameStatus::Ok,
                 call_id,
                 0,
                 op,
                 req,
                 Some(self.frame_deadline),
-                cancel,
+                Some(&probe),
             )
-            .map_err(RpcCallError::Ipc)?;
+        };
+        *host_cancelled_out |= observed_cancel.get();
+        send_res.map_err(RpcCallError::Ipc)?;
 
         // Active heartbeat clock starts strictly now (on active execution, never on queue wait!).
         let mut last_activity = Instant::now();
         loop {
             let elapsed = last_activity.elapsed();
             if elapsed >= self.frame_deadline {
+                *host_cancelled_out |= handler.is_cancelled();
                 return Err(RpcCallError::Ipc(IpcFault::TruncatedOrTimedOutFrame(
                     format!(
                         "active RPC heartbeat exceeded deadline {}ms",
@@ -1152,10 +1174,22 @@ impl OutOfProcessPool {
                 )));
             }
             let remaining = self.frame_deadline.saturating_sub(elapsed);
-            let frame = worker
-                .channel
-                .recv_frame_into(&mut worker.rx_buf, Some(remaining), cancel)
-                .map_err(RpcCallError::Ipc)?;
+            let frame_res = {
+                let probe = || {
+                    let c = handler.is_cancelled();
+                    if c {
+                        observed_cancel.set(true);
+                    }
+                    c
+                };
+                worker.channel.recv_frame_into_with_probe(
+                    &mut worker.rx_buf,
+                    Some(remaining),
+                    Some(&probe),
+                )
+            };
+            *host_cancelled_out |= observed_cancel.get();
+            let frame = frame_res.map_err(RpcCallError::Ipc)?;
 
             let step = (|| -> Result<Option<Result<Resp, RpcCallError>>, RpcCallError> {
                 let pkt = decode_rpc_packet_borrowed(frame.payload).map_err(RpcCallError::Ipc)?;
@@ -1180,12 +1214,17 @@ impl OutOfProcessPool {
                         ))))
                     }
                     _ => {
-                        on_callback(&pkt, &mut worker.channel, &mut worker.cb_read_buf)?;
+                        handler.on_callback(&pkt, &mut worker.channel, &mut worker.cb_read_buf)?;
+                        if handler.is_cancelled() {
+                            observed_cancel.set(true);
+                            worker.channel.set_call_cancelled();
+                        }
                         Ok(None)
                     }
                 }
             })();
             scrub_and_reset_scratch(&mut worker.rx_buf);
+            *host_cancelled_out |= observed_cancel.get();
 
             if let Some(done) = step? {
                 return done;
@@ -1201,6 +1240,16 @@ impl OutOfProcessPool {
         res: Result<T, RpcCallError>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<T, PluginError> {
+        self.finish_worker_call_with_cancel_state(guard, res, cancel, false)
+    }
+
+    fn finish_worker_call_with_cancel_state<T>(
+        &self,
+        guard: WorkerGuard<'_>,
+        res: Result<T, RpcCallError>,
+        cancel: Option<CancelSignal<'_>>,
+        host_cancelled: bool,
+    ) -> Result<T, PluginError> {
         match res {
             Ok(val) => {
                 self.supervisor
@@ -1210,17 +1259,22 @@ impl OutOfProcessPool {
                 drop(guard);
                 Ok(val)
             }
-            Err(err) => Err(self.handle_rpc_failure(guard, err, cancel)),
+            Err(err) => {
+                Err(self.handle_rpc_failure_with_cancel_state(guard, err, cancel, host_cancelled))
+            }
         }
     }
 
-    fn handle_rpc_failure(
+    fn handle_rpc_failure_with_cancel_state(
         &self,
         mut guard: WorkerGuard<'_>,
         err: RpcCallError,
         cancel: Option<CancelSignal<'_>>,
+        host_cancelled: bool,
     ) -> PluginError {
-        let was_cancelled = cancel.is_some_and(CancelSignal::is_cancelled);
+        // Strictly trust host-side cancellation state; NEVER read `ShmHeader::call_cancelled`
+        // (which resides in writable shared memory mapped into the untrusted child process).
+        let was_cancelled = host_cancelled || cancel.is_some_and(CancelSignal::is_cancelled);
         match err {
             RpcCallError::Plugin(plugin_err) => {
                 // Application-level plugin error: worker process is still healthy.
@@ -1295,32 +1349,40 @@ impl OutOfProcessPool {
                     Err(RpcCallError::Plugin(e)) => Err(e),
                     Err(RpcCallError::Ipc(f)) => return Err(RpcCallError::Ipc(f)),
                 };
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
                 send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
             RpcOp::CbPushLocatorV2 => {
                 let req: RpcCbPushLocatorReq =
                     decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
-                send_cb_unit_result(
-                    ch,
-                    pkt,
-                    sink.push_locator(req.segment),
-                    self.frame_deadline,
-                    cancel,
-                )
+                let cb_res = sink.push_locator(req.segment);
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
             RpcOp::CbPopLocator => {
                 sink.pop_locator();
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
                 send_cb_ok(ch, pkt, &(), self.frame_deadline, cancel)
             }
             RpcOp::CbOpenChildStreamV2 => {
                 let req: RpcCbOpenChildReq =
                     decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
-                match sink.open_child_stream(
+                let open_res = sink.open_child_stream(
                     &req.entry_path,
                     req.known_len,
                     req.locator,
                     req.mime_hint.as_deref(),
-                ) {
+                );
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                match open_res {
                     Ok(child) => {
                         let cid = *next_child_id;
                         *next_child_id = next_child_id.saturating_add(1);
@@ -1337,53 +1399,51 @@ impl OutOfProcessPool {
                 }
             }
             RpcOp::CbChildWrite | RpcOp::CbChildFinish | RpcOp::CbChildAbort => {
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
                 self.dispatch_child_callback(pkt, ch, children, cancel)
             }
             RpcOp::CbEmitRecordBatchV2 => {
                 let req: RpcCbEmitRecordBatchReq =
                     decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
-                send_cb_unit_result(
-                    ch,
-                    pkt,
-                    sink.emit_record_batch(&req.fields),
-                    self.frame_deadline,
-                    cancel,
-                )
+                let cb_res = sink.emit_record_batch(&req.fields);
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
             RpcOp::CbEmitProgress => {
                 let req: RpcCbEmitProgressReq =
                     decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
-                send_cb_unit_result(
-                    ch,
-                    pkt,
-                    sink.emit_progress(&req.progress),
-                    self.frame_deadline,
-                    cancel,
-                )
+                let cb_res = sink.emit_progress(&req.progress);
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
             RpcOp::CbEscalate => {
                 let req: RpcCbEscalateReq = decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
-                send_cb_unit_result(
-                    ch,
-                    pkt,
-                    sink.escalate(req.reason_code, &req.detail),
-                    self.frame_deadline,
-                    cancel,
-                )
+                let cb_res = sink.escalate(req.reason_code, &req.detail);
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
             RpcOp::CbSkip => {
                 let req: RpcCbSkipReq = decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
-                send_cb_unit_result(
-                    ch,
-                    pkt,
-                    sink.skip(req.reason_code),
-                    self.frame_deadline,
-                    cancel,
-                )
+                let cb_res = sink.skip(req.reason_code);
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
             RpcOp::CbCheckCancelled => {
                 let cancelled =
                     sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled);
+                if cancelled {
+                    ch.set_call_cancelled();
+                }
                 send_cb_ok(
                     ch,
                     pkt,
@@ -1570,6 +1630,9 @@ impl OutOfProcessPool {
                 {
                     Ok(l) => l,
                     Err(e) => {
+                        if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                            ch.set_call_cancelled();
+                        }
                         return send_cb_err(
                             ch,
                             pkt,
@@ -1579,14 +1642,25 @@ impl OutOfProcessPool {
                         );
                     }
                 };
-                send_cb_unit_result(ch, pkt, sink.write(&req.data), self.frame_deadline, cancel)
+                let cb_res = sink.write(&req.data);
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
             RpcOp::CbExportSinkFlush => {
-                send_cb_unit_result(ch, pkt, sink.flush(), self.frame_deadline, cancel)
+                let cb_res = sink.flush();
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
             RpcOp::CbExportCheckCancelled => {
                 let cancelled =
                     sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled);
+                if cancelled {
+                    ch.set_call_cancelled();
+                }
                 send_cb_ok(
                     ch,
                     pkt,
@@ -1651,17 +1725,22 @@ impl OutOfProcessExportSession<'_> {
         };
         let call_id = self.pool.next_call_id();
         let sig = self.cancel.map(CancelSignal::Flag);
-        let res = self.pool.run_callback_rpc::<(), (), _>(
-            &mut guard,
-            call_id,
-            RpcOp::FinishExport,
-            &(),
-            sig,
-            |pkt, ch, _| {
-                self.pool
-                    .dispatch_export_callback(pkt, ch, &mut *self.sink, sig)
-            },
-        );
+        let mut host_cancelled = false;
+        let res = {
+            let mut handler = ExportRpcHandler {
+                pool: self.pool,
+                sink: &mut *self.sink,
+                cancel: sig,
+            };
+            self.pool.run_callback_rpc::<(), (), _>(
+                &mut guard,
+                call_id,
+                RpcOp::FinishExport,
+                &(),
+                &mut host_cancelled,
+                &mut handler,
+            )
+        };
         match res {
             Ok(()) => {
                 self.pool
@@ -1672,7 +1751,11 @@ impl OutOfProcessExportSession<'_> {
                 drop(guard);
                 Ok(())
             }
-            Err(err) => Err(self.pool.handle_rpc_failure(guard, err, sig)),
+            Err(err) => {
+                Err(self
+                    .pool
+                    .handle_rpc_failure_with_cancel_state(guard, err, sig, host_cancelled))
+            }
         }
     }
 
@@ -1689,24 +1772,34 @@ impl OutOfProcessExportSession<'_> {
         let Some(mut guard) = self.guard.take() else {
             return;
         };
-        // Send `AbortExport` with `cancel = None` so `abort_export` still runs on the plugin
-        // even when the export was cancelled, allowing temp-file cleanup.
+        // Reset `call_cancelled` and send `AbortExport` with `cancel = None` so `abort_export`
+        // still runs on the plugin even when the export was cancelled, allowing cleanup.
+        if let Some(w) = guard.worker.as_ref() {
+            w.channel.reset_call_cancelled();
+        }
         let call_id = self.pool.next_call_id();
-        let res = self.pool.run_callback_rpc::<(), (), _>(
-            &mut guard,
-            call_id,
-            RpcOp::AbortExport,
-            &(),
-            None,
-            |pkt, ch, _| {
-                self.pool
-                    .dispatch_export_callback(pkt, ch, &mut *self.sink, None)
-            },
-        );
+        let mut host_cancelled = false;
+        let res = {
+            let mut handler = ExportAbortRpcHandler {
+                pool: self.pool,
+                sink: &mut *self.sink,
+            };
+            self.pool.run_callback_rpc::<(), (), _>(
+                &mut guard,
+                call_id,
+                RpcOp::AbortExport,
+                &(),
+                &mut host_cancelled,
+                &mut handler,
+            )
+        };
         if let Err(err) = res {
-            let _ = self
-                .pool
-                .handle_rpc_failure(guard, err, self.cancel.map(CancelSignal::Flag));
+            let _ = self.pool.handle_rpc_failure_with_cancel_state(
+                guard,
+                err,
+                self.cancel.map(CancelSignal::Flag),
+                self.sink.is_cancelled(),
+            );
         }
     }
 
@@ -1723,17 +1816,22 @@ impl OutOfProcessExportSession<'_> {
         };
         let call_id = self.pool.next_call_id();
         let sig = self.cancel.map(CancelSignal::Flag);
-        let res = self.pool.run_callback_rpc::<Req, (), _>(
-            &mut guard,
-            call_id,
-            op,
-            req,
-            sig,
-            |pkt, ch, _| {
-                self.pool
-                    .dispatch_export_callback(pkt, ch, &mut *self.sink, sig)
-            },
-        );
+        let mut host_cancelled = false;
+        let res = {
+            let mut handler = ExportRpcHandler {
+                pool: self.pool,
+                sink: &mut *self.sink,
+                cancel: sig,
+            };
+            self.pool.run_callback_rpc::<Req, (), _>(
+                &mut guard,
+                call_id,
+                op,
+                req,
+                &mut host_cancelled,
+                &mut handler,
+            )
+        };
         match res {
             Ok(()) => {
                 self.guard = Some(guard);
@@ -1747,7 +1845,9 @@ impl OutOfProcessExportSession<'_> {
             }
             Err(err @ RpcCallError::Ipc(_)) => {
                 self.finished = true;
-                Err(self.pool.handle_rpc_failure(guard, err, sig))
+                Err(self
+                    .pool
+                    .handle_rpc_failure_with_cancel_state(guard, err, sig, host_cancelled))
             }
         }
     }
@@ -1762,6 +1862,175 @@ impl Drop for OutOfProcessExportSession<'_> {
 enum RpcCallError {
     Ipc(IpcFault),
     Plugin(PluginError),
+}
+
+trait RpcCallbackHandler {
+    fn is_cancelled(&self) -> bool;
+    fn on_callback(
+        &mut self,
+        pkt: &RpcPacketRef<'_>,
+        ch: &mut ShmChannel,
+        cb_read_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), RpcCallError>;
+}
+
+struct SimpleRpcHandler<'a> {
+    cancel: Option<CancelSignal<'a>>,
+}
+
+impl RpcCallbackHandler for SimpleRpcHandler<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(CancelSignal::is_cancelled)
+    }
+
+    fn on_callback(
+        &mut self,
+        pkt: &RpcPacketRef<'_>,
+        _ch: &mut ShmChannel,
+        _cb_read_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), RpcCallError> {
+        Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
+            "unexpected callback {:?} during simple RPC",
+            pkt.op
+        ))))
+    }
+}
+
+struct ExtractRpcHandler<'a, 'b> {
+    pool: &'b OutOfProcessPool,
+    source: &'b mut dyn RuntimeExtractorSource,
+    cache: &'b mut ReadAheadCache,
+    sink: &'b mut dyn RuntimeExtractorSink<'a>,
+    children: &'b mut BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>>,
+    next_child_id: &'b mut u64,
+    cancel: Option<CancelSignal<'b>>,
+}
+
+impl RpcCallbackHandler for ExtractRpcHandler<'_, '_> {
+    fn is_cancelled(&self) -> bool {
+        self.sink.is_cancelled() || self.cancel.is_some_and(CancelSignal::is_cancelled)
+    }
+
+    fn on_callback(
+        &mut self,
+        pkt: &RpcPacketRef<'_>,
+        ch: &mut ShmChannel,
+        cb_read_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), RpcCallError> {
+        self.pool.dispatch_extract_callback(
+            pkt,
+            ch,
+            cb_read_buf,
+            self.source,
+            self.cache,
+            self.sink,
+            self.children,
+            self.next_child_id,
+            self.cancel,
+        )
+    }
+}
+
+struct SourceOnlyRpcHandler<'a> {
+    pool: &'a OutOfProcessPool,
+    source: &'a mut dyn RuntimeExtractorSource,
+    cache: &'a mut ReadAheadCache,
+    cancel: Option<CancelSignal<'a>>,
+}
+
+impl RpcCallbackHandler for SourceOnlyRpcHandler<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(CancelSignal::is_cancelled)
+    }
+
+    fn on_callback(
+        &mut self,
+        pkt: &RpcPacketRef<'_>,
+        ch: &mut ShmChannel,
+        cb_read_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), RpcCallError> {
+        self.pool.dispatch_source_only_callback(
+            pkt,
+            ch,
+            cb_read_buf,
+            self.source,
+            self.cache,
+            self.cancel,
+        )
+    }
+}
+
+struct ArchiveResolveRpcHandler<'a, 'b> {
+    pool: &'b OutOfProcessPool,
+    source: &'b mut dyn RuntimeExtractorSource,
+    cache: &'b mut ReadAheadCache,
+    children: &'b mut BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>>,
+    cancel: Option<CancelSignal<'b>>,
+}
+
+impl RpcCallbackHandler for ArchiveResolveRpcHandler<'_, '_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(CancelSignal::is_cancelled)
+    }
+
+    fn on_callback(
+        &mut self,
+        pkt: &RpcPacketRef<'_>,
+        ch: &mut ShmChannel,
+        cb_read_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), RpcCallError> {
+        self.pool.dispatch_archive_resolve_callback(
+            pkt,
+            ch,
+            cb_read_buf,
+            self.source,
+            self.cache,
+            self.children,
+            self.cancel,
+        )
+    }
+}
+
+struct ExportRpcHandler<'a> {
+    pool: &'a OutOfProcessPool,
+    sink: &'a mut dyn RuntimeExportSink,
+    cancel: Option<CancelSignal<'a>>,
+}
+
+impl RpcCallbackHandler for ExportRpcHandler<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.sink.is_cancelled() || self.cancel.is_some_and(CancelSignal::is_cancelled)
+    }
+
+    fn on_callback(
+        &mut self,
+        pkt: &RpcPacketRef<'_>,
+        ch: &mut ShmChannel,
+        _cb_read_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), RpcCallError> {
+        self.pool
+            .dispatch_export_callback(pkt, ch, self.sink, self.cancel)
+    }
+}
+
+struct ExportAbortRpcHandler<'a> {
+    pool: &'a OutOfProcessPool,
+    sink: &'a mut dyn RuntimeExportSink,
+}
+
+impl RpcCallbackHandler for ExportAbortRpcHandler<'_> {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    fn on_callback(
+        &mut self,
+        pkt: &RpcPacketRef<'_>,
+        ch: &mut ShmChannel,
+        _cb_read_buf: &mut Zeroizing<Vec<u8>>,
+    ) -> Result<(), RpcCallError> {
+        self.pool.dispatch_export_callback(pkt, ch, self.sink, None)
+    }
 }
 
 struct WorkerGuard<'a> {
@@ -1866,6 +2135,9 @@ fn send_cb_ok<T: Serialize>(
     deadline: Duration,
     cancel: Option<CancelSignal<'_>>,
 ) -> Result<(), RpcCallError> {
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        ch.set_call_cancelled();
+    }
     ch.send_rpc_with_cancel(
         FrameStatus::Ok,
         pkt.call_id,
@@ -1886,6 +2158,9 @@ fn send_cb_err(
     deadline: Duration,
     cancel: Option<CancelSignal<'_>>,
 ) -> Result<(), RpcCallError> {
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        ch.set_call_cancelled();
+    }
     let status = match err {
         PluginError::PluginInitFailed { status, .. }
         | PluginError::PluginInvocationFailed { status, .. } => *status,
@@ -2075,6 +2350,77 @@ mod tests {
         assert_eq!(
             cargo_test_profile_dir(Path::new("/repo/target/angryscan")),
             None
+        );
+    }
+
+    #[test]
+    fn host_never_trusts_worker_spoofed_call_cancelled_in_shm_header() {
+        let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+        let cfg = OutOfProcessPoolConfig {
+            effective_cpu_threads: 1,
+            max_oop_workers: 1,
+            host_binary_override: Some(PathBuf::from("/nonexistent-unused")),
+            ..OutOfProcessPoolConfig::default()
+        };
+        let pool = OutOfProcessPool::new(
+            "test.val.spoof_cancel",
+            PluginKind::Validator,
+            PathBuf::from("/unused.so"),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+            governor,
+            cfg,
+        )
+        .expect("create pool");
+
+        let codec = ShmFrameCodec::new(pool.max_frame_payload_bytes, pool.frame_deadline);
+        let (host_ch, child_args, post_spawn) =
+            ShmChannel::create_host(codec).expect("create host shm channel");
+        let mut child_ch = ShmChannel::attach_child(&child_args, codec).expect("attach child");
+        std::mem::forget(post_spawn);
+
+        let dummy_child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy sleep child");
+        {
+            let mut slots = pool.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.idle.clear();
+            slots.idle.push_back(Some(OopWorker {
+                child: dummy_child,
+                channel: host_ch,
+                rx_buf: Zeroizing::new(Vec::new()),
+                cb_read_buf: Zeroizing::new(Vec::new()),
+            }));
+        }
+
+        let t = thread::spawn(move || {
+            let _ = child_ch
+                .recv_frame(Some(Duration::from_secs(2)), None)
+                .expect("recv ValidateBatch");
+            // Simulate malicious child writing `call_cancelled = 1` at offset 16 of `ShmHeader`
+            // and closing channel without replying, attempting to evade `PluginSupervisor` fault.
+            let child_arc = Arc::new(Mutex::new(child_ch));
+            let cancel_view = ShmChannel::cancel_handle(&child_arc);
+            assert!(!cancel_view.is_cancelled());
+            child_arc
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .close();
+        });
+
+        let err = pool
+            .validate_batch("ru.inn", &[b"A"], None)
+            .expect_err("closed worker channel must fail");
+        t.join().expect("join mock worker");
+        assert!(matches!(err, PluginError::Ipc(_)));
+        assert_eq!(
+            pool.fault_summary().fault_count,
+            1,
+            "host must record supervisor fault when host did not initiate cancel"
         );
     }
 }

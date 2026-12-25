@@ -19,7 +19,7 @@ use crate::native_in_process::{LoadedNativePlugin, NativeInProcessRuntime};
 use crate::oop::containment::apply_child_containment_with_limits;
 use crate::oop::protocol::{
     MAX_OOP_BULK_CHUNK_BYTES, RpcAnalyzeBatchReq, RpcAnalyzeBatchResp, RpcBeginExportReq,
-    RpcCapsResp, RpcCbCancelledResp, RpcCbChildIdReq, RpcCbChildWriteReqRef, RpcCbEmitChunkReqRef,
+    RpcCapsResp, RpcCbChildIdReq, RpcCbChildWriteReqRef, RpcCbEmitChunkReqRef,
     RpcCbEmitProgressReq, RpcCbEmitRecordBatchReqRef, RpcCbEscalateReq, RpcCbOpenChildReq,
     RpcCbOpenChildResp, RpcCbPushLocatorReq, RpcCbReadAtReq, RpcCbReadReq, RpcCbReadResp,
     RpcCbSkipReq, RpcErrorBody, RpcExportSinkWriteReqRef, RpcExtractReq, RpcExtractResp,
@@ -28,7 +28,7 @@ use crate::oop::protocol::{
     RpcValidateBatchResp, RpcWriteDistinctReq, RpcWriteFindingReq, RpcWriteObjectReq,
     decode_rpc_body, decode_rpc_packet_borrowed,
 };
-use crate::oop::shm::{ChildTransportArgs, ShmChannel, scrub_and_reset_scratch};
+use crate::oop::shm::{ChildTransportArgs, ShmCancelHandle, ShmChannel, scrub_and_reset_scratch};
 use crate::types::{
     RuntimeChildStream, RuntimeExportSink, RuntimeExtractorSink, RuntimeExtractorSource,
     RuntimeOffsetMap, RuntimeProgressInfo, RuntimeRecordField,
@@ -162,6 +162,7 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
     let channel = ShmChannel::attach_child(&parsed.transport, codec)
         .map_err(|e| format!("SHM attach failed: {e}"))?;
     let channel = Arc::new(Mutex::new(channel));
+    let cancel_handle = ShmChannel::cancel_handle(&channel);
 
     let mut rx_buf = Zeroizing::new(Vec::new());
 
@@ -257,6 +258,7 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
                     };
                     let mut sink = RpcSinkProxy {
                         channel: Arc::clone(&channel),
+                        cancel_handle: cancel_handle.clone(),
                         call_id,
                         stream_id,
                     };
@@ -335,6 +337,7 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
                 handle_export_session(
                     &plugin,
                     &channel,
+                    cancel_handle.clone(),
                     &mut rx_buf,
                     call_id,
                     stream_id,
@@ -413,6 +416,7 @@ fn run_host_inner(args: &[String]) -> Result<(), String> {
 fn handle_export_session(
     plugin: &LoadedNativePlugin,
     channel: &Arc<Mutex<ShmChannel>>,
+    cancel_handle: ShmCancelHandle,
     rx_buf: &mut Zeroizing<Vec<u8>>,
     begin_call_id: u64,
     begin_stream_id: u64,
@@ -429,6 +433,7 @@ fn handle_export_session(
     let active_call_id = Arc::new(Mutex::new(begin_call_id));
     let sink = Box::new(RpcExportSinkProxy {
         channel: Arc::clone(channel),
+        cancel_handle,
         call_id: Arc::clone(&active_call_id),
         stream_id: begin_stream_id,
     });
@@ -811,6 +816,7 @@ impl RuntimeChildStream for RpcChildProxy {
 
 struct RpcSinkProxy {
     channel: Arc<Mutex<ShmChannel>>,
+    cancel_handle: ShmCancelHandle,
     call_id: u64,
     stream_id: u64,
 }
@@ -964,19 +970,13 @@ impl RuntimeExtractorSink<'static> for RpcSinkProxy {
     }
 
     fn is_cancelled(&self) -> bool {
-        invoke_host_cb::<(), RpcCbCancelledResp>(
-            &self.channel,
-            self.call_id,
-            self.stream_id,
-            RpcOp::CbCheckCancelled,
-            &(),
-        )
-        .map_or(true, |r| r.cancelled)
+        self.cancel_handle.is_cancelled()
     }
 }
 
 struct RpcExportSinkProxy {
     channel: Arc<Mutex<ShmChannel>>,
+    cancel_handle: ShmCancelHandle,
     call_id: Arc<Mutex<u64>>,
     stream_id: u64,
 }
@@ -1009,14 +1009,6 @@ impl RuntimeExportSink for RpcExportSinkProxy {
     }
 
     fn is_cancelled(&self) -> bool {
-        let call_id = *self.call_id.lock().unwrap_or_else(PoisonError::into_inner);
-        invoke_host_cb::<(), RpcCbCancelledResp>(
-            &self.channel,
-            call_id,
-            self.stream_id,
-            RpcOp::CbExportCheckCancelled,
-            &(),
-        )
-        .map_or(true, |r| r.cancelled)
+        self.cancel_handle.is_cancelled()
     }
 }

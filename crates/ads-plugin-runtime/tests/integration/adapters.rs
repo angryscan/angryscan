@@ -1130,6 +1130,7 @@ fn plugin_extractor_adapter_progress_commits_and_resets_stall_watchdog_in_scan_p
 
 #[cfg(unix)]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn plugin_extractor_adapter_oop_pause_via_cancel_callback_does_not_penalize_supervisor() {
     use ads_plugin_runtime::{OutOfProcessPool, OutOfProcessPoolConfig};
     use std::time::{Duration, Instant};
@@ -1138,10 +1139,85 @@ fn plugin_extractor_adapter_oop_pause_via_cancel_callback_does_not_penalize_supe
     let host_bin = crate::native_out_of_process::plugin_host_bin_path();
     let so_path = crate::c_fixtures::extractor_cdylib_path().to_path_buf();
 
-    let cfg = OutOfProcessPoolConfig {
+    // 1. Cooperative plugin (`cancel_wait`) with `frame_deadline = 5s`: Pause via `CancelToken::Callback`
+    //    sets `ShmHeader::call_cancelled` cooperatively without SIGKILL, interrupting promptly (< 1s)
+    //    and keeping the single worker process alive for subsequent calls!
+    let coop_cfg = OutOfProcessPoolConfig {
         effective_cpu_threads: 1,
         max_oop_workers: 1,
         frame_deadline: Duration::from_secs(5),
+        host_binary_override: Some(host_bin.clone()),
+        ..OutOfProcessPoolConfig::default()
+    };
+    let coop_pool = Arc::new(
+        OutOfProcessPool::new(
+            "test.oop.pause.coop",
+            ads_plugin::PluginKind::Extractor,
+            so_path.clone(),
+            tmp.path().to_path_buf(),
+            b"{}".to_vec(),
+            test_governor(),
+            coop_cfg,
+        )
+        .expect("create cooperative OutOfProcessPool"),
+    );
+    let coop_adapter = PluginExtractorAdapter::from_backend(
+        "test.oop.pause.coop",
+        ExtractorTier::PluginNative,
+        "mock",
+        Arc::clone(&coop_pool) as Arc<dyn ExtractorRuntimeBackend>,
+    )
+    .expect("from_backend");
+
+    let coop_paused = Arc::new(AtomicBool::new(false));
+    let coop_trigger = Arc::clone(&coop_paused);
+    let t_coop = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        coop_trigger.store(true, Ordering::SeqCst);
+    });
+    let coop_cb = || coop_paused.load(Ordering::Acquire);
+    let mut coop_input = ExtractInput::from_slice(b"TESTFMT");
+    let coop_ctx = ExtractContext::new(test_governor())
+        .with_extension("cancel_wait")
+        .with_cancel_callback(&coop_cb);
+    let mut coop_sink = CaptureSink::default();
+    let mut coop_emitter = AttemptEmitter::new(&mut coop_sink, None);
+
+    let coop_started = Instant::now();
+    let coop_err = coop_adapter
+        .extract(&mut coop_input, &coop_ctx, &mut coop_emitter)
+        .expect_err("Pause via CancelToken::Callback must cancel cooperative OOP worker");
+    let coop_elapsed = coop_started.elapsed();
+    t_coop.join().unwrap();
+
+    assert!(matches!(coop_err, ExtractError::Cancelled));
+    assert!(
+        coop_elapsed < Duration::from_secs(1),
+        "Cooperative cancel must complete well before 5s frame_deadline, took {coop_elapsed:?}"
+    );
+    assert_eq!(coop_pool.fault_summary().fault_count, 0);
+    assert_eq!(
+        coop_pool.spawned_worker_count(),
+        1,
+        "cooperative cancel must NOT SIGKILL/respawn the worker"
+    );
+
+    // Subsequent extraction reuses the same live worker cleanly (`call_cancelled` reset to 0).
+    let mut ok_input = ExtractInput::from_slice(b"TESTFMT:after-pause");
+    let ok_ctx = ExtractContext::new(test_governor());
+    let mut ok_sink = CaptureSink::default();
+    let mut ok_emitter = AttemptEmitter::new(&mut ok_sink, None);
+    coop_adapter
+        .extract(&mut ok_input, &ok_ctx, &mut ok_emitter)
+        .expect("worker must remain healthy and reusable after cooperative pause");
+    assert_eq!(coop_pool.spawned_worker_count(), 1);
+
+    // 2. Uncooperative hung plugin (`hang` infinite sleep loop): SIGKILL is reserved strictly for
+    //    `frame_deadline`, and still records 0 supervisor faults when Pause/Cancel is active.
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        frame_deadline: Duration::from_millis(250),
         host_binary_override: Some(host_bin),
         ..OutOfProcessPoolConfig::default()
     };
@@ -1170,7 +1246,7 @@ fn plugin_extractor_adapter_oop_pause_via_cancel_callback_does_not_penalize_supe
     let paused = Arc::new(AtomicBool::new(false));
     let paused_trigger = Arc::clone(&paused);
     let trigger_thread = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(60));
         paused_trigger.store(true, Ordering::SeqCst);
     });
 
@@ -1184,9 +1260,9 @@ fn plugin_extractor_adapter_oop_pause_via_cancel_callback_does_not_penalize_supe
     let mut emitter = AttemptEmitter::new(&mut sink, None);
 
     let started = Instant::now();
-    let err = adapter
-        .extract(&mut input, &ctx, &mut emitter)
-        .expect_err("Pause via CancelToken::Callback must cancel hung OOP worker");
+    let err = adapter.extract(&mut input, &ctx, &mut emitter).expect_err(
+        "Pause via CancelToken::Callback must cancel hung OOP worker at frame_deadline",
+    );
     let elapsed = started.elapsed();
     trigger_thread.join().unwrap();
 
@@ -1196,7 +1272,7 @@ fn plugin_extractor_adapter_oop_pause_via_cancel_callback_does_not_penalize_supe
     );
     assert!(
         elapsed < Duration::from_secs(2),
-        "Pause must interrupt OOP wait promptly, took {elapsed:?}"
+        "Hung OOP wait must terminate at frame_deadline, took {elapsed:?}"
     );
     assert_eq!(
         pool.fault_summary().fault_count,

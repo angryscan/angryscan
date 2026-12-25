@@ -11,6 +11,7 @@
 use std::io;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ads_plugin::{
@@ -66,8 +67,16 @@ struct RingControl {
 struct ShmHeader {
     magic: AtomicU64,
     ring_capacity: AtomicU64,
-    _pad: [u8; 48],
+    call_cancelled: AtomicU32,
+    _pad: [u8; 44],
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<ShmHeader>() == SHM_HEADER_SIZE);
+    assert!(std::mem::align_of::<ShmHeader>() == 64);
+    assert!(std::mem::size_of::<RingControl>() == RING_CTRL_SIZE);
+    assert!(std::mem::align_of::<RingControl>() == 64);
+};
 
 /// Role of an endpoint attached to the dual SPSC shared-memory channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +125,56 @@ pub struct ShmChannel {
 // is used by only one thread at a time (checked out from the pool).
 #[allow(unsafe_code)]
 unsafe impl Send for ShmChannel {}
+
+/// Lock-free worker-side view of shared-memory cancellation (`ShmHeader::call_cancelled`) and
+/// ring-closure (`rx_ctrl.closed` / `tx_ctrl.closed`) atomics.
+///
+/// Holds an owning `Arc<Mutex<ShmChannel>>` so the underlying SHM mapping is guaranteed to stay
+/// alive for the lifetime of this handle without requiring mutex acquisition on every check.
+#[derive(Clone)]
+pub struct ShmCancelHandle {
+    base: NonNull<u8>,
+    role: ShmRole,
+    _owner: Arc<Mutex<ShmChannel>>,
+}
+
+// SAFETY: `ShmCancelHandle` only performs `AtomicU32::load(Ordering::Acquire)` on shared-memory
+// atomics whose mapping lifetime is pinned by `_owner: Arc<Mutex<ShmChannel>>`.
+#[allow(unsafe_code)]
+unsafe impl Send for ShmCancelHandle {}
+#[allow(unsafe_code)]
+unsafe impl Sync for ShmCancelHandle {}
+
+impl std::fmt::Debug for ShmCancelHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShmCancelHandle")
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShmCancelHandle {
+    /// Worker-side zero-IPC cancellation check: returns `true` when the host set
+    /// `ShmHeader::call_cancelled` or either SPSC ring direction was closed.
+    #[must_use]
+    #[inline]
+    #[allow(unsafe_code, clippy::cast_ptr_alignment)]
+    pub fn is_cancelled(&self) -> bool {
+        let (tx_off, rx_off) = match self.role {
+            ShmRole::Host => (H2C_CTRL_OFFSET, C2H_CTRL_OFFSET),
+            ShmRole::Child => (C2H_CTRL_OFFSET, H2C_CTRL_OFFSET),
+        };
+        // SAFETY: `_owner` pins the page-aligned `SHM_TOTAL_BYTES` mapping; offsets are 64B-aligned.
+        unsafe {
+            let hdr = &*self.base.as_ptr().cast::<ShmHeader>();
+            let rx_ctrl = &*self.base.as_ptr().add(rx_off).cast::<RingControl>();
+            let tx_ctrl = &*self.base.as_ptr().add(tx_off).cast::<RingControl>();
+            hdr.call_cancelled.load(Ordering::Acquire) != 0
+                || rx_ctrl.closed.load(Ordering::Acquire) != 0
+                || tx_ctrl.closed.load(Ordering::Acquire) != 0
+        }
+    }
+}
 
 impl std::fmt::Debug for ShmChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -377,6 +436,51 @@ impl ShmChannel {
     }
 
     #[allow(unsafe_code, clippy::cast_ptr_alignment)]
+    fn header(&self) -> &ShmHeader {
+        // SAFETY: `self.base` is page-aligned (`mmap` / `MapViewOfFile`) and `>= SHM_HEADER_SIZE`.
+        unsafe { &*self.base.as_ptr().cast::<ShmHeader>() }
+    }
+
+    /// Creates a lock-free [`ShmCancelHandle`] pinned to `owner`.
+    #[must_use]
+    pub fn cancel_handle(owner: &Arc<Mutex<Self>>) -> ShmCancelHandle {
+        let (base, role) = {
+            let ch = owner.lock().unwrap_or_else(PoisonError::into_inner);
+            (ch.base, ch.role)
+        };
+        ShmCancelHandle {
+            base,
+            role,
+            _owner: Arc::clone(owner),
+        }
+    }
+
+    /// Resets the cooperative per-call cancellation flag in `ShmHeader` to `0` (host-only).
+    #[inline]
+    pub(crate) fn reset_call_cancelled(&self) {
+        debug_assert_eq!(self.role, ShmRole::Host);
+        self.header().call_cancelled.store(0, Ordering::Release);
+    }
+
+    /// Publishes cooperative cancellation (`call_cancelled = 1`) in `ShmHeader` (host-only).
+    #[inline]
+    pub(crate) fn set_call_cancelled(&self) {
+        debug_assert_eq!(self.role, ShmRole::Host);
+        self.header().call_cancelled.store(1, Ordering::Release);
+    }
+
+    /// Worker-side zero-IPC cancellation check on `&self` (`call_cancelled || rx.closed || tx.closed`).
+    #[must_use]
+    #[inline]
+    pub fn is_call_cancelled_or_closed(&self) -> bool {
+        let (tx_ctrl, _) = self.tx_ring();
+        let (rx_ctrl, _) = self.rx_ring();
+        self.header().call_cancelled.load(Ordering::Acquire) != 0
+            || rx_ctrl.closed.load(Ordering::Acquire) != 0
+            || tx_ctrl.closed.load(Ordering::Acquire) != 0
+    }
+
+    #[allow(unsafe_code, clippy::cast_ptr_alignment)]
     fn tx_ring(&self) -> (&RingControl, *mut u8) {
         let (ctrl_off, data_off) = match self.role {
             ShmRole::Host => (H2C_CTRL_OFFSET, H2C_DATA_OFFSET),
@@ -429,6 +533,22 @@ impl ShmChannel {
         deadline: Option<Duration>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<u64, IpcFault> {
+        let probe = || cancel.is_some_and(CancelSignal::is_cancelled);
+        self.send_frame_with_probe(
+            status,
+            payload,
+            deadline,
+            cancel.as_ref().map(|_| &probe as &dyn Fn() -> bool),
+        )
+    }
+
+    pub(crate) fn send_frame_with_probe(
+        &mut self,
+        status: FrameStatus,
+        payload: &[u8],
+        deadline: Option<Duration>,
+        cancel_probe: Option<&dyn Fn() -> bool>,
+    ) -> Result<u64, IpcFault> {
         let seq = self.tx_seq;
         if let Err(err) = self
             .codec
@@ -437,7 +557,7 @@ impl ShmChannel {
             scrub_and_reset_scratch(&mut self.tx_scratch);
             return Err(err);
         }
-        self.transmit_tx_scratch(seq, payload.len(), deadline, cancel)
+        self.transmit_tx_scratch(seq, payload.len(), deadline, cancel_probe)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -450,6 +570,29 @@ impl ShmChannel {
         value: &T,
         deadline: Option<Duration>,
         cancel: Option<CancelSignal<'_>>,
+    ) -> Result<u64, IpcFault> {
+        let probe = || cancel.is_some_and(CancelSignal::is_cancelled);
+        self.send_rpc_with_probe(
+            status,
+            call_id,
+            stream_id,
+            op,
+            value,
+            deadline,
+            cancel.as_ref().map(|_| &probe as &dyn Fn() -> bool),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_rpc_with_probe<T: serde::Serialize>(
+        &mut self,
+        status: FrameStatus,
+        call_id: u64,
+        stream_id: u64,
+        op: RpcOp,
+        value: &T,
+        deadline: Option<Duration>,
+        cancel_probe: Option<&dyn Fn() -> bool>,
     ) -> Result<u64, IpcFault> {
         if let Err(err) = encode_rpc_into(&mut self.rpc_scratch, call_id, stream_id, op, value) {
             scrub_and_reset_scratch(&mut self.rpc_scratch);
@@ -465,7 +608,7 @@ impl ShmChannel {
             scrub_and_reset_scratch(&mut self.tx_scratch);
             return Err(err);
         }
-        self.transmit_tx_scratch(seq, payload_len, deadline, cancel)
+        self.transmit_tx_scratch(seq, payload_len, deadline, cancel_probe)
     }
 
     fn transmit_tx_scratch(
@@ -473,7 +616,7 @@ impl ShmChannel {
         seq: u64,
         payload_len: usize,
         deadline: Option<Duration>,
-        cancel: Option<CancelSignal<'_>>,
+        cancel_probe: Option<&dyn Fn() -> bool>,
     ) -> Result<u64, IpcFault> {
         if self.tx_scratch.len() > SHM_RING_CAPACITY {
             scrub_and_reset_scratch(&mut self.tx_scratch);
@@ -491,10 +634,16 @@ impl ShmChannel {
             let need = frame_slice.len() as u64;
 
             loop {
-                if cancel.is_some_and(CancelSignal::is_cancelled) {
-                    return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
-                        "cancelled",
-                    )));
+                if cancel_probe.is_some_and(|f| f()) {
+                    if self.role == ShmRole::Host {
+                        // Cooperative cancel signal via `ShmHeader::call_cancelled` without
+                        // immediate SIGKILL; `deadline` remains the hard kill backstop.
+                        self.set_call_cancelled();
+                    } else {
+                        return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
+                            "cancelled",
+                        )));
+                    }
                 }
                 if ctrl.closed.load(Ordering::Acquire) != 0 {
                     return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
@@ -564,9 +713,14 @@ impl ShmChannel {
     where
         F: FnOnce(DecodedFrameRef<'_>) -> Result<T, IpcFault>,
     {
+        let probe = || cancel.is_some_and(CancelSignal::is_cancelled);
         let mut rx_buf = std::mem::replace(&mut self.rx_scratch, Zeroizing::new(Vec::new()));
         let res = self
-            .recv_frame_into(&mut rx_buf, deadline, cancel)
+            .recv_frame_into_with_probe(
+                &mut rx_buf,
+                deadline,
+                cancel.as_ref().map(|_| &probe as &dyn Fn() -> bool),
+            )
             .and_then(f);
         scrub_and_reset_scratch(&mut rx_buf);
         self.rx_scratch = rx_buf;
@@ -582,13 +736,32 @@ impl ShmChannel {
         deadline: Option<Duration>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<DecodedFrameRef<'b>, IpcFault> {
+        let probe = || cancel.is_some_and(CancelSignal::is_cancelled);
+        self.recv_frame_into_with_probe(
+            frame_buf,
+            deadline,
+            cancel.as_ref().map(|_| &probe as &dyn Fn() -> bool),
+        )
+    }
+
+    pub(crate) fn recv_frame_into_with_probe<'b>(
+        &mut self,
+        frame_buf: &'b mut Zeroizing<Vec<u8>>,
+        deadline: Option<Duration>,
+        cancel_probe: Option<&dyn Fn() -> bool>,
+    ) -> Result<DecodedFrameRef<'b>, IpcFault> {
         scrub_and_reset_scratch(frame_buf);
         let start = Instant::now();
         let (ctrl, data_ptr) = self.rx_ring();
 
         // 1. Wait until at least 24-byte header is available.
-        let read_pos =
-            self.wait_for_bytes(ctrl, SHM_FRAME_HEADER_LEN as u64, start, deadline, cancel)?;
+        let read_pos = self.wait_for_bytes(
+            ctrl,
+            SHM_FRAME_HEADER_LEN as u64,
+            start,
+            deadline,
+            cancel_probe,
+        )?;
         let mut header = [0u8; SHM_FRAME_HEADER_LEN];
         read_ring_bytes(data_ptr, read_pos, &mut header);
 
@@ -618,7 +791,7 @@ impl ShmChannel {
         }
 
         // 2. Wait until full frame is available.
-        let _ = self.wait_for_bytes(ctrl, total_len as u64, start, deadline, cancel)?;
+        let _ = self.wait_for_bytes(ctrl, total_len as u64, start, deadline, cancel_probe)?;
 
         frame_buf.resize(total_len, 0);
         read_ring_bytes(data_ptr, read_pos, &mut frame_buf[..total_len]);
@@ -656,7 +829,7 @@ impl ShmChannel {
         need: u64,
         start: Instant,
         deadline: Option<Duration>,
-        cancel: Option<CancelSignal<'_>>,
+        cancel_probe: Option<&dyn Fn() -> bool>,
     ) -> Result<u64, IpcFault> {
         loop {
             let read_pos = ctrl.read_pos.load(Ordering::Relaxed);
@@ -664,10 +837,16 @@ impl ShmChannel {
             if write_pos.saturating_sub(read_pos) >= need {
                 return Ok(read_pos);
             }
-            if cancel.is_some_and(CancelSignal::is_cancelled) {
-                return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
-                    "cancelled",
-                )));
+            if cancel_probe.is_some_and(|f| f()) {
+                if self.role == ShmRole::Host {
+                    // Cooperative cancellation: publish `call_cancelled = 1` in `ShmHeader`
+                    // without immediate SIGKILL; reserve SIGKILL strictly for `deadline`.
+                    self.set_call_cancelled();
+                } else {
+                    return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
+                        "cancelled",
+                    )));
+                }
             }
             if ctrl.closed.load(Ordering::Acquire) != 0 {
                 // Re-check write_pos once more after observing closed.
@@ -703,6 +882,9 @@ impl ShmChannel {
                 return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
                     "peer process terminated (EOF on notify channel)",
                 )));
+            }
+            if self.role == ShmRole::Host && cancel_probe.is_some_and(|f| f()) {
+                self.set_call_cancelled();
             }
         }
     }
@@ -1073,5 +1255,29 @@ mod tests {
             "expected capacity to shrink below {oversized}, got {}",
             buf.capacity()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_cancel_handle_observes_call_cancelled_reset_and_channel_close_with_zero_ipc() {
+        let codec = ShmFrameCodec::default();
+        let (host_ch, child_args, post_spawn) =
+            ShmChannel::create_host(codec).expect("create host shm");
+        let child_ch = ShmChannel::attach_child(&child_args, codec).expect("attach child shm");
+        std::mem::forget(post_spawn);
+
+        let child_arc = Arc::new(Mutex::new(child_ch));
+        let cancel_handle = ShmChannel::cancel_handle(&child_arc);
+        assert!(!cancel_handle.is_cancelled());
+
+        host_ch.set_call_cancelled();
+        assert!(cancel_handle.is_cancelled());
+
+        host_ch.reset_call_cancelled();
+        assert!(!cancel_handle.is_cancelled());
+
+        // Host closing its transmit ring must immediately surface as cancelled on worker.
+        host_ch.close();
+        assert!(cancel_handle.is_cancelled());
     }
 }
