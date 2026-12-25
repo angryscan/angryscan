@@ -4,8 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ads_detect::{
-    DetectError, DetectionScratch, RecordField, scan_record_with_analyzers,
-    scan_text_with_analyzers,
+    DetectError, DetectionScratch, scan_record_with_analyzers, scan_text_with_analyzers,
 };
 use ads_extract::{
     CandidateMatch, ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome,
@@ -15,7 +14,9 @@ use ads_sink::{
     ActiveObjectHandle, ErrorKind, FindingRecord, ObjectScanSummary, ObjectStatus, SinkError,
     SourceCheckpoint, TelemetryTracker, WorkerResultWriter,
 };
-use ads_types::{DetectorId, Hmac256, LocatorSegment, ObjectFlags, PluginFaultSummary, Severity};
+use ads_types::{
+    DetectorId, Hmac256, LocatorSegment, ObjectFlags, PluginFaultSummary, RecordField, Severity,
+};
 
 use crate::distinct::BoundedDistinctCounter;
 use crate::source::{DataSource, DiscoveredObject, SequentialReader};
@@ -26,10 +27,13 @@ use super::config::{PipelineError, PipelineShared};
 use super::emitter::{
     BatchEmitter, estimate_finding_record_bytes, estimate_plugin_fault_bytes, max_batch_target,
 };
-pub(crate) use super::finding_builder::{
-    build_finding_record, is_utf8_span_leaf, is_xml_element_range_locator, update_accum,
+use super::finding_builder::{
+    STACK_RECORD_FIELDS_CAP, record_scan_output_for_fields, record_scan_output_for_text,
 };
-use super::finding_builder::{record_scan_output_for_fields, record_scan_output_for_text};
+pub(crate) use super::finding_builder::{
+    build_finding_record, build_finding_record_with_buf, is_utf8_span_leaf,
+    is_xml_element_range_locator, update_accum,
+};
 use super::record_stream::process_record_stream_object;
 use super::text_overlap::{
     PendingFlushError, PendingTailState, StreamLocatorMeta, classify_chunk_meta,
@@ -373,6 +377,7 @@ fn run_extract_phase(
         stats: ObjectScanAccum::default(),
         root_pending_tail: PendingTailState::default(),
         child_frames: Vec::new(),
+        norm_buf: String::new(),
         fatal_sink_error: None,
         fatal_detect_error: None,
         deferred_object_error: None,
@@ -862,12 +867,36 @@ pub(super) struct PipelineExtractSink<'a, 'b> {
     pub(super) stats: ObjectScanAccum,
     pub(super) root_pending_tail: PendingTailState,
     pub(super) child_frames: Vec<ChildAttemptFrame>,
+    pub(super) norm_buf: String,
     pub(super) fatal_sink_error: Option<SinkError>,
     pub(super) fatal_detect_error: Option<DetectError>,
     pub(super) deferred_object_error: Option<ErrorKind>,
 }
 
 impl<'b> PipelineExtractSink<'_, 'b> {
+    fn check_ready_for_event(&self) -> Result<(), ExtractError> {
+        if let Some(err) = &self.fatal_sink_error {
+            return Err(ExtractError::Sink(err.clone()));
+        }
+        if let Some(kind) = self.deferred_object_error {
+            return Err(ExtractError::Aborted(kind));
+        }
+        if let Some(err) = &self.fatal_detect_error {
+            let kind = match err {
+                DetectError::PlanMismatch { .. } => ErrorKind::PluginError,
+                _ => ErrorKind::QuotaExceeded,
+            };
+            return Err(ExtractError::Aborted(kind));
+        }
+        if self.shared.is_cancelling() || self.shared.is_pausing() {
+            return Err(ExtractError::Cancelled);
+        }
+        if self.watchdog.is_some_and(ObjectStallWatchdog::is_stalled) {
+            return Err(ExtractError::Aborted(ErrorKind::StallTimeout));
+        }
+        Ok(())
+    }
+
     fn stage_target<'s>(&'s mut self) -> FindingsStageTarget<'s, 'b> {
         if let Some(frame) = self.child_frames.last_mut() {
             FindingsStageTarget::Child(&mut frame.storage)
@@ -985,18 +1014,24 @@ impl<'b> PipelineExtractSink<'_, 'b> {
             let object_id = self.object_id;
             let source_uri = self.source_uri;
             let shared = self.shared;
-            let mut target = self.stage_target();
-            if let Err(err) = record_scan_output_for_text(
-                object_id,
-                source_uri,
-                text,
-                locator_segments,
-                base_offset,
-                offset_map,
-                output,
-                shared,
-                &mut target,
-            ) {
+            let mut norm_buf = std::mem::take(&mut self.norm_buf);
+            let res = {
+                let mut target = self.stage_target();
+                record_scan_output_for_text(
+                    object_id,
+                    source_uri,
+                    text,
+                    locator_segments,
+                    base_offset,
+                    offset_map,
+                    output,
+                    shared,
+                    &mut target,
+                    &mut norm_buf,
+                )
+            };
+            self.norm_buf = norm_buf;
+            if let Err(err) = res {
                 self.fatal_sink_error = Some(err.clone());
                 return Err(ExtractError::Sink(err));
             }
@@ -1051,14 +1086,24 @@ impl<'b> PipelineExtractSink<'_, 'b> {
         if let Some(wd) = self.watchdog {
             wd.touch();
         }
-        let detect_fields: Vec<RecordField<'_>> = fields
-            .iter()
-            .map(OwnedRecordField::as_detect_field)
-            .collect();
+        let mut stack_fields = [RecordField::new("", ""); STACK_RECORD_FIELDS_CAP];
+        let heap_fields: Vec<RecordField<'_>>;
+        let detect_fields: &[RecordField<'_>] = if fields.len() <= STACK_RECORD_FIELDS_CAP {
+            for (dst, src) in stack_fields.iter_mut().zip(fields.iter()) {
+                *dst = src.as_detect_field();
+            }
+            &stack_fields[..fields.len()]
+        } else {
+            heap_fields = fields
+                .iter()
+                .map(OwnedRecordField::as_detect_field)
+                .collect();
+            &heap_fields
+        };
         let output = match scan_record_with_analyzers(
             &self.shared.plan,
             self.scratch,
-            &detect_fields,
+            detect_fields,
             self.shared.config.scan_profile,
             self.shared.config.custom_validator_ref(),
             &self.shared.config.analyzer_backends,
@@ -1075,15 +1120,21 @@ impl<'b> PipelineExtractSink<'_, 'b> {
         let object_id = self.object_id;
         let source_uri = self.source_uri;
         let shared = self.shared;
-        let mut target = self.stage_target();
-        if let Err(err) = record_scan_output_for_fields(
-            object_id,
-            source_uri,
-            fields,
-            output,
-            shared,
-            &mut target,
-        ) {
+        let mut norm_buf = std::mem::take(&mut self.norm_buf);
+        let res = {
+            let mut target = self.stage_target();
+            record_scan_output_for_fields(
+                object_id,
+                source_uri,
+                fields,
+                output,
+                shared,
+                &mut target,
+                &mut norm_buf,
+            )
+        };
+        self.norm_buf = norm_buf;
+        if let Err(err) = res {
             self.fatal_sink_error = Some(err.clone());
             return Err(ExtractError::Sink(err));
         }
@@ -1092,26 +1143,13 @@ impl<'b> PipelineExtractSink<'_, 'b> {
 }
 
 impl ExtractSink for PipelineExtractSink<'_, '_> {
+    fn on_record_batch_slice(&mut self, fields: &[OwnedRecordField]) -> Result<(), ExtractError> {
+        self.check_ready_for_event()?;
+        self.handle_record_batch(fields)
+    }
+
     fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
-        if let Some(err) = &self.fatal_sink_error {
-            return Err(ExtractError::Sink(err.clone()));
-        }
-        if let Some(kind) = self.deferred_object_error {
-            return Err(ExtractError::Aborted(kind));
-        }
-        if let Some(err) = &self.fatal_detect_error {
-            let kind = match err {
-                DetectError::PlanMismatch { .. } => ErrorKind::PluginError,
-                _ => ErrorKind::QuotaExceeded,
-            };
-            return Err(ExtractError::Aborted(kind));
-        }
-        if self.shared.is_cancelling() || self.shared.is_pausing() {
-            return Err(ExtractError::Cancelled);
-        }
-        if self.watchdog.is_some_and(ObjectStallWatchdog::is_stalled) {
-            return Err(ExtractError::Aborted(ErrorKind::StallTimeout));
-        }
+        self.check_ready_for_event()?;
         match event {
             ExtractEvent::Progress {
                 scanned_bytes_delta,

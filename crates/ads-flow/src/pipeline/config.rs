@@ -15,7 +15,7 @@ use ads_sink::{
     ErrorKind, IncrementalBaseline, ObjectScanSummary, ObjectStatus, ResultSink, ResumeState,
     ScanLifecycleState, SinkError, SkipReason, TelemetryTracker,
 };
-use ads_types::{IncludeRawValues, ReadPlan, compute_key_id, sanitize_uri};
+use ads_types::{IncludeRawValues, ReadPlan, ValueHmacHasher, sanitize_uri};
 
 use crate::watchdog::{CoarseClock, ObjectStallWatchdog};
 
@@ -519,7 +519,7 @@ fn write_json_str(w: &mut impl Write, s: &str) -> io::Result<()> {
 
 pub(crate) struct PipelineShared<'a> {
     pub(crate) config: &'a PipelineConfig,
-    pub(crate) key_id: [u8; 32],
+    pub(crate) value_hmac_hasher: ValueHmacHasher,
     pub(crate) active_epoch: u32,
     pub(crate) plan: Arc<DetectionPlan>,
     pub(crate) registry: Arc<ExtractorRegistry>,
@@ -591,9 +591,10 @@ impl<'a> PipelineShared<'a> {
         let extractor_cpu_threads = config.effective_extractor_cpu_threads();
         let cpu_thread_limiter = Arc::new(CpuThreadLimiter::new(extractor_cpu_threads));
         let has_external_extractors = registry.has_external_extractors();
+        let value_hmac_hasher = ValueHmacHasher::new(&config.master_key);
         Self {
             config,
-            key_id: compute_key_id(&config.master_key),
+            value_hmac_hasher,
             active_epoch,
             plan,
             registry,

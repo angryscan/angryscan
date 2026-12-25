@@ -13,7 +13,8 @@ use ads_types::{DetectorId, FindingFlags, LocatorSegment, StreamOverlapWindow};
 use super::config::{ContextStorePolicy, MAX_STORED_CONTEXT_BYTES, PipelineShared};
 use super::context::{ContextSpan, ContextSpanIndex, build_sanitized_context_with_index};
 use super::extract_sink::{
-    FindingsStageTarget, build_finding_record, is_utf8_span_leaf, is_xml_element_range_locator,
+    FindingsStageTarget, build_finding_record_with_buf, is_utf8_span_leaf,
+    is_xml_element_range_locator,
 };
 
 const HTML_MAX_MERGED_RANGE_BYTES: u64 = 256 * 1024;
@@ -943,6 +944,7 @@ impl PendingTailState {
         let hits = u64::try_from(flushed.len()).unwrap_or(u64::MAX);
         target.add_preliminary_hits(hits);
 
+        let mut norm_buf = String::new();
         for f in flushed {
             let meta = if f.start >= prefix_start_stream && f.end <= window_end_stream {
                 let rel_s = usize::try_from(f.start - prefix_start_stream).unwrap_or(0);
@@ -962,7 +964,7 @@ impl PendingTailState {
             } else {
                 continue;
             };
-            let record = build_finding_record(
+            let record = build_finding_record_with_buf(
                 object_id,
                 source_uri,
                 meta.segments,
@@ -974,6 +976,7 @@ impl PendingTailState {
                 f.confidence_bp,
                 meta.sanitized_context,
                 shared,
+                &mut norm_buf,
             );
             target
                 .push_finding(record)

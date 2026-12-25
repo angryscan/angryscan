@@ -343,13 +343,29 @@ const fn is_csv_supported_encoding(encoding: TextEncoding) -> bool {
     )
 }
 
-pub(crate) fn decode_csv_cell(bytes: &[u8], encoding: TextEncoding) -> String {
+fn decode_csv_cell_into(bytes: &[u8], encoding: TextEncoding, out: &mut String) {
+    out.clear();
+    if out.capacity() > MAX_RETAINED_CELL_CAPACITY && bytes.len() <= 1024 {
+        out.shrink_to(1024);
+    }
+    if bytes.is_empty() {
+        return;
+    }
     match encoding {
         TextEncoding::Windows1251 | TextEncoding::Koi8R | TextEncoding::Windows1252 => {
             let (cow, _) = encoding.encoding_rs().decode_without_bom_handling(bytes);
-            cow.into_owned()
+            out.push_str(&cow);
         }
-        _ => sanitize_utf8_with_sub(bytes).into_owned(),
+        _ => match sanitize_utf8_with_sub(bytes) {
+            std::borrow::Cow::Borrowed(valid) => out.push_str(valid),
+            std::borrow::Cow::Owned(sanitized) => {
+                if out.capacity() == 0 {
+                    *out = sanitized;
+                } else {
+                    out.push_str(&sanitized);
+                }
+            }
+        },
     }
 }
 
@@ -583,6 +599,9 @@ fn read_head_random_access(
     Ok(buf)
 }
 
+const MAX_RETAINED_CELL_CAPACITY: usize = 4096;
+const HEADER_STACK_COLS: usize = 32;
+
 #[derive(Debug)]
 pub(crate) struct RowOutput {
     pub(crate) fields: Vec<OwnedRecordField>,
@@ -593,6 +612,170 @@ pub(crate) struct RowOutput {
 pub(crate) enum ParseRowOutcome {
     Complete { next_pos: usize, row: RowOutput },
     Incomplete { end_state: StripeQuoteState },
+}
+
+enum ParseRowSlotOutcome {
+    Complete {
+        next_pos: usize,
+        col_count: usize,
+        is_blank: bool,
+    },
+    Incomplete {
+        end_state: StripeQuoteState,
+    },
+}
+
+#[derive(Default)]
+struct RowSlotBuffer {
+    slots: Vec<OwnedRecordField>,
+    unescape_scratch: Vec<u8>,
+}
+
+impl RowSlotBuffer {
+    fn set_headers(&mut self, headers: &[String]) {
+        for (col, slot) in self.slots.iter_mut().enumerate() {
+            slot.name.clear();
+            if !headers.is_empty() {
+                if let Some(h) = headers.get(col) {
+                    slot.name.push_str(h);
+                } else {
+                    use std::fmt::Write as _;
+                    let _ = write!(slot.name, "col_{}", col + 1);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_slot(&mut self, col: usize, headers: &[String]) -> &mut OwnedRecordField {
+        while self.slots.len() <= col {
+            let idx = self.slots.len();
+            self.slots.push(OwnedRecordField {
+                name: column_name(headers, idx),
+                value: String::new(),
+                locator_segments: Vec::with_capacity(1),
+                offset_map: None,
+            });
+        }
+        &mut self.slots[col]
+    }
+
+    #[inline]
+    fn set_single_file_range(segs: &mut Vec<LocatorSegment>, start: u64, end: u64) {
+        if segs.len() == 1 {
+            segs[0] = LocatorSegment::FileByteRange { start, end };
+        } else {
+            segs.clear();
+            segs.push(LocatorSegment::FileByteRange { start, end });
+        }
+    }
+
+    fn set_escaped_csv_cell_range(
+        segs: &mut Vec<LocatorSegment>,
+        row_index: u32,
+        col_idx: u32,
+        start: u64,
+        end: u64,
+    ) {
+        if segs.len() == 2
+            && let LocatorSegment::SpreadsheetCell { sheet, row, col } = &mut segs[0]
+            && sheet == "csv"
+        {
+            *row = row_index;
+            *col = col_idx;
+            segs[1] = LocatorSegment::FileByteRange { start, end };
+            return;
+        }
+        segs.clear();
+        segs.push(LocatorSegment::SpreadsheetCell {
+            sheet: String::from("csv"),
+            row: row_index,
+            col: col_idx,
+        });
+        segs.push(LocatorSegment::FileByteRange { start, end });
+    }
+
+    #[inline]
+    fn write_mapped_field(
+        &mut self,
+        col: usize,
+        headers: &[String],
+        raw_bytes: &[u8],
+        raw_start: u64,
+        raw_end: u64,
+        encoding: TextEncoding,
+    ) {
+        let slot = self.ensure_slot(col, headers);
+        Self::set_single_file_range(&mut slot.locator_segments, raw_start, raw_end);
+        if encoding.is_utf8() {
+            decode_csv_cell_into(raw_bytes, encoding, &mut slot.value);
+            slot.offset_map = None;
+        } else {
+            let decoded = decode_slice_with_map(raw_bytes, raw_start, encoding);
+            slot.value = decoded.text;
+            slot.offset_map = Some(decoded.offset_map);
+        }
+    }
+
+    fn write_quoted_field(
+        &mut self,
+        col: usize,
+        headers: &[String],
+        content: &[u8],
+        span: &QuotedFieldSpan,
+        encoding: TextEncoding,
+    ) {
+        if span.has_escaped_quotes {
+            let raw_s = span
+                .base_offset
+                .saturating_add(u64::try_from(span.field_start).unwrap_or(u64::MAX));
+            let raw_e = span
+                .base_offset
+                .saturating_add(u64::try_from(span.raw_cell_end).unwrap_or(u64::MAX));
+            self.ensure_slot(col, headers);
+            let Self {
+                slots,
+                unescape_scratch,
+            } = self;
+            let slot = &mut slots[col];
+            unescape_quoted_field_into(content, encoding, unescape_scratch, &mut slot.value);
+            if unescape_scratch.capacity() > MAX_RETAINED_CELL_CAPACITY {
+                unescape_scratch.clear();
+                unescape_scratch.shrink_to(MAX_RETAINED_CELL_CAPACITY);
+            }
+            slot.offset_map = None;
+            Self::set_escaped_csv_cell_range(
+                &mut slot.locator_segments,
+                span.row_index,
+                span.col_idx,
+                raw_s,
+                raw_e,
+            );
+        } else {
+            let c_s = span
+                .base_offset
+                .saturating_add(u64::try_from(span.content_start).unwrap_or(u64::MAX));
+            let c_e = span
+                .base_offset
+                .saturating_add(u64::try_from(span.content_end).unwrap_or(u64::MAX));
+            self.write_mapped_field(col, headers, content, c_s, c_e, encoding);
+        }
+    }
+
+    fn write_empty_eof_field(&mut self, col: usize, headers: &[String], abs_pos: u64) {
+        let slot = self.ensure_slot(col, headers);
+        slot.value.clear();
+        if slot.value.capacity() > MAX_RETAINED_CELL_CAPACITY {
+            slot.value.shrink_to(MAX_RETAINED_CELL_CAPACITY);
+        }
+        slot.offset_map = None;
+        Self::set_single_file_range(&mut slot.locator_segments, abs_pos, abs_pos);
+    }
+
+    fn into_owned_fields(mut self, col_count: usize) -> Vec<OwnedRecordField> {
+        self.slots.truncate(col_count);
+        self.slots
+    }
 }
 
 #[inline]
@@ -607,8 +790,14 @@ fn column_name(headers: &[String], col: usize) -> String {
     }
 }
 
-fn unescape_quoted_field(content: &[u8], encoding: TextEncoding) -> String {
-    let mut unescaped = Vec::with_capacity(content.len());
+fn unescape_quoted_field_into(
+    content: &[u8],
+    encoding: TextEncoding,
+    unescaped: &mut Vec<u8>,
+    out: &mut String,
+) {
+    unescaped.clear();
+    unescaped.reserve(content.len());
     let mut pos = 0usize;
     while pos < content.len() {
         let Some(q_rel) = memchr(b'"', &content[pos..]) else {
@@ -625,7 +814,7 @@ fn unescape_quoted_field(content: &[u8], encoding: TextEncoding) -> String {
             pos = q + 1;
         }
     }
-    decode_csv_cell(&unescaped, encoding)
+    decode_csv_cell_into(unescaped, encoding, out);
 }
 
 struct QuotedFieldSpan {
@@ -639,71 +828,10 @@ struct QuotedFieldSpan {
     has_escaped_quotes: bool,
 }
 
-fn build_mapped_csv_field(
-    col_name: String,
-    raw_bytes: &[u8],
-    raw_start: u64,
-    raw_end: u64,
-    encoding: TextEncoding,
-) -> OwnedRecordField {
-    let locator = vec![LocatorSegment::FileByteRange {
-        start: raw_start,
-        end: raw_end,
-    }];
-    if encoding.is_utf8() {
-        let text = decode_csv_cell(raw_bytes, encoding);
-        OwnedRecordField::new(col_name, text, locator)
-    } else {
-        let decoded = decode_slice_with_map(raw_bytes, raw_start, encoding);
-        OwnedRecordField::new(col_name, decoded.text, locator)
-            .with_offset_map(Some(decoded.offset_map))
-    }
-}
-
-fn build_quoted_record_field(
-    col_name: String,
-    content: &[u8],
-    span: &QuotedFieldSpan,
-    encoding: TextEncoding,
-) -> OwnedRecordField {
-    if span.has_escaped_quotes {
-        let unescaped = unescape_quoted_field(content, encoding);
-        let raw_s = span
-            .base_offset
-            .saturating_add(u64::try_from(span.field_start).unwrap_or(u64::MAX));
-        let raw_e = span
-            .base_offset
-            .saturating_add(u64::try_from(span.raw_cell_end).unwrap_or(u64::MAX));
-        OwnedRecordField::new(
-            col_name,
-            unescaped,
-            vec![
-                LocatorSegment::SpreadsheetCell {
-                    sheet: String::from("csv"),
-                    row: span.row_index,
-                    col: span.col_idx,
-                },
-                LocatorSegment::FileByteRange {
-                    start: raw_s,
-                    end: raw_e,
-                },
-            ],
-        )
-    } else {
-        let c_s = span
-            .base_offset
-            .saturating_add(u64::try_from(span.content_start).unwrap_or(u64::MAX));
-        let c_e = span
-            .base_offset
-            .saturating_add(u64::try_from(span.content_end).unwrap_or(u64::MAX));
-        build_mapped_csv_field(col_name, content, c_s, c_e, encoding)
-    }
-}
-
 enum FieldStep {
     NextCol(usize),
     RowEnd(usize),
-    Outcome(ParseRowOutcome),
+    Outcome(ParseRowSlotOutcome),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -717,7 +845,7 @@ fn finish_quoted_field(
     headers: &[String],
     row_index: u32,
     col_idx: u32,
-    fields: &mut Vec<OwnedRecordField>,
+    row_buf: &mut RowSlotBuffer,
     is_eof: bool,
     encoding: TextEncoding,
 ) -> FieldStep {
@@ -728,7 +856,7 @@ fn finish_quoted_field(
             (t, Some(buf[t]))
         } else {
             if !is_eof {
-                return FieldStep::Outcome(ParseRowOutcome::Incomplete {
+                return FieldStep::Outcome(ParseRowSlotOutcome::Incomplete {
                     end_state: StripeQuoteState::OutsideMidField,
                 });
             }
@@ -752,13 +880,13 @@ fn finish_quoted_field(
         col_idx,
         has_escaped_quotes,
     };
-    let field = build_quoted_record_field(
-        column_name(headers, col_idx as usize),
+    row_buf.write_quoted_field(
+        col_idx as usize,
+        headers,
         &buf[quote_open + 1..close_idx],
         &span,
         encoding,
     );
-    fields.push(field);
 
     match term_kind {
         Some(b'\n') => FieldStep::RowEnd(term_pos + 1),
@@ -786,7 +914,7 @@ fn incomplete_quote_step(
             first_nl_after_open_abs,
         }
     };
-    FieldStep::Outcome(ParseRowOutcome::Incomplete { end_state })
+    FieldStep::Outcome(ParseRowSlotOutcome::Incomplete { end_state })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -798,7 +926,7 @@ fn parse_quoted_field(
     headers: &[String],
     row_index: u32,
     col_idx: u32,
-    fields: &mut Vec<OwnedRecordField>,
+    row_buf: &mut RowSlotBuffer,
     is_eof: bool,
     encoding: TextEncoding,
 ) -> FieldStep {
@@ -807,22 +935,21 @@ fn parse_quoted_field(
     let mut has_escaped_quotes = false;
     let mut first_nl_in_quote: Option<usize> = None;
 
-    let recover =
-        |first_nl: Option<usize>, known_nl: Option<usize>, f: &mut Vec<OwnedRecordField>| {
-            FieldStep::Outcome(recover_unclosed_quoted_field(
-                buf,
-                quote_open,
-                first_nl,
-                known_nl,
-                base_offset,
-                delimiter,
-                headers,
-                std::mem::take(f),
-                col_idx,
-                is_eof,
-                encoding,
-            ))
-        };
+    let recover = |first_nl: Option<usize>, known_nl: Option<usize>, rb: &mut RowSlotBuffer| {
+        FieldStep::Outcome(recover_unclosed_quoted_field(
+            buf,
+            quote_open,
+            first_nl,
+            known_nl,
+            base_offset,
+            delimiter,
+            headers,
+            rb,
+            col_idx,
+            is_eof,
+            encoding,
+        ))
+    };
 
     loop {
         let search_limit = (quote_open + 1 + MAX_QUOTED_FIELD_BYTES + 2).min(buf.len());
@@ -835,7 +962,7 @@ fn parse_quoted_field(
                     false,
                 );
             }
-            return recover(first_nl_in_quote, None, fields);
+            return recover(first_nl_in_quote, None, row_buf);
         };
 
         let idx = scan + rel;
@@ -846,14 +973,14 @@ fn parse_quoted_field(
                 first_nl_in_quote = Some(idx);
             }
             if idx.saturating_sub(quote_open + 1) > MAX_QUOTED_FIELD_BYTES {
-                return recover(first_nl_in_quote, Some(idx), fields);
+                return recover(first_nl_in_quote, Some(idx), row_buf);
             }
             scan = idx + 1;
             continue;
         }
 
         if idx.saturating_sub(quote_open + 1) > MAX_QUOTED_FIELD_BYTES {
-            return recover(first_nl_in_quote, None, fields);
+            return recover(first_nl_in_quote, None, row_buf);
         }
 
         if idx + 1 >= buf.len() {
@@ -870,13 +997,13 @@ fn parse_quoted_field(
                 col_idx,
                 has_escaped_quotes,
             };
-            let field = build_quoted_record_field(
-                column_name(headers, col_idx as usize),
+            row_buf.write_quoted_field(
+                col_idx as usize,
+                headers,
                 &buf[quote_open + 1..idx],
                 &field_meta,
                 encoding,
             );
-            fields.push(field);
             return FieldStep::RowEnd(buf.len());
         }
 
@@ -896,7 +1023,7 @@ fn parse_quoted_field(
             headers,
             row_index,
             col_idx,
-            fields,
+            row_buf,
             is_eof,
             encoding,
         );
@@ -904,101 +1031,91 @@ fn parse_quoted_field(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn parse_unquoted_field(
     buf: &[u8],
     field_start: usize,
     base_offset: u64,
     delimiter: u8,
-    col_name: String,
-    fields: &mut Vec<OwnedRecordField>,
+    col: usize,
+    headers: &[String],
+    row_buf: &mut RowSlotBuffer,
     is_eof: bool,
     encoding: TextEncoding,
-) -> Result<usize, ParseRowOutcome> {
-    let mut scan = field_start;
-    loop {
-        let Some(rel) = memchr3(delimiter, b'"', b'\n', &buf[scan..]) else {
-            if !is_eof {
-                return Err(ParseRowOutcome::Incomplete {
-                    end_state: StripeQuoteState::OutsideMidField,
-                });
-            }
-            push_unquoted_field(
-                buf,
-                field_start,
-                buf.len(),
-                base_offset,
-                col_name,
-                fields,
-                encoding,
-            );
-            return Err(ParseRowOutcome::Complete {
-                next_pos: buf.len(),
-                row: RowOutput {
-                    fields: std::mem::take(fields),
-                    is_blank: false,
-                },
-            });
-        };
-        let hit = scan + rel;
-        let ch = buf[hit];
-        if ch == b'"' {
-            scan = hit + 1;
-            continue;
-        }
-        if ch == b'\n' {
-            let raw_end = if hit > field_start && buf[hit - 1] == b'\r' {
-                hit - 1
-            } else {
-                hit
-            };
-            push_unquoted_field(
-                buf,
-                field_start,
-                raw_end,
-                base_offset,
-                col_name,
-                fields,
-                encoding,
-            );
-            return Err(ParseRowOutcome::Complete {
-                next_pos: hit + 1,
-                row: RowOutput {
-                    fields: std::mem::take(fields),
-                    is_blank: false,
-                },
+) -> Result<usize, ParseRowSlotOutcome> {
+    let Some(rel) = memchr2(delimiter, b'\n', &buf[field_start..]) else {
+        if !is_eof {
+            return Err(ParseRowSlotOutcome::Incomplete {
+                end_state: StripeQuoteState::OutsideMidField,
             });
         }
-        push_unquoted_field(
+        write_unquoted_slot(
             buf,
             field_start,
-            hit,
+            buf.len(),
             base_offset,
-            col_name,
-            fields,
+            col,
+            headers,
+            row_buf,
             encoding,
         );
-        return Ok(hit + 1);
+        return Err(ParseRowSlotOutcome::Complete {
+            next_pos: buf.len(),
+            col_count: col + 1,
+            is_blank: false,
+        });
+    };
+    let hit = field_start + rel;
+    if buf[hit] == b'\n' {
+        let raw_end = if hit > field_start && buf[hit - 1] == b'\r' {
+            hit - 1
+        } else {
+            hit
+        };
+        write_unquoted_slot(
+            buf,
+            field_start,
+            raw_end,
+            base_offset,
+            col,
+            headers,
+            row_buf,
+            encoding,
+        );
+        return Err(ParseRowSlotOutcome::Complete {
+            next_pos: hit + 1,
+            col_count: col + 1,
+            is_blank: false,
+        });
     }
+    write_unquoted_slot(
+        buf,
+        field_start,
+        hit,
+        base_offset,
+        col,
+        headers,
+        row_buf,
+        encoding,
+    );
+    Ok(hit + 1)
 }
 
-fn push_unquoted_field(
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn write_unquoted_slot(
     buf: &[u8],
     start: usize,
     end: usize,
     base_offset: u64,
-    col_name: String,
-    fields: &mut Vec<OwnedRecordField>,
+    col: usize,
+    headers: &[String],
+    row_buf: &mut RowSlotBuffer,
     encoding: TextEncoding,
 ) {
     let s = base_offset.saturating_add(u64::try_from(start).unwrap_or(u64::MAX));
     let e = base_offset.saturating_add(u64::try_from(end).unwrap_or(u64::MAX));
-    fields.push(build_mapped_csv_field(
-        col_name,
-        &buf[start..end],
-        s,
-        e,
-        encoding,
-    ));
+    row_buf.write_mapped_field(col, headers, &buf[start..end], s, e, encoding);
 }
 
 /// Parses a single RFC-4180 row starting at `row_start` in `buf` (whose byte 0 sits at `base_offset`).
@@ -1015,46 +1132,78 @@ pub(crate) fn parse_single_row(
     is_eof: bool,
     encoding: TextEncoding,
 ) -> ParseRowOutcome {
+    let mut row_buf = RowSlotBuffer::default();
+    match parse_row_into_slots(
+        buf,
+        row_start,
+        base_offset,
+        delimiter,
+        headers,
+        row_index,
+        is_eof,
+        encoding,
+        &mut row_buf,
+    ) {
+        ParseRowSlotOutcome::Complete {
+            next_pos,
+            col_count,
+            is_blank,
+        } => ParseRowOutcome::Complete {
+            next_pos,
+            row: RowOutput {
+                fields: row_buf.into_owned_fields(col_count),
+                is_blank,
+            },
+        },
+        ParseRowSlotOutcome::Incomplete { end_state } => ParseRowOutcome::Incomplete { end_state },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_row_into_slots(
+    buf: &[u8],
+    row_start: usize,
+    base_offset: u64,
+    delimiter: u8,
+    headers: &[String],
+    row_index: u32,
+    is_eof: bool,
+    encoding: TextEncoding,
+    row_buf: &mut RowSlotBuffer,
+) -> ParseRowSlotOutcome {
     if row_start >= buf.len() {
-        return ParseRowOutcome::Incomplete {
+        return ParseRowSlotOutcome::Incomplete {
             end_state: StripeQuoteState::Outside,
         };
     }
 
     let mut pos = row_start;
     let mut col = 0u32;
-    let mut fields = Vec::with_capacity(headers.len().max(4));
     let mut ended_with_delimiter = false;
 
     loop {
         if pos >= buf.len() {
             if !is_eof {
-                return ParseRowOutcome::Incomplete {
+                return ParseRowSlotOutcome::Incomplete {
                     end_state: StripeQuoteState::Outside,
                 };
             }
             if ended_with_delimiter {
                 let abs_pos = base_offset.saturating_add(u64::try_from(pos).unwrap_or(u64::MAX));
-                fields.push(OwnedRecordField::new(
-                    column_name(headers, col as usize),
-                    String::new(),
-                    vec![LocatorSegment::FileByteRange {
-                        start: abs_pos,
-                        end: abs_pos,
-                    }],
-                ));
-                return ParseRowOutcome::Complete {
+                let col_usize = col as usize;
+                row_buf.write_empty_eof_field(col_usize, headers, abs_pos);
+                return ParseRowSlotOutcome::Complete {
                     next_pos: pos,
-                    row: RowOutput {
-                        fields,
-                        is_blank: false,
-                    },
+                    col_count: col_usize + 1,
+                    is_blank: false,
                 };
             }
-            let is_blank = fields.is_empty() || (fields.len() == 1 && fields[0].value.is_empty());
-            return ParseRowOutcome::Complete {
+            let col_count = col as usize;
+            let is_blank = col_count == 0 || (col_count == 1 && row_buf.slots[0].value.is_empty());
+            return ParseRowSlotOutcome::Complete {
                 next_pos: pos,
-                row: RowOutput { fields, is_blank },
+                col_count,
+                is_blank,
             };
         }
 
@@ -1067,7 +1216,7 @@ pub(crate) fn parse_single_row(
                 headers,
                 row_index,
                 col,
-                &mut fields,
+                row_buf,
                 is_eof,
                 encoding,
             ) {
@@ -1077,25 +1226,23 @@ pub(crate) fn parse_single_row(
                     col = col.saturating_add(1);
                 }
                 FieldStep::RowEnd(next) => {
-                    return ParseRowOutcome::Complete {
+                    return ParseRowSlotOutcome::Complete {
                         next_pos: next,
-                        row: RowOutput {
-                            fields,
-                            is_blank: false,
-                        },
+                        col_count: (col as usize) + 1,
+                        is_blank: false,
                     };
                 }
                 FieldStep::Outcome(outcome) => return outcome,
             }
         } else {
-            let col_name = column_name(headers, col as usize);
             match parse_unquoted_field(
                 buf,
                 pos,
                 base_offset,
                 delimiter,
-                col_name,
-                &mut fields,
+                col as usize,
+                headers,
+                row_buf,
                 is_eof,
                 encoding,
             ) {
@@ -1105,9 +1252,14 @@ pub(crate) fn parse_single_row(
                     col = col.saturating_add(1);
                 }
                 Err(mut outcome) => {
-                    if let ParseRowOutcome::Complete { row, .. } = &mut outcome {
-                        row.is_blank = row.fields.len() == 1
-                            && row.fields[0].value.is_empty()
+                    if let ParseRowSlotOutcome::Complete {
+                        col_count,
+                        is_blank,
+                        ..
+                    } = &mut outcome
+                    {
+                        *is_blank = *col_count == 1
+                            && row_buf.slots[0].value.is_empty()
                             && !ended_with_delimiter;
                     }
                     return outcome;
@@ -1126,16 +1278,15 @@ fn recover_unclosed_quoted_field(
     base_offset: u64,
     delimiter: u8,
     headers: &[String],
-    mut fields: Vec<OwnedRecordField>,
+    row_buf: &mut RowSlotBuffer,
     mut col: u32,
     is_eof: bool,
     encoding: TextEncoding,
-) -> ParseRowOutcome {
+) -> ParseRowSlotOutcome {
     if let Some(nl_pos) = first_nl_in_quote {
         let mut pos = quote_open;
         while pos <= nl_pos {
             let field_start = pos;
-            let col_name = column_name(headers, col as usize);
             let Some(rel) = memchr2(delimiter, b'\n', &buf[pos..=nl_pos]) else {
                 break;
             };
@@ -1146,41 +1297,39 @@ fn recover_unclosed_quoted_field(
                 } else {
                     hit
                 };
-                push_unquoted_field(
+                write_unquoted_slot(
                     buf,
                     field_start,
                     raw_end,
                     base_offset,
-                    col_name,
-                    &mut fields,
+                    col as usize,
+                    headers,
+                    row_buf,
                     encoding,
                 );
-                return ParseRowOutcome::Complete {
+                return ParseRowSlotOutcome::Complete {
                     next_pos: hit + 1,
-                    row: RowOutput {
-                        fields,
-                        is_blank: false,
-                    },
+                    col_count: (col as usize) + 1,
+                    is_blank: false,
                 };
             }
-            push_unquoted_field(
+            write_unquoted_slot(
                 buf,
                 field_start,
                 hit,
                 base_offset,
-                col_name,
-                &mut fields,
+                col as usize,
+                headers,
+                row_buf,
                 encoding,
             );
             pos = hit + 1;
             col = col.saturating_add(1);
         }
-        return ParseRowOutcome::Complete {
+        return ParseRowSlotOutcome::Complete {
             next_pos: nl_pos + 1,
-            row: RowOutput {
-                fields,
-                is_blank: false,
-            },
+            col_count: col as usize,
+            is_blank: false,
         };
     }
 
@@ -1195,29 +1344,27 @@ fn recover_unclosed_quoted_field(
         } else {
             truncated_end
         };
-        let col_name = column_name(headers, col as usize);
-        push_unquoted_field(
+        write_unquoted_slot(
             buf,
             quote_open,
             raw_end,
             base_offset,
-            col_name,
-            &mut fields,
+            col as usize,
+            headers,
+            row_buf,
             encoding,
         );
-        return ParseRowOutcome::Complete {
+        return ParseRowSlotOutcome::Complete {
             next_pos: nl_pos + 1,
-            row: RowOutput {
-                fields,
-                is_blank: false,
-            },
+            col_count: (col as usize) + 1,
+            is_blank: false,
         };
     }
 
     if !is_eof {
         let quote_open_abs =
             base_offset.saturating_add(u64::try_from(quote_open).unwrap_or(u64::MAX));
-        return ParseRowOutcome::Incomplete {
+        return ParseRowSlotOutcome::Incomplete {
             end_state: StripeQuoteState::Inside {
                 quote_open_abs,
                 first_nl_after_open_abs: None,
@@ -1226,22 +1373,20 @@ fn recover_unclosed_quoted_field(
     }
 
     let truncated_end = (quote_open + MAX_QUOTED_FIELD_BYTES).min(buf.len());
-    let col_name = column_name(headers, col as usize);
-    push_unquoted_field(
+    write_unquoted_slot(
         buf,
         quote_open,
         truncated_end,
         base_offset,
-        col_name,
-        &mut fields,
+        col as usize,
+        headers,
+        row_buf,
         encoding,
     );
-    ParseRowOutcome::Complete {
+    ParseRowSlotOutcome::Complete {
         next_pos: buf.len(),
-        row: RowOutput {
-            fields,
-            is_blank: false,
-        },
+        col_count: (col as usize) + 1,
+        is_blank: false,
     }
 }
 
@@ -1327,11 +1472,14 @@ fn extract_random_access_streaming(
 
         pos_abs = pos_abs.saturating_add(u64::try_from(to_read).unwrap_or(u64::MAX));
         let at_eof = pos_abs >= total_len;
-        let snapshot = std::mem::take(&mut state.carry_bytes);
+        let mut snapshot = std::mem::take(&mut state.carry_bytes);
         let consumed =
             state.consume_rows(&snapshot, state.carry_base, delimiter, at_eof, ctx, emitter)?;
         if consumed > 0 {
-            state.carry_bytes = snapshot[consumed..].to_vec();
+            let rem = snapshot.len().saturating_sub(consumed);
+            snapshot.copy_within(consumed.., 0);
+            snapshot.truncate(rem);
+            state.carry_bytes = snapshot;
             state.carry_base = state
                 .carry_base
                 .saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
@@ -1790,6 +1938,8 @@ fn extract_random_access_utf16_streaming(
 
 struct StripedEmitState {
     headers: Vec<String>,
+    row_buf: RowSlotBuffer,
+    seam_buf: Vec<u8>,
     first_row_checked: bool,
     global_row: u32,
     emitted_rows: u64,
@@ -1801,10 +1951,27 @@ struct StripedEmitState {
     encoding: TextEncoding,
 }
 
+fn first_row_looks_like_header(fields: &[OwnedRecordField]) -> bool {
+    let mut stack_strs = [""; HEADER_STACK_COLS];
+    let heap_strs: Vec<&str>;
+    let cell_strs: &[&str] = if fields.len() <= HEADER_STACK_COLS {
+        for (dst, src) in stack_strs.iter_mut().zip(fields.iter()) {
+            *dst = src.value.as_str();
+        }
+        &stack_strs[..fields.len()]
+    } else {
+        heap_strs = fields.iter().map(|f| f.value.as_str()).collect();
+        &heap_strs
+    };
+    looks_like_header_row(cell_strs)
+}
+
 impl StripedEmitState {
-    const fn new(bom_len: u64, encoding: TextEncoding) -> Self {
+    fn new(bom_len: u64, encoding: TextEncoding) -> Self {
         Self {
             headers: Vec::new(),
+            row_buf: RowSlotBuffer::default(),
+            seam_buf: Vec::new(),
             first_row_checked: false,
             global_row: 0,
             emitted_rows: 0,
@@ -1817,16 +1984,17 @@ impl StripedEmitState {
         }
     }
 
-    fn emit_parsed_row(
+    fn emit_slot_row(
         &mut self,
-        mut fields: Vec<OwnedRecordField>,
+        col_count: usize,
         offset_map: Option<&OffsetMap>,
         emitter: &mut AttemptEmitter<'_>,
     ) -> Result<(), ExtractError> {
+        let slice = &mut self.row_buf.slots[..col_count];
         if let Some(map) = offset_map {
-            remap_utf8_fields_with_offset_map(&mut fields, map);
+            remap_utf8_fields_with_offset_map(slice, map);
         }
-        emitter.emit(ExtractEvent::RecordBatch { fields })?;
+        emitter.emit_record_batch_slice(slice)?;
         self.emitted_rows = self.emitted_rows.saturating_add(1);
         self.global_row = self.global_row.saturating_add(1);
         if self.emitted_rows % PROGRESS_ROW_INTERVAL == 0 {
@@ -1866,7 +2034,7 @@ impl StripedEmitState {
         let mut pos = start_pos;
         loop {
             ctx.check_cancelled()?;
-            match parse_single_row(
+            match parse_row_into_slots(
                 buf,
                 pos,
                 base_offset,
@@ -1875,8 +2043,13 @@ impl StripedEmitState {
                 self.global_row,
                 is_eof,
                 self.encoding,
+                &mut self.row_buf,
             ) {
-                ParseRowOutcome::Complete { next_pos, row } => {
+                ParseRowSlotOutcome::Complete {
+                    next_pos,
+                    col_count,
+                    is_blank,
+                } => {
                     let delta = if let Some(map) = offset_map {
                         let (rs, re) = map.map_utf8_span_to_raw(pos, next_pos);
                         re.saturating_sub(rs)
@@ -1887,23 +2060,25 @@ impl StripedEmitState {
                     pos = next_pos;
 
                     if !self.first_row_checked {
-                        if row.is_blank {
+                        if is_blank {
                             continue;
                         }
                         self.first_row_checked = true;
-                        let cell_strs: Vec<&str> =
-                            row.fields.iter().map(|f| f.value.as_str()).collect();
-                        if looks_like_header_row(&cell_strs) {
-                            self.headers = row.fields.into_iter().map(|f| f.value).collect();
+                        if first_row_looks_like_header(&self.row_buf.slots[..col_count]) {
+                            self.headers = self.row_buf.slots[..col_count]
+                                .iter()
+                                .map(|f| f.value.clone())
+                                .collect();
+                            self.row_buf.set_headers(&self.headers);
                             self.global_row = 1;
                         } else {
-                            self.emit_parsed_row(row.fields, offset_map, emitter)?;
+                            self.emit_slot_row(col_count, offset_map, emitter)?;
                         }
-                    } else if !row.is_blank {
-                        self.emit_parsed_row(row.fields, offset_map, emitter)?;
+                    } else if !is_blank {
+                        self.emit_slot_row(col_count, offset_map, emitter)?;
                     }
                 }
-                ParseRowOutcome::Incomplete { end_state } => {
+                ParseRowSlotOutcome::Incomplete { end_state } => {
                     self.carry_state = end_state;
                     break;
                 }
@@ -1956,82 +2131,29 @@ impl StripedEmitState {
     }
 }
 
-fn rescan_stripe_if_needed(
+fn speculative_prefix_for_carry(
     stripe_bytes: &[u8],
-    si: u64,
     delimiter: u8,
-    headers: &[String],
     carry_state: StripeQuoteState,
-    is_last_stripe: bool,
-    encoding: TextEncoding,
-) -> SpeculativeStripeScan {
-    // Speculatively scan with hypothesis `P_i = false` (entry at field start) first,
-    // then verify `E_{i-1} == P_i`.
-    let speculative = scan_stripe_speculative_with_entry_encoded(
-        stripe_bytes,
-        si,
-        delimiter,
-        headers,
-        false,
-        true,
-        is_last_stripe,
-        encoding,
-    );
-
+) -> (usize, bool) {
     match carry_state {
-        StripeQuoteState::Outside => speculative,
-        StripeQuoteState::OutsideMidField => {
-            if stripe_bytes.first() == Some(&b'"') {
-                scan_stripe_speculative_with_entry_encoded(
-                    stripe_bytes,
-                    si,
-                    delimiter,
-                    headers,
-                    false,
-                    false,
-                    is_last_stripe,
-                    encoding,
-                )
-            } else {
-                speculative
-            }
+        StripeQuoteState::Outside => {
+            find_speculative_prefix_end(stripe_bytes, delimiter, false, true)
         }
-        StripeQuoteState::Inside { .. } => scan_stripe_speculative_with_entry_encoded(
-            stripe_bytes,
-            si,
-            delimiter,
-            headers,
-            true,
-            false,
-            is_last_stripe,
-            encoding,
-        ),
+        StripeQuoteState::OutsideMidField => {
+            let at_field_start = stripe_bytes.first() != Some(&b'"');
+            find_speculative_prefix_end(stripe_bytes, delimiter, false, at_field_start)
+        }
+        StripeQuoteState::Inside { .. } => {
+            find_speculative_prefix_end(stripe_bytes, delimiter, true, false)
+        }
         StripeQuoteState::InsidePendingQuote { .. } => {
             if stripe_bytes.first() == Some(&b'"') {
-                let mut shifted = scan_stripe_speculative_with_entry_encoded(
-                    &stripe_bytes[1..],
-                    si.saturating_add(1),
-                    delimiter,
-                    headers,
-                    true,
-                    false,
-                    is_last_stripe,
-                    encoding,
-                );
-                shifted.prefix_end = shifted.prefix_end.saturating_add(1);
-                shifted.tail_start = shifted.tail_start.saturating_add(1);
-                shifted
+                let (pe, exceeded) =
+                    find_speculative_prefix_end(&stripe_bytes[1..], delimiter, true, false);
+                (pe.saturating_add(1), exceeded)
             } else {
-                scan_stripe_speculative_with_entry_encoded(
-                    stripe_bytes,
-                    si,
-                    delimiter,
-                    headers,
-                    false,
-                    false,
-                    is_last_stripe,
-                    encoding,
-                )
+                find_speculative_prefix_end(stripe_bytes, delimiter, false, false)
             }
         }
     }
@@ -2071,7 +2193,8 @@ fn process_combined_seam(
         state.flush_oversized_prefix(combined, delimiter, ctx, emitter)?;
         return Ok(());
     }
-    state.carry_bytes = combined[consumed..].to_vec();
+    state.carry_bytes.clear();
+    state.carry_bytes.extend_from_slice(&combined[consumed..]);
     state.carry_base = base_offset.saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
     if state.carry_bytes.is_empty() {
         state.carry_state = StripeQuoteState::Outside;
@@ -2119,47 +2242,15 @@ fn skip_stripe_to_newline(
     state.emit_progress_if_needed(emitter)
 }
 
-fn emit_speculative_stripe_rows(
-    state: &mut StripedEmitState,
-    stripe_bytes: &[u8],
-    speculative: SpeculativeStripeScan,
-    prefix_len: usize,
-    meta: StripeWindowMeta,
-    emitter: &mut AttemptEmitter<'_>,
-) -> Result<(), ExtractError> {
-    let row_offset = state.global_row;
-    for mut row in speculative.complete_rows {
-        let adjusted_row = row_offset.saturating_add(row.row_index);
-        adjust_row_locators(&mut row.fields, adjusted_row);
-        emitter.emit(ExtractEvent::RecordBatch { fields: row.fields })?;
-        state.emitted_rows = state.emitted_rows.saturating_add(1);
-        state.global_row = state.global_row.saturating_add(1);
+fn retain_bounded_seam_buf(mut buf: Vec<u8>) -> Vec<u8> {
+    buf.clear();
+    if buf.capacity() > 64 * 1024 {
+        buf.shrink_to(64 * 1024);
     }
-
-    let tail_start = speculative.tail_start.min(stripe_bytes.len());
-    if tail_start > prefix_len {
-        state.bytes_since_progress = state
-            .bytes_since_progress
-            .saturating_add(u64::try_from(tail_start - prefix_len).unwrap_or(u64::MAX));
-    }
-    if state.emitted_rows > 0 && state.bytes_since_progress > 0 {
-        state.emit_progress_if_needed(emitter)?;
-    }
-
-    if tail_start < stripe_bytes.len() {
-        state.carry_bytes = stripe_bytes[tail_start..].to_vec();
-        state.carry_base = meta
-            .si
-            .saturating_add(u64::try_from(tail_start).unwrap_or(u64::MAX));
-        state.carry_state = speculative.end_state;
-    } else {
-        state.carry_bytes.clear();
-        state.carry_base = meta.ei;
-        state.carry_state = StripeQuoteState::Outside;
-    }
-    Ok(())
+    buf
 }
 
+#[allow(clippy::too_many_lines)]
 fn process_subsequent_stripe(
     state: &mut StripedEmitState,
     stripe_bytes: &[u8],
@@ -2171,36 +2262,31 @@ fn process_subsequent_stripe(
         return skip_stripe_to_newline(state, stripe_bytes, meta, ctx, emitter);
     }
 
-    let speculative = rescan_stripe_if_needed(
-        stripe_bytes,
-        meta.si,
-        meta.delimiter,
-        &state.headers,
-        state.carry_state,
-        meta.is_last_stripe,
-        state.encoding,
-    );
+    let (prefix_end, prefix_exceeded_quote_limit) =
+        speculative_prefix_for_carry(stripe_bytes, meta.delimiter, state.carry_state);
 
     let quote_dist_exceeded = match state.carry_state {
         StripeQuoteState::Inside { quote_open_abs, .. }
         | StripeQuoteState::InsidePendingQuote { quote_open_abs, .. } => {
             let prefix_abs_end = meta
                 .si
-                .saturating_add(u64::try_from(speculative.prefix_end).unwrap_or(u64::MAX));
-            speculative.prefix_exceeded_quote_limit
+                .saturating_add(u64::try_from(prefix_end).unwrap_or(u64::MAX));
+            prefix_exceeded_quote_limit
                 || prefix_abs_end.saturating_sub(quote_open_abs) > MAX_QUOTED_FIELD_BYTES as u64
         }
         StripeQuoteState::Outside | StripeQuoteState::OutsideMidField => {
-            speculative.prefix_exceeded_quote_limit
+            prefix_exceeded_quote_limit
         }
     };
-    let no_newline_in_stripe = speculative.prefix_end >= stripe_bytes.len() && !meta.is_last_stripe;
+    let no_newline_in_stripe = prefix_end >= stripe_bytes.len() && !meta.is_last_stripe;
 
     if quote_dist_exceeded || no_newline_in_stripe || !state.first_row_checked {
-        let mut combined = Vec::with_capacity(state.carry_bytes.len() + stripe_bytes.len());
+        let mut combined = std::mem::take(&mut state.seam_buf);
+        combined.clear();
+        combined.reserve(state.carry_bytes.len() + stripe_bytes.len());
         combined.extend_from_slice(&state.carry_bytes);
         combined.extend_from_slice(stripe_bytes);
-        return process_combined_seam(
+        let res = process_combined_seam(
             state,
             &combined,
             state.carry_base,
@@ -2209,28 +2295,39 @@ fn process_subsequent_stripe(
             ctx,
             emitter,
         );
+        state.seam_buf = retain_bounded_seam_buf(combined);
+        return res;
     }
 
-    let prefix_len = speculative.prefix_end.min(stripe_bytes.len());
+    let prefix_len = prefix_end.min(stripe_bytes.len());
     if !state.carry_bytes.is_empty() || prefix_len > 0 {
-        let mut stitched = Vec::with_capacity(state.carry_bytes.len() + prefix_len);
+        let mut stitched = std::mem::take(&mut state.seam_buf);
+        stitched.clear();
+        stitched.reserve(state.carry_bytes.len() + prefix_len);
         stitched.extend_from_slice(&state.carry_bytes);
         stitched.extend_from_slice(&stripe_bytes[..prefix_len]);
         let seam_eof = meta.is_last_stripe && prefix_len == stripe_bytes.len();
         let checked_before = state.first_row_checked;
-        let consumed = state.consume_rows(
+        let consumed = match state.consume_rows(
             &stitched,
             state.carry_base,
             meta.delimiter,
             seam_eof,
             ctx,
             emitter,
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                state.seam_buf = retain_bounded_seam_buf(stitched);
+                return Err(err);
+            }
+        };
         if consumed != stitched.len() || checked_before != state.first_row_checked {
             let mut rest =
                 Vec::with_capacity((stitched.len() - consumed) + (stripe_bytes.len() - prefix_len));
             rest.extend_from_slice(&stitched[consumed..]);
             rest.extend_from_slice(&stripe_bytes[prefix_len..]);
+            state.seam_buf = retain_bounded_seam_buf(stitched);
             let rest_base = state
                 .carry_base
                 .saturating_add(u64::try_from(consumed).unwrap_or(u64::MAX));
@@ -2244,10 +2341,44 @@ fn process_subsequent_stripe(
                 emitter,
             );
         }
+        state.seam_buf = retain_bounded_seam_buf(stitched);
         state.carry_bytes.clear();
     }
 
-    emit_speculative_stripe_rows(state, stripe_bytes, speculative, prefix_len, meta, emitter)
+    let tail_start = if prefix_len < stripe_bytes.len() {
+        state.consume_rows_from(
+            stripe_bytes,
+            prefix_len,
+            meta.si,
+            meta.delimiter,
+            meta.is_last_stripe,
+            None,
+            ctx,
+            emitter,
+        )?
+    } else {
+        state.carry_state = StripeQuoteState::Outside;
+        stripe_bytes.len()
+    };
+
+    if state.emitted_rows > 0 && state.bytes_since_progress > 0 {
+        state.emit_progress_if_needed(emitter)?;
+    }
+
+    if tail_start < stripe_bytes.len() {
+        state.carry_bytes.clear();
+        state
+            .carry_bytes
+            .extend_from_slice(&stripe_bytes[tail_start..]);
+        state.carry_base = meta
+            .si
+            .saturating_add(u64::try_from(tail_start).unwrap_or(u64::MAX));
+    } else {
+        state.carry_bytes.clear();
+        state.carry_base = meta.ei;
+        state.carry_state = StripeQuoteState::Outside;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2277,25 +2408,29 @@ fn extract_speculative_striped(
     let stripe_ranges = build_stripe_ranges(bom_len, total_len, stripe_size);
     let num_stripes = stripe_ranges.len();
     let mut state = StripedEmitState::new(bom_len, encoding);
+    let mut stripe_buf = Vec::new();
 
-    let (s0, e0) = stripe_ranges[0];
-    let stripe0 = read_stripe(input, s0, e0)?;
-    let pos0 = state.consume_rows(&stripe0, s0, delimiter, num_stripes == 1, ctx, emitter)?;
-    if pos0 == 0 && num_stripes > 1 && stripe0.len() > MAX_QUOTED_FIELD_BYTES {
-        state.carry_base = s0;
-        state.flush_oversized_prefix(&stripe0, delimiter, ctx, emitter)?;
-    } else {
-        state.carry_bytes = stripe0[pos0..].to_vec();
-        state.carry_base = s0.saturating_add(u64::try_from(pos0).unwrap_or(u64::MAX));
+    {
+        let (s0, e0) = stripe_ranges[0];
+        let stripe0 = read_stripe_into(input, s0, e0, &mut stripe_buf)?;
+        let pos0 = state.consume_rows(stripe0, s0, delimiter, num_stripes == 1, ctx, emitter)?;
+        if pos0 == 0 && num_stripes > 1 && stripe0.len() > MAX_QUOTED_FIELD_BYTES {
+            state.carry_base = s0;
+            state.flush_oversized_prefix(stripe0, delimiter, ctx, emitter)?;
+        } else {
+            state.carry_bytes.clear();
+            state.carry_bytes.extend_from_slice(&stripe0[pos0..]);
+            state.carry_base = s0.saturating_add(u64::try_from(pos0).unwrap_or(u64::MAX));
+        }
     }
 
     for (idx, &(si, ei)) in stripe_ranges.iter().enumerate().skip(1) {
         ctx.check_cancelled()?;
-        let stripe_bytes = read_stripe(input, si, ei)?;
+        let stripe_bytes = read_stripe_into(input, si, ei, &mut stripe_buf)?;
         let is_last_stripe = idx + 1 == num_stripes;
         process_subsequent_stripe(
             &mut state,
-            &stripe_bytes,
+            stripe_bytes,
             StripeWindowMeta {
                 si,
                 ei,
@@ -2328,29 +2463,38 @@ fn extract_speculative_striped(
     })
 }
 
-fn adjust_row_locators(fields: &mut [OwnedRecordField], adjusted_row: u32) {
-    for field in fields {
-        for seg in &mut field.locator_segments {
-            if let LocatorSegment::SpreadsheetCell { row, .. } = seg {
-                *row = adjusted_row;
-            }
-        }
-    }
-}
-
-fn read_stripe(input: &ExtractInput<'_>, start: u64, end: u64) -> Result<Vec<u8>, ExtractError> {
+fn read_stripe_into<'a>(
+    input: &'a ExtractInput<'_>,
+    start: u64,
+    end: u64,
+    buf: &'a mut Vec<u8>,
+) -> Result<&'a [u8], ExtractError> {
     let len = usize::try_from(end.saturating_sub(start)).map_err(|_| {
         ExtractError::Corrupt(String::from("stripe length exceeds platform address space"))
     })?;
     if let Some(slice) = input.as_slice() {
         let s = usize::try_from(start).unwrap_or(slice.len());
         let e = usize::try_from(end).unwrap_or(slice.len()).min(slice.len());
+        return Ok(&slice[s..e]);
+    }
+    buf.resize(len, 0);
+    if len > 0 {
+        input.read_exact_at(start, &mut buf[..len])?;
+    }
+    Ok(&buf[..len])
+}
+
+fn read_stripe(input: &ExtractInput<'_>, start: u64, end: u64) -> Result<Vec<u8>, ExtractError> {
+    if let Some(slice) = input.as_slice() {
+        let _ = usize::try_from(end.saturating_sub(start)).map_err(|_| {
+            ExtractError::Corrupt(String::from("stripe length exceeds platform address space"))
+        })?;
+        let s = usize::try_from(start).unwrap_or(slice.len());
+        let e = usize::try_from(end).unwrap_or(slice.len()).min(slice.len());
         return Ok(slice[s..e].to_vec());
     }
-    let mut buf = vec![0u8; len];
-    if len > 0 {
-        input.read_exact_at(start, &mut buf)?;
-    }
+    let mut buf = Vec::new();
+    let _ = read_stripe_into(input, start, end, &mut buf)?;
     Ok(buf)
 }
 
@@ -2367,7 +2511,11 @@ fn scan_fast_scan_first_row(
     emitter: &mut AttemptEmitter<'_>,
 ) -> Result<u64, ExtractError> {
     let mut header_pos = 0usize;
-    while let ParseRowOutcome::Complete { next_pos, row } = parse_single_row(
+    while let ParseRowSlotOutcome::Complete {
+        next_pos,
+        col_count,
+        is_blank,
+    } = parse_row_into_slots(
         buf,
         header_pos,
         base_offset,
@@ -2376,18 +2524,22 @@ fn scan_fast_scan_first_row(
         0,
         is_eof,
         encoding,
+        &mut state.row_buf,
     ) {
         header_pos = next_pos;
-        if !row.is_blank {
+        if !is_blank {
             state.first_row_checked = true;
-            let cell_strs: Vec<&str> = row.fields.iter().map(|f| f.value.as_str()).collect();
             let header_end_abs = if let Some(map) = offset_map {
                 map.map_utf8_span_to_raw(next_pos, next_pos).0
             } else {
                 bom_len.saturating_add(u64::try_from(next_pos).unwrap_or(u64::MAX))
             };
-            if looks_like_header_row(&cell_strs) {
-                state.headers = row.fields.into_iter().map(|f| f.value).collect();
+            if first_row_looks_like_header(&state.row_buf.slots[..col_count]) {
+                state.headers = state.row_buf.slots[..col_count]
+                    .iter()
+                    .map(|f| f.value.clone())
+                    .collect();
+                state.row_buf.set_headers(&state.headers);
                 state.global_row = 1;
             } else {
                 let raw_delta = if offset_map.is_some() {
@@ -2396,7 +2548,7 @@ fn scan_fast_scan_first_row(
                     u64::try_from(next_pos).unwrap_or(u64::MAX)
                 };
                 state.bytes_since_progress = state.bytes_since_progress.saturating_add(raw_delta);
-                state.emit_parsed_row(row.fields, offset_map, emitter)?;
+                state.emit_slot_row(col_count, offset_map, emitter)?;
             }
             return Ok(header_end_abs);
         }

@@ -6,7 +6,7 @@ use ads_mask::mask_str_with_label;
 use ads_sink::{FindingRecord, SinkError};
 use ads_types::{
     DetectorId, FindingFlags, IncludeRawValues, Locator, LocatorSegment, MaskedPreview,
-    NORMALIZER_VERSION_V1, Normalizer, Severity, compute_value_hmac,
+    NORMALIZER_VERSION_V1, Normalizer, Severity,
 };
 
 use super::config::{ContextStorePolicy, PipelineShared};
@@ -15,6 +15,12 @@ use super::context::{
     mask_config_for_detector,
 };
 use super::extract_sink::{FindingsStageTarget, ObjectScanAccum};
+
+/// Stack-allocated [`ads_types::RecordField`] capacity covering common tabular widths (`<= 32` columns)
+/// with zero heap allocations per row.
+pub(crate) const STACK_RECORD_FIELDS_CAP: usize = 32;
+
+const MAX_RETAINED_NORM_BUF_CAPACITY: usize = 4096;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_scan_output_for_text(
@@ -27,6 +33,7 @@ pub(super) fn record_scan_output_for_text(
     output: ScanOutput,
     shared: &PipelineShared<'_>,
     target: &mut FindingsStageTarget<'_, '_>,
+    norm_buf: &mut String,
 ) -> Result<(), SinkError> {
     target.push_faults(output.plugin_faults)?;
     let hits = u64::try_from(output.findings.len()).unwrap_or(u64::MAX);
@@ -70,7 +77,7 @@ pub(super) fn record_scan_output_for_text(
             offset_map,
             &finding,
         );
-        let record = build_finding_record(
+        let record = build_finding_record_with_buf(
             object_id,
             source_uri,
             segments,
@@ -82,6 +89,7 @@ pub(super) fn record_scan_output_for_text(
             finding.confidence_bp,
             sanitized_context,
             shared,
+            norm_buf,
         );
         target.push_finding(record)?;
     }
@@ -96,6 +104,7 @@ pub(super) fn record_scan_output_for_fields(
     output: ScanOutput,
     shared: &PipelineShared<'_>,
     target: &mut FindingsStageTarget<'_, '_>,
+    norm_buf: &mut String,
 ) -> Result<(), SinkError> {
     target.push_faults(output.plugin_faults)?;
     let hits = u64::try_from(output.findings.len()).unwrap_or(u64::MAX);
@@ -121,7 +130,7 @@ pub(super) fn record_scan_output_for_fields(
             _ => None,
         };
         let segments = build_field_finding_segments(field, &finding);
-        let record = build_finding_record(
+        let record = build_finding_record_with_buf(
             object_id,
             source_uri,
             segments,
@@ -133,6 +142,7 @@ pub(super) fn record_scan_output_for_fields(
             finding.confidence_bp,
             sanitized_context,
             shared,
+            norm_buf,
         );
         target.push_finding(record)?;
     }
@@ -285,6 +295,24 @@ pub(super) fn build_field_finding_segments(
     segs
 }
 
+#[inline]
+fn normalize_borrowed_or_buf<'a>(
+    normalizer: Normalizer,
+    input: &'a str,
+    norm_buf: &'a mut String,
+) -> &'a str {
+    match normalizer {
+        Normalizer::Raw => input,
+        Normalizer::TrimWhitespace => input.trim(),
+        Normalizer::DigitsOnly if input.as_bytes().iter().all(u8::is_ascii_digit) => input,
+        Normalizer::AsciiLower if !input.as_bytes().iter().any(u8::is_ascii_uppercase) => input,
+        _ => {
+            normalizer.normalize_into(input, norm_buf);
+            norm_buf.as_str()
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_finding_record(
     object_id: u64,
@@ -298,6 +326,38 @@ pub(crate) fn build_finding_record(
     confidence_bp: u16,
     sanitized_context: Option<String>,
     shared: &PipelineShared<'_>,
+) -> FindingRecord {
+    let mut norm_buf = String::new();
+    build_finding_record_with_buf(
+        object_id,
+        source_uri,
+        segments,
+        matched_raw,
+        detector_id,
+        detector_key,
+        severity,
+        flags,
+        confidence_bp,
+        sanitized_context,
+        shared,
+        &mut norm_buf,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_finding_record_with_buf(
+    object_id: u64,
+    source_uri: &str,
+    segments: Vec<LocatorSegment>,
+    matched_raw: &str,
+    detector_id: DetectorId,
+    detector_key: &str,
+    severity: Severity,
+    flags: FindingFlags,
+    confidence_bp: u16,
+    sanitized_context: Option<String>,
+    shared: &PipelineShared<'_>,
+    norm_buf: &mut String,
 ) -> FindingRecord {
     let (normalizer, normalizer_version): (Normalizer, u16) =
         if let Some(resolved) = shared.plan.detector(detector_id) {
@@ -326,14 +386,17 @@ pub(crate) fn build_finding_record(
         };
     let mask_cfg = mask_config_for_detector(&shared.plan, detector_id);
 
-    let norm_val = normalizer.normalize(matched_raw);
-    let value_hmac = compute_value_hmac(
-        &shared.config.master_key,
-        &shared.key_id,
-        detector_key,
-        normalizer_version,
-        norm_val.as_bytes(),
-    );
+    let value_hmac = {
+        let norm_val = normalize_borrowed_or_buf(normalizer, matched_raw, norm_buf);
+        shared
+            .value_hmac_hasher
+            .compute(detector_key, normalizer_version, norm_val.as_bytes())
+    };
+    norm_buf.clear();
+    if norm_buf.capacity() > MAX_RETAINED_NORM_BUF_CAPACITY {
+        norm_buf.shrink_to(MAX_RETAINED_NORM_BUF_CAPACITY);
+    }
+
     let masked_preview = MaskedPreview::new(mask_str_with_label(
         matched_raw,
         mask_cfg.as_ref(),

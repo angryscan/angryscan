@@ -4,12 +4,21 @@ use std::fmt;
 
 use ads_sink::{ActiveObjectHandle, StructuralUnit};
 
-use crate::contracts::{ExtractError, ExtractEvent};
+use crate::contracts::{ExtractError, ExtractEvent, OwnedRecordField};
 
 /// Downstream consumer receiving committed [`ExtractEvent`] items and post-commit rollback signals.
 pub trait ExtractSink {
     /// Processes a single committed [`ExtractEvent`].
     fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError>;
+
+    /// Processes a committed borrowed slice of [`OwnedRecordField`] items without transferring
+    /// ownership of the outer vector or per-column buffers, allowing tabular extractors to reuse
+    /// row buffers across rows.
+    fn on_record_batch_slice(&mut self, fields: &[OwnedRecordField]) -> Result<(), ExtractError> {
+        self.on_event(ExtractEvent::RecordBatch {
+            fields: fields.to_vec(),
+        })
+    }
 
     /// Rolls back staged findings/state for the current object when an escalation occurs
     /// after [`AttemptEmitter::mark_committed`] was already called.
@@ -115,6 +124,26 @@ impl<'a> AttemptEmitter<'a> {
         }
 
         self.dispatch_committed(event)
+    }
+
+    /// Emits a borrowed slice of [`OwnedRecordField`] items, buffering an owned copy prior to
+    /// [`AttemptEmitter::mark_committed`] and streaming directly with zero clones once committed.
+    pub fn emit_record_batch_slice(
+        &mut self,
+        fields: &[OwnedRecordField],
+    ) -> Result<(), ExtractError> {
+        if !self.committed {
+            self.buffered_events.push(ExtractEvent::RecordBatch {
+                fields: fields.to_vec(),
+            });
+            return Ok(());
+        }
+        if let Err(err) = self.sink.on_record_batch_slice(fields) {
+            self.had_sink_error = true;
+            return Err(err);
+        }
+        self.committed_event_count = self.committed_event_count.saturating_add(1);
+        Ok(())
     }
 
     /// Commits the active extraction attempt, flushing buffered progress and events downstream.

@@ -22,7 +22,7 @@ use tempfile::NamedTempFile;
 use crate::context::{CancelToken, ExtractContext};
 use crate::contracts::{
     ChildStreamData, ExtractError, ExtractEvent, ExtractOutcome, ExtractRouteOutcome,
-    ExtractorCapabilities, ExtractorTier, FormatExtractor, ProbeMatch,
+    ExtractorCapabilities, ExtractorTier, FormatExtractor, OwnedRecordField, ProbeMatch,
 };
 use crate::emitter::{AttemptEmitter, ExtractSink};
 use crate::registry::{AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver};
@@ -1772,6 +1772,18 @@ struct RecursiveSink<'a, 'b> {
 }
 
 impl ExtractSink for RecursiveSink<'_, '_> {
+    fn on_record_batch_slice(&mut self, fields: &[OwnedRecordField]) -> Result<(), ExtractError> {
+        if self.prefix.is_empty() {
+            return self.outer_sink.on_record_batch_slice(fields);
+        }
+        let mut prefixed = fields.to_vec();
+        for field in &mut prefixed {
+            let existing = std::mem::take(&mut field.locator_segments);
+            field.locator_segments = prepend_prefix(self.prefix, existing);
+        }
+        self.outer_sink.on_record_batch_slice(&prefixed)
+    }
+
     fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
         match event {
             ExtractEvent::TextChunk {

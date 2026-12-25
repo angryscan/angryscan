@@ -2,10 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use ads_detect::{DetectError, DetectionScratch, RecordField, scan_record_with_analyzers};
+use ads_detect::{DetectError, DetectionScratch, scan_record_with_analyzers};
 use ads_extract::OwnedRecordField;
 use ads_sink::{ActiveObjectHandle, ErrorKind, SourceCheckpoint, WorkerResultWriter};
-use ads_types::ReadPlan;
+use ads_types::{ReadPlan, RecordField};
 
 use crate::source::{
     DataSource, DataSourceError, DiscoveredObject, OpenObjectOptions, OpenedObject,
@@ -19,7 +19,7 @@ use super::extract_sink::{
     ActiveObjectFinishGuard, FindingsStageTarget, ObjectScanAccum, build_completed_summary,
     emit_errored_object, emit_stall_errored_object,
 };
-use super::finding_builder::record_scan_output_for_fields;
+use super::finding_builder::{STACK_RECORD_FIELDS_CAP, record_scan_output_for_fields};
 
 const SOURCE_CHECKPOINT_ROW_INTERVAL: u64 = 10_000;
 const SOURCE_CHECKPOINT_TIME_INTERVAL: Duration = Duration::from_secs(30);
@@ -31,6 +31,7 @@ struct RecordStreamState<'a, 'b> {
     active_handle: Option<ActiveObjectHandle>,
     emitter: BatchEmitter<'b>,
     accum: ObjectScanAccum,
+    norm_buf: String,
 }
 
 impl RecordStreamState<'_, '_> {
@@ -50,14 +51,24 @@ impl RecordStreamState<'_, '_> {
             handle.set_structural(ads_sink::StructuralUnit::Rows, row_count, None);
         }
 
-        let detect_fields: Vec<RecordField<'_>> = batch
-            .iter()
-            .map(OwnedRecordField::as_detect_field)
-            .collect();
+        let mut stack_fields = [RecordField::new("", ""); STACK_RECORD_FIELDS_CAP];
+        let heap_fields: Vec<RecordField<'_>>;
+        let detect_fields: &[RecordField<'_>] = if batch.len() <= STACK_RECORD_FIELDS_CAP {
+            for (dst, src) in stack_fields.iter_mut().zip(batch.iter()) {
+                *dst = src.as_detect_field();
+            }
+            &stack_fields[..batch.len()]
+        } else {
+            heap_fields = batch
+                .iter()
+                .map(OwnedRecordField::as_detect_field)
+                .collect();
+            &heap_fields
+        };
         let output = match scan_record_with_analyzers(
             &self.shared.plan,
             self.scratch,
-            &detect_fields,
+            detect_fields,
             self.shared.config.scan_profile,
             self.shared.config.custom_validator_ref(),
             &self.shared.config.analyzer_backends,
@@ -75,8 +86,16 @@ impl RecordStreamState<'_, '_> {
             emitter: &mut self.emitter,
             flush_when_full: true,
         };
-        record_scan_output_for_fields(self.object_id, uri, batch, output, self.shared, &mut target)
-            .map_err(|err| Err(PipelineError::Sink(err)))
+        record_scan_output_for_fields(
+            self.object_id,
+            uri,
+            batch,
+            output,
+            self.shared,
+            &mut target,
+            &mut self.norm_buf,
+        )
+        .map_err(|err| Err(PipelineError::Sink(err)))
     }
 }
 
@@ -251,6 +270,7 @@ pub(super) fn process_record_stream_object(
         active_handle,
         emitter: BatchEmitter::new(writer, max_batch),
         accum,
+        norm_buf: String::new(),
     };
     let mut estimated = false;
     let mut last_checkpoint_rows = row_count;
@@ -466,4 +486,111 @@ pub(super) fn process_record_stream_object(
     }
 
     finalize_record_stream_completed(object_id, object, state, estimated, guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use ads_detect::{
+        DetectionPlan, DetectionScratch, PlanOptions, ScratchBudget, UserSigBoundary, UserSignature,
+    };
+    use ads_extract::{ExtractorRegistry, OwnedRecordField};
+    use ads_mask::MaskConfig;
+    use ads_mem::{MemoryGovernor, MemoryProfile};
+    use ads_sink::{FindingBatch, MemoryBackedResultSink, SinkError, TelemetryTracker};
+    use ads_types::Severity;
+
+    use super::*;
+    use crate::pipeline::config::PipelineConfig;
+
+    struct VecBatchWriter(Vec<FindingBatch>);
+
+    impl WorkerResultWriter for VecBatchWriter {
+        fn try_emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.0.push(batch);
+            Ok(())
+        }
+
+        fn emit_batch(&mut self, batch: FindingBatch) -> Result<(), SinkError> {
+            self.0.push(batch);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn scan_batch_handles_both_stack_fast_path_and_wide_row_heap_fallback() {
+        let mut opts = PlanOptions::default();
+        opts.user_signatures.push(UserSignature {
+            key: String::from("sig.tok"),
+            literal: String::from("TOK-WIDE-HIT"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::Substring,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+        });
+        let plan = Arc::new(
+            DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &opts).unwrap(),
+        );
+        let cfg = PipelineConfig::default();
+        let gov = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            1,
+        ));
+        let tel = Arc::new(TelemetryTracker::new());
+        let mem_sink = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov),
+            Arc::clone(&tel),
+        ));
+        let shared = PipelineShared::new(
+            &cfg,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::new()),
+            gov,
+            mem_sink,
+            tel,
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
+        let mut scratch = DetectionScratch::new(&plan, ScratchBudget::default()).unwrap();
+        let mut writer = VecBatchWriter(Vec::new());
+        let mut state = RecordStreamState {
+            object_id: 7,
+            shared: &shared,
+            scratch: &mut scratch,
+            active_handle: None,
+            emitter: BatchEmitter::new(&mut writer, 64 * 1024),
+            accum: ObjectScanAccum::default(),
+            norm_buf: String::new(),
+        };
+
+        // 1. Stack fast-path (`<= 32` columns).
+        let narrow: Vec<OwnedRecordField> = (0..8)
+            .map(|c| {
+                let val = if c == 5 { "TOK-WIDE-HIT" } else { "clean" };
+                OwnedRecordField::new(format!("col_{c}"), val, Vec::new())
+            })
+            .collect();
+        state.scan_batch("db://t", &narrow, 1).unwrap();
+
+        // 2. Heap fallback (`> 32` columns).
+        let wide: Vec<OwnedRecordField> = (0..40)
+            .map(|c| {
+                let val = if c == 37 { "TOK-WIDE-HIT" } else { "clean" };
+                OwnedRecordField::new(format!("col_{c}"), val, Vec::new())
+            })
+            .collect();
+        state.scan_batch("db://t", &wide, 2).unwrap();
+
+        assert_eq!(state.accum.occurrence_count, 2);
+        assert_eq!(state.emitter.pending_findings.len(), 2);
+    }
 }

@@ -3,8 +3,10 @@
 use std::mem::size_of;
 
 use ads_mem::{MemoryGovernor, PoolKind};
-use ads_sink::{FindingBatch, FindingRecord, ObjectScanSummary, SinkError, WorkerResultWriter};
-use ads_types::{LocatorSegment, PluginFaultSummary};
+use ads_sink::{
+    FindingBatch, FindingRecord, ObjectScanSummary, SinkError, SkipReason, WorkerResultWriter,
+};
+use ads_types::{DetectorId, LocatorSegment, PluginFaultSummary};
 
 use super::config::ObjectTelemetryWriter;
 
@@ -83,12 +85,25 @@ impl<'a> BatchEmitter<'a> {
     }
 
     pub(crate) fn flush_pending_batches(&mut self) -> Result<(), SinkError> {
+        let (tail_findings, tail_faults, _) = self.drain_full_chunks()?;
+        if !tail_findings.is_empty() || !tail_faults.is_empty() {
+            let count = u64::try_from(tail_findings.len()).unwrap_or(u64::MAX);
+            let batch = FindingBatch::new(tail_findings, Vec::new(), tail_faults);
+            self.writer.emit_batch(batch)?;
+            self.findings_emitted = self.findings_emitted.saturating_add(count);
+        }
+        Ok(())
+    }
+
+    fn drain_full_chunks(
+        &mut self,
+    ) -> Result<(Vec<FindingRecord>, Vec<PluginFaultSummary>, u64), SinkError> {
         let findings = std::mem::take(&mut self.pending_findings);
         let faults = std::mem::take(&mut self.pending_faults);
         self.pending_bytes = 0;
 
         if findings.is_empty() && faults.is_empty() {
-            return Ok(());
+            return Ok((Vec::new(), Vec::new(), 0));
         }
 
         let mut batch_findings = Vec::new();
@@ -130,14 +145,7 @@ impl<'a> BatchEmitter<'a> {
             batch_faults.push(fault);
         }
 
-        if !batch_findings.is_empty() || !batch_faults.is_empty() {
-            let count = u64::try_from(batch_findings.len()).unwrap_or(u64::MAX);
-            let batch = FindingBatch::new(batch_findings, Vec::new(), batch_faults);
-            self.writer.emit_batch(batch)?;
-            self.findings_emitted = self.findings_emitted.saturating_add(count);
-        }
-
-        Ok(())
+        Ok((batch_findings, batch_faults, batch_bytes))
     }
 
     pub(crate) fn emit_summary(
@@ -145,12 +153,42 @@ impl<'a> BatchEmitter<'a> {
         summary: ObjectScanSummary,
         object_telemetry: Option<&ObjectTelemetryWriter>,
     ) -> Result<u64, SinkError> {
-        self.flush_pending_batches()?;
+        let summary_bytes = estimate_object_summary_bytes(&summary);
+        if (self.pending_findings.is_empty() && self.pending_faults.is_empty())
+            || self.pending_bytes.saturating_add(summary_bytes) <= self.max_batch_bytes
+        {
+            if let Some(telem) = object_telemetry {
+                telem.record(&summary)?;
+            }
+            let count = u64::try_from(self.pending_findings.len()).unwrap_or(u64::MAX);
+            let batch =
+                FindingBatch::new(self.pending_findings, vec![summary], self.pending_faults);
+            self.writer.emit_batch(batch)?;
+            self.findings_emitted = self.findings_emitted.saturating_add(count);
+            return Ok(self.findings_emitted);
+        }
+
+        let (mut tail_findings, mut tail_faults, tail_bytes) = self.drain_full_chunks()?;
+        if (!tail_findings.is_empty() || !tail_faults.is_empty())
+            && tail_bytes.saturating_add(summary_bytes) > self.max_batch_bytes
+        {
+            let count = u64::try_from(tail_findings.len()).unwrap_or(u64::MAX);
+            let batch = FindingBatch::new(
+                std::mem::take(&mut tail_findings),
+                Vec::new(),
+                std::mem::take(&mut tail_faults),
+            );
+            self.writer.emit_batch(batch)?;
+            self.findings_emitted = self.findings_emitted.saturating_add(count);
+        }
+
         if let Some(telem) = object_telemetry {
             telem.record(&summary)?;
         }
-        let batch = FindingBatch::new(Vec::new(), vec![summary], Vec::new());
+        let tail_count = u64::try_from(tail_findings.len()).unwrap_or(u64::MAX);
+        let batch = FindingBatch::new(tail_findings, vec![summary], tail_faults);
         self.writer.emit_batch(batch)?;
+        self.findings_emitted = self.findings_emitted.saturating_add(tail_count);
         Ok(self.findings_emitted)
     }
 }
@@ -224,6 +262,79 @@ pub(crate) fn estimate_plugin_fault_bytes(fault: &PluginFaultSummary) -> u64 {
                 .last_error
                 .as_ref()
                 .map_or(0, |s| u64::try_from(s.len()).unwrap_or(0)),
+        )
+}
+
+fn estimate_skip_reason_bytes(reason: &SkipReason) -> u64 {
+    match reason {
+        SkipReason::EscalationUnavailable {
+            format,
+            reason,
+            suggested_plugin,
+        } => u64::try_from(format.len())
+            .unwrap_or(0)
+            .saturating_add(u64::try_from(reason.len()).unwrap_or(0))
+            .saturating_add(
+                suggested_plugin
+                    .as_ref()
+                    .map_or(0, |s| u64::try_from(s.len()).unwrap_or(0)),
+            ),
+        SkipReason::Encrypted
+        | SkipReason::BinaryUnsupported
+        | SkipReason::PreScanFiltered
+        | SkipReason::UnchangedIncremental => 0,
+    }
+}
+
+fn estimate_object_summary_bytes(summary: &ObjectScanSummary) -> u64 {
+    u64::try_from(size_of::<ObjectScanSummary>())
+        .unwrap_or(256)
+        .saturating_add(u64::try_from(summary.uri.len()).unwrap_or(0))
+        .saturating_add(
+            u64::try_from(
+                summary
+                    .detector_ids
+                    .len()
+                    .saturating_mul(size_of::<DetectorId>()),
+            )
+            .unwrap_or(0),
+        )
+        .saturating_add(
+            summary
+                .error_message
+                .as_ref()
+                .map_or(0, |s| u64::try_from(s.len()).unwrap_or(0)),
+        )
+        .saturating_add(
+            summary
+                .format
+                .as_ref()
+                .map_or(0, |s| u64::try_from(s.len()).unwrap_or(0)),
+        )
+        .saturating_add(
+            summary
+                .source_id
+                .as_ref()
+                .map_or(0, |s| u64::try_from(s.len()).unwrap_or(0)),
+        )
+        .saturating_add(
+            summary
+                .source_fingerprint
+                .as_ref()
+                .and_then(|fp| fp.etag_or_inode.as_ref())
+                .map_or(0, |s| u64::try_from(s.len()).unwrap_or(0)),
+        )
+        .saturating_add(
+            summary
+                .encoding
+                .as_ref()
+                .map_or(0, |s| u64::try_from(s.len()).unwrap_or(0)),
+        )
+        .saturating_add(
+            summary
+                .skip_reason
+                .as_ref()
+                .map_or(0, estimate_skip_reason_bytes),
         )
 }
 
@@ -303,6 +414,62 @@ mod tests {
         emitter.flush_pending_batches().unwrap();
         assert_eq!(emitter.findings_emitted, 10);
         assert!(writer.batches.len() >= 4);
+        for batch in &writer.batches {
+            assert!(
+                batch.byte_size() <= max_batch_bytes,
+                "batch byte_size {} exceeded max_batch_bytes {}",
+                batch.byte_size(),
+                max_batch_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn emit_summary_combines_pending_findings_into_single_batch_when_within_budget() {
+        use ads_sink::ObjectStatus;
+
+        let mut writer = RecordingWriter {
+            batches: Vec::new(),
+        };
+        let mut emitter = BatchEmitter::new(&mut writer, 64 * 1024);
+        emitter.push_finding(dummy_finding(0), false).unwrap();
+        emitter.push_finding(dummy_finding(1), false).unwrap();
+
+        let summary = ObjectScanSummary::new(1, String::from("file:///x"), ObjectStatus::Affected);
+        let sent_count = emitter.emit_summary(summary, None).unwrap();
+        assert_eq!(sent_count, 2);
+        assert_eq!(
+            writer.batches.len(),
+            1,
+            "pending findings and terminal summary must combine into a single emit_batch call"
+        );
+        assert_eq!(writer.batches[0].findings.len(), 2);
+        assert_eq!(writer.batches[0].object_summaries.len(), 1);
+    }
+
+    #[test]
+    fn emit_summary_respects_max_batch_bytes_when_pending_plus_summary_exceeds_budget() {
+        use ads_sink::ObjectStatus;
+
+        let mut writer = RecordingWriter {
+            batches: Vec::new(),
+        };
+        let max_batch_bytes = 900u64;
+        let mut emitter = BatchEmitter::new(&mut writer, max_batch_bytes);
+        for i in 0..8 {
+            emitter.push_finding(dummy_finding(i), false).unwrap();
+        }
+        let summary = ObjectScanSummary::new(1, String::from("file:///x"), ObjectStatus::Affected);
+        let sent_count = emitter.emit_summary(summary, None).unwrap();
+        assert_eq!(sent_count, 8);
+        assert_eq!(
+            writer
+                .batches
+                .iter()
+                .map(|b| b.object_summaries.len())
+                .sum::<usize>(),
+            1
+        );
         for batch in &writer.batches {
             assert!(
                 batch.byte_size() <= max_batch_bytes,
