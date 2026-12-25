@@ -1,5 +1,6 @@
 //! Value normalization v1, injective `value_hmac` hashing, aggregation, and external report projections.
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -56,28 +57,89 @@ const fn is_separator(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn is_already_unicode_lower(ch: char) -> bool {
+    if ch.is_ascii() {
+        !ch.is_ascii_uppercase()
+    } else {
+        ch.to_lowercase().eq(core::iter::once(ch))
+    }
+}
+
+#[inline]
+fn is_collapsed_unicode_lower(trimmed: &str) -> bool {
+    let mut prev_space = false;
+    for ch in trimmed.chars() {
+        if ch == ' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else {
+            if ch.is_whitespace() || !is_already_unicode_lower(ch) {
+                return false;
+            }
+            prev_space = false;
+        }
+    }
+    true
+}
+
 impl Normalizer {
     /// Applies this normalizer's v1 transformation to `input`.
     #[must_use]
     pub fn normalize(self, input: &str) -> String {
+        let mut out = String::new();
+        self.normalize_into(input, &mut out);
+        out
+    }
+
+    /// Applies this normalizer's v1 transformation to `input`, clearing `out` and writing
+    /// the normalized v1 output into `out` while reusing its existing buffer capacity.
+    pub fn normalize_into(self, input: &str, out: &mut String) {
+        out.clear();
         match self {
-            Self::Raw => String::from(input),
-            Self::DigitsOnly => input.chars().filter(char::is_ascii_digit).collect(),
-            Self::AsciiLower => input.to_ascii_lowercase(),
-            Self::TrimWhitespace => String::from(input.trim()),
-            Self::StripSeparators => input.chars().filter(|&ch| !is_separator(ch)).collect(),
+            Self::Raw => out.push_str(input),
+            Self::DigitsOnly => {
+                if input.as_bytes().iter().all(u8::is_ascii_digit) {
+                    out.push_str(input);
+                } else {
+                    out.reserve(input.len());
+                    for ch in input.chars() {
+                        if ch.is_ascii_digit() {
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+            Self::AsciiLower => {
+                out.push_str(input);
+                out.make_ascii_lowercase();
+            }
+            Self::TrimWhitespace => out.push_str(input.trim()),
+            Self::StripSeparators => {
+                if input.chars().any(is_separator) {
+                    out.reserve(input.len());
+                    for ch in input.chars() {
+                        if !is_separator(ch) {
+                            out.push(ch);
+                        }
+                    }
+                } else {
+                    out.push_str(input);
+                }
+            }
             Self::StripSeparatorsLower => {
-                let mut out = String::with_capacity(input.len());
+                out.reserve(input.len());
                 for ch in input.chars() {
                     if !is_separator(ch) {
                         out.extend(ch.to_lowercase());
                     }
                 }
-                out
             }
             Self::UnicodeLowerCollapseWs => {
                 let trimmed = input.trim();
-                let mut out = String::with_capacity(trimmed.len());
+                out.reserve(trimmed.len());
                 for word in trimmed.split_whitespace() {
                     if !out.is_empty() {
                         out.push(' ');
@@ -86,9 +148,155 @@ impl Normalizer {
                         out.extend(ch.to_lowercase());
                     }
                 }
-                out
             }
         }
+    }
+
+    /// Applies this normalizer's v1 transformation to `input`, returning [`Cow::Borrowed`]
+    /// when no allocation is needed and [`Cow::Owned`] otherwise.
+    #[must_use]
+    pub fn normalize_cow(self, input: &str) -> Cow<'_, str> {
+        match self {
+            Self::Raw => Cow::Borrowed(input),
+            Self::DigitsOnly => {
+                if input.as_bytes().iter().all(u8::is_ascii_digit) {
+                    Cow::Borrowed(input)
+                } else {
+                    let mut out = String::with_capacity(input.len());
+                    for ch in input.chars() {
+                        if ch.is_ascii_digit() {
+                            out.push(ch);
+                        }
+                    }
+                    Cow::Owned(out)
+                }
+            }
+            Self::AsciiLower => {
+                if input.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                    Cow::Owned(input.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(input)
+                }
+            }
+            Self::TrimWhitespace => Cow::Borrowed(input.trim()),
+            Self::StripSeparators => {
+                if input.chars().any(is_separator) {
+                    let mut out = String::with_capacity(input.len());
+                    for ch in input.chars() {
+                        if !is_separator(ch) {
+                            out.push(ch);
+                        }
+                    }
+                    Cow::Owned(out)
+                } else {
+                    Cow::Borrowed(input)
+                }
+            }
+            Self::StripSeparatorsLower => {
+                if input
+                    .chars()
+                    .all(|ch| !is_separator(ch) && is_already_unicode_lower(ch))
+                {
+                    Cow::Borrowed(input)
+                } else {
+                    let mut out = String::with_capacity(input.len());
+                    for ch in input.chars() {
+                        if !is_separator(ch) {
+                            out.extend(ch.to_lowercase());
+                        }
+                    }
+                    Cow::Owned(out)
+                }
+            }
+            Self::UnicodeLowerCollapseWs => {
+                let trimmed = input.trim();
+                if is_collapsed_unicode_lower(trimmed) {
+                    Cow::Borrowed(trimmed)
+                } else {
+                    let mut out = String::with_capacity(trimmed.len());
+                    for word in trimmed.split_whitespace() {
+                        if !out.is_empty() {
+                            out.push(' ');
+                        }
+                        for ch in word.chars() {
+                            out.extend(ch.to_lowercase());
+                        }
+                    }
+                    Cow::Owned(out)
+                }
+            }
+        }
+    }
+}
+
+/// Pre-keyed injective `value_hmac` hasher avoiding per-finding `HMAC-SHA256` key-schedule setup.
+///
+/// Produces digests bit-for-bit identical to [`compute_value_hmac`], while pre-computing the
+/// `HMAC-SHA256` inner/outer key midstates and domain prefix (`b"ads.v1" || key_id`) once at
+/// construction time.
+#[derive(Clone)]
+pub struct ValueHmacHasher {
+    base_mac: Hmac<Sha256>,
+    key_id: [u8; 32],
+}
+
+impl core::fmt::Debug for ValueHmacHasher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ValueHmacHasher")
+            .field("base_mac", &"[REDACTED]")
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ValueHmacHasher {
+    /// Creates a pre-keyed [`ValueHmacHasher`] from `master_key`, deriving `key_id` via
+    /// [`compute_key_id`].
+    #[must_use]
+    pub fn new(master_key: &[u8; 32]) -> Self {
+        let key_id = compute_key_id(master_key);
+        Self::with_key_id(master_key, key_id)
+    }
+
+    /// Creates a pre-keyed [`ValueHmacHasher`] from `master_key` and an explicit `key_id`.
+    #[must_use]
+    pub fn with_key_id(master_key: &[u8; 32], key_id: [u8; 32]) -> Self {
+        let mut base_mac =
+            Hmac::<Sha256>::new_from_slice(master_key).expect("HMAC-SHA256 accepts a 32-byte key");
+        base_mac.update(VALUE_HMAC_DOMAIN_V1);
+        base_mac.update(&key_id);
+        Self { base_mac, key_id }
+    }
+
+    /// Returns the 32-byte `key_id` bound into this hasher's domain prefix.
+    #[must_use]
+    pub const fn key_id(&self) -> &[u8; 32] {
+        &self.key_id
+    }
+
+    /// Computes the injective `value_hmac` for `(detector_key, normalizer_version, normalized_bytes)`,
+    /// producing a digest identical to [`compute_value_hmac`].
+    #[must_use]
+    pub fn compute(
+        &self,
+        detector_key: &str,
+        normalizer_version: u16,
+        normalized_bytes: &[u8],
+    ) -> Hmac256 {
+        let detector_key_len =
+            u32::try_from(detector_key.len()).expect("detector_key length must fit within u32");
+        let normalized_len = u64::try_from(normalized_bytes.len())
+            .expect("normalized_bytes length must fit within u64");
+
+        let mut mac = self.base_mac.clone();
+        mac.update(&detector_key_len.to_le_bytes());
+        mac.update(detector_key.as_bytes());
+        mac.update(&normalizer_version.to_le_bytes());
+        mac.update(&normalized_len.to_le_bytes());
+        mac.update(normalized_bytes);
+
+        let digest: [u8; 32] = mac.finalize().into_bytes().into();
+        Hmac256(digest)
     }
 }
 
@@ -342,7 +550,7 @@ impl ValueAggregator {
 
     /// Normalizes and records an occurrence, returning its injective `value_hmac`.
     pub fn record(&mut self, input: FindingInput<'_>) -> Hmac256 {
-        let normalized = input.normalizer.normalize(input.raw_value);
+        let normalized = input.normalizer.normalize_cow(input.raw_value);
         let value_hmac = compute_value_hmac(
             &self.master_key,
             &self.key_id,

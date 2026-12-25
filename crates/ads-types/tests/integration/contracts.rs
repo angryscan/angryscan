@@ -1,9 +1,13 @@
+use core::fmt::Write as _;
+use std::borrow::Cow;
+
 use ads_types::{
     ByteWindow, CoreRange, DetectorId, FindingFlags, FindingInput, Hmac256, IncludeRawValues,
     Locator, LocatorSegment, MAX_DETECTORS, MaskedPreview, NORMALIZER_VERSION_V1, Normalizer,
-    ObjectFlags, PluginFaultSummary, ReadPlan, ReadPlanError, Severity, SourceFingerprint,
-    StreamOverlapWindow, ValueAggregator, align_stream_stripe_window, compute_core_overlap_window,
-    compute_key_id, compute_value_hmac, split_utf8_core_ranges, split_utf8_overlap_windows,
+    ObjectFlags, PluginFaultSummary, ReadPlan, ReadPlanError, RecordField, Severity,
+    SourceFingerprint, StreamOverlapWindow, ValueAggregator, ValueHmacHasher,
+    align_stream_stripe_window, compute_core_overlap_window, compute_key_id, compute_value_hmac,
+    split_utf8_core_ranges, split_utf8_overlap_windows,
 };
 use proptest::prelude::{Just, Strategy, prop_assert, prop_assert_eq, prop_oneof, proptest};
 
@@ -1456,4 +1460,394 @@ fn locator_utf8_span_serde_json_roundtrip() {
 
     let unknown_json = r#"{"FutureUnknownSegment":{"x":1}}"#;
     assert!(serde_json::from_str::<LocatorSegment>(unknown_json).is_err());
+}
+
+fn reference_normalize_v1(normalizer: Normalizer, input: &str) -> String {
+    const fn is_sep(ch: char) -> bool {
+        matches!(
+            ch,
+            ' ' | '\t' | '\u{00A0}' | '\u{202F}' | '-' | '_' | '.' | '/' | '(' | ')'
+        )
+    }
+    match normalizer {
+        Normalizer::Raw => String::from(input),
+        Normalizer::DigitsOnly => input.chars().filter(char::is_ascii_digit).collect(),
+        Normalizer::AsciiLower => input.to_ascii_lowercase(),
+        Normalizer::TrimWhitespace => String::from(input.trim()),
+        Normalizer::StripSeparators => input.chars().filter(|&ch| !is_sep(ch)).collect(),
+        Normalizer::StripSeparatorsLower => {
+            let mut out = String::with_capacity(input.len());
+            for ch in input.chars() {
+                if !is_sep(ch) {
+                    out.extend(ch.to_lowercase());
+                }
+            }
+            out
+        }
+        Normalizer::UnicodeLowerCollapseWs => {
+            let trimmed = input.trim();
+            let mut out = String::with_capacity(trimmed.len());
+            for word in trimmed.split_whitespace() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                for ch in word.chars() {
+                    out.extend(ch.to_lowercase());
+                }
+            }
+            out
+        }
+    }
+}
+
+const ALL_NORMALIZERS: [Normalizer; 7] = [
+    Normalizer::Raw,
+    Normalizer::DigitsOnly,
+    Normalizer::AsciiLower,
+    Normalizer::TrimWhitespace,
+    Normalizer::StripSeparators,
+    Normalizer::StripSeparatorsLower,
+    Normalizer::UnicodeLowerCollapseWs,
+];
+
+#[test]
+fn normalize_into_and_normalize_cow_equivalence_and_buffer_reuse() {
+    let corpus = [
+        "",
+        " ",
+        "\t\n\u{00A0}\u{202F}\u{2003}",
+        "4276380012345679",
+        "4276-3800 1234/5679 (RU) ٠١",
+        "key_abc-xyz_привет",
+        "Key_AbC-XYZ_Привет",
+        "  hello world  ",
+        "\u{00A0}\t  hello   world \n\u{2003}",
+        "de89370400440532013000",
+        "DE89\u{00A0}3704\u{202F}0044-0532_0130.00/(test)",
+        "а123вс77",
+        "А 123 ВС-77",
+        "иванов иван иванович",
+        "  иванов иван иванович  ",
+        "  ИВАНОВ   Иван\tИванович ",
+        "\u{00A0}\t  ИВАНОВ\u{2003}\n  Иван\u{00A0}\u{202F} ",
+        "İSTANBUL-01",
+        "i\u{307}stanbul01",
+        " İSTANBUL  TEST ",
+        "ǅǈǊǲ",
+        "ǆǉǌǳ",
+        "ẞß Σσς Ёё 😀🦀",
+        " 42\t76-38_00.12/34(56)79\n",
+    ];
+
+    let mut reusable = String::with_capacity(256);
+    reusable.push_str("STALE_PREEXISTING_BUFFER_CONTENTS_MUST_BE_CLEARED");
+    let initial_cap = reusable.capacity();
+    let initial_ptr = reusable.as_ptr();
+
+    for &norm in &ALL_NORMALIZERS {
+        for &input in &corpus {
+            let expected = reference_normalize_v1(norm, input);
+            assert_eq!(
+                norm.normalize(input),
+                expected,
+                "normalize mismatch for {norm:?} on {input:?}"
+            );
+
+            reusable.push_str("DIRTY_TAIL");
+            norm.normalize_into(input, &mut reusable);
+            assert_eq!(
+                reusable, expected,
+                "normalize_into mismatch for {norm:?} on {input:?}"
+            );
+            assert_eq!(
+                reusable.capacity(),
+                initial_cap,
+                "normalize_into must reuse existing String capacity"
+            );
+            assert_eq!(
+                reusable.as_ptr(),
+                initial_ptr,
+                "normalize_into must not reallocate when capacity is sufficient"
+            );
+
+            let cow = norm.normalize_cow(input);
+            assert_eq!(
+                cow.as_ref(),
+                expected.as_str(),
+                "normalize_cow mismatch for {norm:?} on {input:?}"
+            );
+            if matches!(norm, Normalizer::Raw | Normalizer::TrimWhitespace) {
+                assert!(
+                    matches!(cow, Cow::Borrowed(_)),
+                    "{norm:?} must always return Cow::Borrowed for {input:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn normalize_cow_borrowed_and_owned_fast_paths() {
+    assert!(matches!(
+        Normalizer::DigitsOnly.normalize_cow("4276380012345679"),
+        Cow::Borrowed("4276380012345679")
+    ));
+    assert!(matches!(
+        Normalizer::DigitsOnly.normalize_cow("4276-3800"),
+        Cow::Owned(_)
+    ));
+
+    assert!(matches!(
+        Normalizer::AsciiLower.normalize_cow("abc_123_Привет"),
+        Cow::Borrowed("abc_123_Привет")
+    ));
+    assert!(matches!(
+        Normalizer::AsciiLower.normalize_cow("Abc_123"),
+        Cow::Owned(_)
+    ));
+
+    assert!(matches!(
+        Normalizer::StripSeparators.normalize_cow("DE893704\n"),
+        Cow::Borrowed("DE893704\n")
+    ));
+    assert!(matches!(
+        Normalizer::StripSeparators.normalize_cow("DE89\u{202F}3704"),
+        Cow::Owned(_)
+    ));
+
+    assert!(matches!(
+        Normalizer::StripSeparatorsLower.normalize_cow("de893704абвё"),
+        Cow::Borrowed("de893704абвё")
+    ));
+    assert!(matches!(
+        Normalizer::StripSeparatorsLower.normalize_cow("ǅ"),
+        Cow::Owned(_)
+    ));
+
+    assert!(matches!(
+        Normalizer::UnicodeLowerCollapseWs.normalize_cow("  иванов иван  "),
+        Cow::Borrowed("иванов иван")
+    ));
+    assert!(matches!(
+        Normalizer::UnicodeLowerCollapseWs.normalize_cow("иванов  иван"),
+        Cow::Owned(_)
+    ));
+    assert!(matches!(
+        Normalizer::UnicodeLowerCollapseWs.normalize_cow("иванов\u{00A0}иван"),
+        Cow::Owned(_)
+    ));
+}
+
+#[test]
+fn value_hmac_hasher_matches_compute_value_hmac_and_redacts_debug() {
+    fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+    assert_send_sync_clone::<ValueHmacHasher>();
+
+    let master_key: [u8; 32] = core::array::from_fn(|i| u8::try_from(0xA0 + i).unwrap());
+    let derived_key_id = compute_key_id(&master_key);
+    let custom_key_id: [u8; 32] = core::array::from_fn(|i| u8::try_from(0x10 + i).unwrap());
+
+    let hasher_default = ValueHmacHasher::new(&master_key);
+    assert_eq!(hasher_default.key_id(), &derived_key_id);
+
+    let hasher_custom = ValueHmacHasher::with_key_id(&master_key, custom_key_id);
+    assert_eq!(hasher_custom.key_id(), &custom_key_id);
+
+    let cloned = hasher_default.clone();
+    assert_eq!(cloned.key_id(), &derived_key_id);
+
+    let detectors = [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "ru.card.pan",
+        "ru.full_name.фио",
+        "custom.long.detector.key.spanning.past.first.sha256.sixty.four.byte.block.boundary",
+    ];
+    let versions = [0u16, NORMALIZER_VERSION_V1, 2, u16::MAX];
+    let mut payloads: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"0".to_vec(),
+        b"4276380012345679".to_vec(),
+        "иванов иван иванович 😀🦀".as_bytes().to_vec(),
+        "i\u{307}stanbul01".as_bytes().to_vec(),
+    ];
+    // Exercise SHA-256 64-byte block boundaries after the 38-byte `b"ads.v1" || key_id` prefix.
+    for len in [1usize, 11, 12, 13, 25, 26, 27, 63, 64, 65, 127, 128, 257] {
+        payloads.push((0..len).map(|i| u8::try_from(i % 251).unwrap()).collect());
+    }
+
+    for &det in &detectors {
+        for &ver in &versions {
+            for payload in &payloads {
+                let expected_default =
+                    compute_value_hmac(&master_key, &derived_key_id, det, ver, payload);
+                let got_default = hasher_default.compute(det, ver, payload);
+                let got_cloned = cloned.compute(det, ver, payload);
+                assert_eq!(got_default.as_bytes(), expected_default.as_bytes());
+                assert_eq!(got_cloned.as_bytes(), expected_default.as_bytes());
+
+                let expected_custom =
+                    compute_value_hmac(&master_key, &custom_key_id, det, ver, payload);
+                let got_custom = hasher_custom.compute(det, ver, payload);
+                assert_eq!(got_custom.as_bytes(), expected_custom.as_bytes());
+            }
+        }
+    }
+
+    // Debug output must redact key and MAC state, never leaking master_key or ipad/opad bytes.
+    for dbg in [
+        format!("{hasher_custom:?}"),
+        format!("{hasher_custom:#?}"),
+        format!("{hasher_default:?}"),
+    ] {
+        assert!(dbg.contains("ValueHmacHasher"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&format!("{master_key:?}")));
+
+        let ipad: [u8; 32] = master_key.map(|b| b ^ 0x36);
+        let opad: [u8; 32] = master_key.map(|b| b ^ 0x5c);
+        assert!(!dbg.contains(&format!("{ipad:?}")));
+        assert!(!dbg.contains(&format!("{opad:?}")));
+
+        let mut hex_lower = String::with_capacity(64);
+        let mut hex_upper = String::with_capacity(64);
+        for b in master_key {
+            let _ = write!(hex_lower, "{b:02x}");
+            let _ = write!(hex_upper, "{b:02X}");
+        }
+        assert!(!dbg.contains(&hex_lower));
+        assert!(!dbg.contains(&hex_upper));
+    }
+    assert_eq!(
+        format!("{hasher_custom:?}"),
+        format!("ValueHmacHasher {{ base_mac: \"[REDACTED]\", key_id: {custom_key_id:?}, .. }}")
+    );
+}
+
+#[test]
+fn record_field_contract_and_stack_array_compatibility() {
+    fn assert_record_field_traits<
+        T: core::fmt::Debug + Clone + Copy + PartialEq + Eq + core::hash::Hash + Default,
+    >() {
+    }
+    assert_record_field_traits::<RecordField<'_>>();
+
+    let col = String::from("card_number");
+    let val = String::from("4276 3800 1234 5679");
+
+    let f_lit = RecordField {
+        name: &col,
+        value: &val,
+    };
+    let f_new = ads_types::domain::RecordField::new(&col, &val);
+    let f_copy = f_lit;
+
+    assert_eq!(f_lit, f_new);
+    assert_eq!(f_lit, f_copy);
+    assert_eq!(f_lit.name, "card_number");
+    assert_eq!(f_lit.value, "4276 3800 1234 5679");
+
+    let def = RecordField::default();
+    assert_eq!(def.name, "");
+    assert_eq!(def.value, "");
+
+    // Verify zero-alloc stack array initialization needed by Wave 4A (`[RecordField<'_>; 32]`).
+    let mut stack_fields = [RecordField::default(); 32];
+    stack_fields[0] = f_lit;
+    assert_eq!(stack_fields[0].name, "card_number");
+    assert_eq!(
+        stack_fields[1],
+        RecordField {
+            name: "",
+            value: ""
+        }
+    );
+    assert!(format!("{f_lit:?}").contains("card_number"));
+}
+
+fn normalizer_fuzz_string() -> impl Strategy<Value = String> {
+    let ch = prop_oneof![
+        proptest::char::range('a', 'z'),
+        proptest::char::range('A', 'Z'),
+        proptest::char::range('0', '9'),
+        proptest::char::range('А', 'я'),
+        Just('Ё'),
+        Just('ё'),
+        Just(' '),
+        Just('\t'),
+        Just('\n'),
+        Just('\u{00A0}'),
+        Just('\u{202F}'),
+        Just('\u{2003}'),
+        Just('-'),
+        Just('_'),
+        Just('.'),
+        Just('/'),
+        Just('('),
+        Just(')'),
+        Just('İ'),
+        Just('ı'),
+        Just('ǅ'),
+        Just('ǆ'),
+        Just('ẞ'),
+        Just('ß'),
+        Just('Σ'),
+        Just('ς'),
+        Just('٠'),
+        Just('😀'),
+    ];
+    proptest::collection::vec(ch, 0..=64).prop_map(|chars| chars.into_iter().collect())
+}
+
+proptest! {
+    #[test]
+    fn proptest_normalizer_into_and_cow_match_reference_v1(
+        text in normalizer_fuzz_string(),
+    ) {
+        let mut out = String::from("PREFILLED_SCRATCH");
+        for &norm in &ALL_NORMALIZERS {
+            let expected = reference_normalize_v1(norm, &text);
+            let owned = norm.normalize(&text);
+            norm.normalize_into(&text, &mut out);
+            let cow = norm.normalize_cow(&text);
+
+            prop_assert_eq!(&owned, &expected);
+            prop_assert_eq!(&out, &expected);
+            prop_assert_eq!(cow.as_ref(), expected.as_str());
+        }
+    }
+
+    #[test]
+    fn proptest_value_hmac_hasher_matches_compute_value_hmac(
+        master_key in proptest::array::uniform32(proptest::num::u8::ANY),
+        custom_key_id in proptest::array::uniform32(proptest::num::u8::ANY),
+        detector_key in normalizer_fuzz_string(),
+        normalizer_version in proptest::num::u16::ANY,
+        normalized_bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..=160),
+    ) {
+        let hasher_new = ValueHmacHasher::new(&master_key);
+        let expected_new = compute_value_hmac(
+            &master_key,
+            hasher_new.key_id(),
+            &detector_key,
+            normalizer_version,
+            &normalized_bytes,
+        );
+        let got_new = hasher_new.compute(&detector_key, normalizer_version, &normalized_bytes);
+        prop_assert_eq!(got_new.as_bytes(), expected_new.as_bytes());
+
+        let hasher_with_id = ValueHmacHasher::with_key_id(&master_key, custom_key_id);
+        let expected_with_id = compute_value_hmac(
+            &master_key,
+            &custom_key_id,
+            &detector_key,
+            normalizer_version,
+            &normalized_bytes,
+        );
+        let got_with_id =
+            hasher_with_id.compute(&detector_key, normalizer_version, &normalized_bytes);
+        prop_assert_eq!(got_with_id.as_bytes(), expected_with_id.as_bytes());
+    }
 }

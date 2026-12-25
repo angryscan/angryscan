@@ -13,13 +13,14 @@ pub mod uri_sanitize;
 
 pub use domain::{
     DetectorId, FindingFlags, Hmac256, MAX_DETECTORS, MaskedPreview, ObjectFlags,
-    PluginFaultSummary, Severity,
+    PluginFaultSummary, RecordField, Severity,
 };
 pub use locator::{Locator, LocatorSegment, SourceFingerprint};
 pub use normalize::{
     DEFAULT_MAX_LOCATORS_PER_OBJECT, DistinctValue, ExternalReportFinding, ExternalReportLocation,
     ExternalReportSummary, FindingInput, IncludeRawValues, NORMALIZER_VERSION_V1, Normalizer,
-    ObjectValueSummary, Occurrence, ValueAggregator, compute_key_id, compute_value_hmac,
+    ObjectValueSummary, Occurrence, ValueAggregator, ValueHmacHasher, compute_key_id,
+    compute_value_hmac,
 };
 pub use read_plan::{
     ByteWindow, CoreOverlapWindow, CoreRange, PlannedReads, ReadPlan, ReadPlanError,

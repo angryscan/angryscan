@@ -1,4 +1,4 @@
-//! Core domain identifiers, flags, severity, HMAC wrapper, masked preview, and plugin fault types.
+//! Core domain identifiers, flags, severity, HMAC wrapper, masked preview, record field, and plugin fault types.
 
 use alloc::string::String;
 use core::fmt;
@@ -396,4 +396,21 @@ pub struct PluginFaultSummary {
     pub disabled_faulted: bool,
     /// Optional diagnostic message from the most recent fault.
     pub last_error: Option<String>,
+}
+
+/// Named field/column input passed to record-level scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct RecordField<'a> {
+    /// Column or field name (matched case-insensitively against `field_weights` / `field_token_weights`).
+    pub name: &'a str,
+    /// UTF-8 field value to scan.
+    pub value: &'a str,
+}
+
+impl<'a> RecordField<'a> {
+    /// Creates a new [`RecordField`] borrowing `name` and `value`.
+    #[must_use]
+    pub const fn new(name: &'a str, value: &'a str) -> Self {
+        Self { name, value }
+    }
 }
