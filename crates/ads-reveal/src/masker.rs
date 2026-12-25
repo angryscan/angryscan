@@ -1901,14 +1901,9 @@ fn finalize_temp_commit(
         return MaskOutcome::IoError(err.to_string());
     }
 
-    #[cfg(unix)]
-    if let Err(e) = File::open(parent_dir).and_then(|dir| dir.sync_all())
-        && !is_ignorable_dir_sync_error(&e)
-    {
+    if let Err(e) = crate::fs_util::sync_dir(parent_dir) {
         return MaskOutcome::IoError(e.to_string());
     }
-    #[cfg(not(unix))]
-    let _ = parent_dir;
 
     let new_meta = match fs::symlink_metadata(dest_path) {
         Ok(m) => m,

@@ -1,47 +1,15 @@
 //! Atomic `NamedTempFile -> sync_all -> persist -> sync_dir` persistence helpers.
 
 use std::fs;
-#[cfg(unix)]
-use std::fs::File;
-#[cfg(unix)]
-use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
 
+use ads_reveal::sync_dir;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
 
 use crate::error::ConfigError;
-
-/// Synchronizes a directory entry table to disk, ignoring unsupported Unix filesystem errors.
-pub(crate) fn sync_dir(dir: &Path) -> Result<(), ConfigError> {
-    #[cfg(unix)]
-    {
-        match File::open(dir) {
-            Ok(handle) => match handle.sync_all() {
-                Ok(()) => Ok(()),
-                Err(err) if is_ignorable_dir_sync_error(&err) => Ok(()),
-                Err(err) => Err(ConfigError::io(dir, err)),
-            },
-            Err(err) if is_ignorable_dir_sync_error(&err) => Ok(()),
-            Err(err) => Err(ConfigError::io(dir, err)),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn is_ignorable_dir_sync_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::InvalidInput | ErrorKind::Unsupported | ErrorKind::ReadOnlyFilesystem
-    )
-}
 
 /// Atomically writes `bytes` to `path` (`NamedTempFile::new_in(parent)` -> `write_all` -> `sync_all` -> `persist` -> `sync_dir`).
 pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
@@ -59,7 +27,7 @@ pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), Config
         .map_err(|err| ConfigError::io(path, err))?;
     tmp.persist(path)
         .map_err(|err| ConfigError::io(path, err.error))?;
-    sync_dir(parent)?;
+    sync_dir(parent).map_err(|err| ConfigError::io(parent, err))?;
     Ok(())
 }
 

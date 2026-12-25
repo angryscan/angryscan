@@ -1221,10 +1221,7 @@ fn write_atomic_restricted_file_with_mode(
     };
     persist_result.map_err(|e| e.error)?;
 
-    #[cfg(unix)]
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    let _ = crate::fs_util::sync_dir(parent);
 
     Ok(())
 }

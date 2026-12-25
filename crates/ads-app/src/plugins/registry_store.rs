@@ -10,7 +10,7 @@ use ads_plugin::tuf::{
     MAX_ROOT_BYTES, MAX_SNAPSHOT_BYTES, MAX_TARGETS_BYTES, MAX_TIMESTAMP_BYTES, TargetsMetadata,
     TufClient, TufError, TufMetadataBundle, TufMetadataRaw, TufTransport,
 };
-use fs4::fs_std::FileExt;
+use ads_reveal::{FileLockGuard, sync_dir};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -29,43 +29,6 @@ struct CurrentGenerationPointer {
     generation: String,
     generation_num: u64,
     has_full_metadata: bool,
-}
-
-struct RegistryLockGuard {
-    file: File,
-}
-
-impl RegistryLockGuard {
-    fn open_lock_file(lock_path: &Path) -> Result<File, AppError> {
-        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(lock_path)?;
-        Ok(file)
-    }
-
-    fn acquire_shared(lock_path: &Path) -> Result<Self, AppError> {
-        let file = Self::open_lock_file(lock_path)?;
-        FileExt::lock_shared(&file)?;
-        Ok(Self { file })
-    }
-
-    fn acquire_exclusive(lock_path: &Path) -> Result<Self, AppError> {
-        let file = Self::open_lock_file(lock_path)?;
-        FileExt::lock_exclusive(&file)?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for RegistryLockGuard {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
-    }
 }
 
 struct StageDirGuard {
@@ -130,7 +93,7 @@ impl TufMetadataStore {
         if !self.tuf_dir.join(CURRENT_POINTER_FILENAME).exists() {
             return Ok(false);
         }
-        let _shared = RegistryLockGuard::acquire_shared(&self.lock_path)?;
+        let _shared = FileLockGuard::acquire_shared(&self.lock_path)?;
         let Some(pointer) = self.read_pointer_unlocked()? else {
             return Ok(false);
         };
@@ -145,7 +108,7 @@ impl TufMetadataStore {
     /// (containing only `root.json` until the first TUF metadata refresh).
     pub fn save_bootstrap_root(&self, root_bytes: &[u8]) -> Result<(), AppError> {
         let _verified = TufClient::from_trusted_root(root_bytes.to_vec())?;
-        let _exclusive = RegistryLockGuard::acquire_exclusive(&self.lock_path)?;
+        let _exclusive = FileLockGuard::acquire_exclusive(&self.lock_path)?;
         self.commit_generation_unlocked(root_bytes, None)
     }
 
@@ -153,7 +116,7 @@ impl TufMetadataStore {
     /// `timestamp.json`, `snapshot.json`, `targets.json`) as the new active generation.
     pub fn save_metadata_raw(&self, raw: &TufMetadataRaw) -> Result<(), AppError> {
         let _verified = TufClient::from_cached_raw(raw.clone())?;
-        let _exclusive = RegistryLockGuard::acquire_exclusive(&self.lock_path)?;
+        let _exclusive = FileLockGuard::acquire_exclusive(&self.lock_path)?;
         self.commit_generation_unlocked(&raw.root, Some(raw))
     }
 
@@ -163,7 +126,7 @@ impl TufMetadataStore {
         if !self.tuf_dir.join(CURRENT_POINTER_FILENAME).exists() {
             return Ok(None);
         }
-        let _shared = RegistryLockGuard::acquire_shared(&self.lock_path)?;
+        let _shared = FileLockGuard::acquire_shared(&self.lock_path)?;
         self.load_client_unlocked()
     }
 
@@ -189,7 +152,7 @@ impl TufMetadataStore {
         transport: &dyn TufTransport,
         now_unix_secs: u64,
     ) -> Result<TufMetadataBundle, AppError> {
-        let _exclusive = RegistryLockGuard::acquire_exclusive(&self.lock_path)?;
+        let _exclusive = FileLockGuard::acquire_exclusive(&self.lock_path)?;
         let mut client = self
             .load_client_unlocked()?
             .ok_or_else(|| TufError::NotFound(String::from("root.json")))?;
@@ -410,32 +373,4 @@ fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     tmp.persist(path).map_err(|err| AppError::Io(err.error))?;
     sync_dir(parent)?;
     Ok(())
-}
-
-fn sync_dir(dir: &Path) -> Result<(), AppError> {
-    #[cfg(unix)]
-    {
-        match File::open(dir) {
-            Ok(handle) => match handle.sync_all() {
-                Ok(()) => Ok(()),
-                Err(err) if is_ignorable_dir_sync_error(&err) => Ok(()),
-                Err(err) => Err(AppError::Io(err)),
-            },
-            Err(err) if is_ignorable_dir_sync_error(&err) => Ok(()),
-            Err(err) => Err(AppError::Io(err)),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn is_ignorable_dir_sync_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::InvalidInput | ErrorKind::Unsupported | ErrorKind::ReadOnlyFilesystem
-    )
 }

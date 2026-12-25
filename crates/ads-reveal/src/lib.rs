@@ -1,6 +1,7 @@
 //! Workspace master key provider and live span+boundary verifier for Reveal and Masker.
 
 pub mod context;
+pub mod fs_util;
 pub mod key;
 pub mod masker;
 pub mod resolver;
@@ -20,6 +21,7 @@ pub use context::{
     DetectionPlanCatalog, RevealContextOutcome, RevealContextRequest, RevealContextService,
     SiblingFindingSpan,
 };
+pub use fs_util::{FileLockGuard, sync_dir};
 pub use key::{
     ARGON2_SALT_LEN, ARGON2ID_M_COST_KIB, ARGON2ID_P_COST, ARGON2ID_T_COST,
     DEFAULT_KEYSTORE_SERVICE, InMemoryKeystoreBackend, KeyLookup, KeyProviderConfig,

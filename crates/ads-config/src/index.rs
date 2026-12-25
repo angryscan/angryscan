@@ -2,11 +2,12 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use ads_reveal::FileLockGuard;
 use ads_sink::ScanLifecycleState;
 use ads_types::{ReadPlan, sanitize_uri};
 use fs4::fs_std::FileExt;
@@ -147,80 +148,12 @@ impl ScanIndexEntry {
     }
 }
 
-struct FileLockGuard {
-    file: File,
+fn acquire_shared_lock(lock_path: &Path) -> Result<FileLockGuard, ConfigError> {
+    FileLockGuard::acquire_shared(lock_path).map_err(|err| ConfigError::io(lock_path, err))
 }
 
-impl FileLockGuard {
-    fn open_lock_file_with_mode(lock_path: &Path, restricted: bool) -> Result<File, ConfigError> {
-        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if restricted {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    fs::DirBuilder::new()
-                        .recursive(true)
-                        .mode(0o700)
-                        .create(parent)
-                        .map_err(|err| ConfigError::io(parent, err))?;
-                }
-                #[cfg(not(unix))]
-                {
-                    fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
-                }
-            } else {
-                fs::create_dir_all(parent).map_err(|err| ConfigError::io(parent, err))?;
-            }
-        }
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        if restricted {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(lock_path)
-            .map_err(|err| ConfigError::io(lock_path, err))
-    }
-
-    fn acquire_shared(lock_path: &Path) -> Result<Self, ConfigError> {
-        let file = Self::open_lock_file_with_mode(lock_path, false)?;
-        FileExt::lock_shared(&file).map_err(|err| ConfigError::io(lock_path, err))?;
-        Ok(Self { file })
-    }
-
-    fn acquire_exclusive_with_mode(
-        lock_path: &Path,
-        restricted: bool,
-    ) -> Result<Self, ConfigError> {
-        let file = Self::open_lock_file_with_mode(lock_path, restricted)?;
-        FileExt::lock_exclusive(&file).map_err(|err| ConfigError::io(lock_path, err))?;
-        Ok(Self { file })
-    }
-
-    fn acquire_exclusive(lock_path: &Path) -> Result<Self, ConfigError> {
-        Self::acquire_exclusive_with_mode(lock_path, false)
-    }
-
-    fn acquire_exclusive_restricted(lock_path: &Path) -> Result<Self, ConfigError> {
-        Self::acquire_exclusive_with_mode(lock_path, true)
-    }
-
-    fn try_acquire_exclusive(lock_path: &Path) -> Result<Option<Self>, ConfigError> {
-        let file = Self::open_lock_file_with_mode(lock_path, false)?;
-        match FileExt::try_lock_exclusive(&file) {
-            Ok(true) => Ok(Some(Self { file })),
-            Ok(false) => Ok(None),
-            Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
-            Err(err) => Err(ConfigError::io(lock_path, err)),
-        }
-    }
-}
-
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
-    }
+fn acquire_exclusive_lock(lock_path: &Path) -> Result<FileLockGuard, ConfigError> {
+    FileLockGuard::acquire_exclusive(lock_path).map_err(|err| ConfigError::io(lock_path, err))
 }
 
 pub(crate) fn load_or_rebuild_index(paths: &WorkspacePaths) -> Result<ScanIndex, ConfigError> {
@@ -228,14 +161,14 @@ pub(crate) fn load_or_rebuild_index(paths: &WorkspacePaths) -> Result<ScanIndex,
     let index_path = paths.scan_index_file();
 
     {
-        let _shared = FileLockGuard::acquire_shared(&lock_path)?;
+        let _shared = acquire_shared_lock(&lock_path)?;
         if let Some(index) = read_valid_index(&index_path) {
             return Ok(index);
         }
     }
 
     // Release shared lock before acquiring exclusive lock to prevent cross-platform upgrade deadlocks.
-    let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
+    let _exclusive = acquire_exclusive_lock(&lock_path)?;
     if let Some(index) = read_valid_index(&index_path) {
         return Ok(index);
     }
@@ -250,7 +183,7 @@ pub(crate) fn upsert_scan_entry(
     sanitize_targets(&mut entry.targets);
     let lock_path = paths.scan_index_lock_file();
     let index_path = paths.scan_index_file();
-    let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
+    let _exclusive = acquire_exclusive_lock(&lock_path)?;
 
     let mut index = match read_valid_index(&index_path) {
         Some(existing) => existing,
@@ -277,7 +210,7 @@ pub(crate) fn remove_scan_entry(
     validate_safe_id(scan_ulid)?;
     let lock_path = paths.scan_index_lock_file();
     let index_path = paths.scan_index_file();
-    let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
+    let _exclusive = acquire_exclusive_lock(&lock_path)?;
 
     let mut index = match read_valid_index(&index_path) {
         Some(existing) => existing,
@@ -295,7 +228,7 @@ pub(crate) fn remove_scan_entry(
 
 pub(crate) fn rebuild_scan_index(paths: &WorkspacePaths) -> Result<ScanIndex, ConfigError> {
     let lock_path = paths.scan_index_lock_file();
-    let _exclusive = FileLockGuard::acquire_exclusive(&lock_path)?;
+    let _exclusive = acquire_exclusive_lock(&lock_path)?;
     rebuild_index_unlocked(paths)
 }
 
@@ -319,15 +252,17 @@ pub(crate) fn cleanup_orphaned_temp_files(
 
     let secrets_dir = paths.secrets_dir();
     if is_real_dir(&secrets_dir) {
-        let _exclusive =
-            FileLockGuard::acquire_exclusive_restricted(&paths.secret_vault_lock_file())?;
+        let vault_lock = paths.secret_vault_lock_file();
+        let _exclusive = FileLockGuard::acquire_exclusive_restricted(&vault_lock)
+            .map_err(|err| ConfigError::io(&vault_lock, err))?;
         report.removed_temp_files += remove_temp_files_in_dir(&secrets_dir)?;
     }
 
     let registry_dir = paths.plugins_registry_dir();
+    let registry_lock = paths.plugins_registry_lock_file();
     if is_real_dir(&registry_dir)
-        && let Some(_exclusive) =
-            FileLockGuard::try_acquire_exclusive(&paths.plugins_registry_lock_file())?
+        && let Some(_exclusive) = FileLockGuard::try_acquire_exclusive(&registry_lock)
+            .map_err(|err| ConfigError::io(&registry_lock, err))?
     {
         report.removed_temp_files += remove_temp_files_in_dir(&registry_dir)?;
         let tuf_dir = paths.plugins_registry_tuf_dir();
@@ -339,7 +274,7 @@ pub(crate) fn cleanup_orphaned_temp_files(
 
     let scans_dir = paths.scans_dir();
     if is_real_dir(&scans_dir) {
-        let _exclusive = FileLockGuard::acquire_exclusive(&paths.scan_index_lock_file())?;
+        let _exclusive = acquire_exclusive_lock(&paths.scan_index_lock_file())?;
         report.removed_temp_files += remove_temp_files_in_dir(&scans_dir)?;
 
         for entry in fs::read_dir(&scans_dir).map_err(|err| ConfigError::io(&scans_dir, err))? {

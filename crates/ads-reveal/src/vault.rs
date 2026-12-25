@@ -2,20 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use fs4::fs_std::FileExt;
 use hkdf::Hkdf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::fs_util::FileLockGuard;
 use crate::key::{
     KeyProviderError, KeySource, LedgerMasterKey, check_key_file_permissions,
     write_atomic_restricted_file_replace,
@@ -334,79 +334,22 @@ struct VaultHeader {
     nonce: [u8; 24],
 }
 
-fn ensure_restricted_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
+fn acquire_shared_vault_lock(lock_path: &Path) -> Result<FileLockGuard, SecretVaultError> {
+    FileLockGuard::acquire_shared_restricted(lock_path).map_err(|err| {
+        SecretVaultError::LockError(format!(
+            "failed to acquire shared lock on {}: {err}",
+            lock_path.display()
+        ))
+    })
 }
 
-struct VaultLockGuard {
-    file: File,
-}
-
-impl VaultLockGuard {
-    fn open_lock_file(lock_path: &Path) -> Result<File, SecretVaultError> {
-        if let Some(parent) = lock_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            ensure_restricted_dir(parent).map_err(|err| {
-                SecretVaultError::LockError(format!(
-                    "failed to create lock directory {}: {err}",
-                    parent.display()
-                ))
-            })?;
-        }
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(lock_path).map_err(|err| {
-            SecretVaultError::LockError(format!(
-                "failed to open lock file {}: {err}",
-                lock_path.display()
-            ))
-        })
-    }
-
-    fn acquire_shared(lock_path: &Path) -> Result<Self, SecretVaultError> {
-        let file = Self::open_lock_file(lock_path)?;
-        FileExt::lock_shared(&file).map_err(|err| {
-            SecretVaultError::LockError(format!(
-                "failed to acquire shared lock on {}: {err}",
-                lock_path.display()
-            ))
-        })?;
-        Ok(Self { file })
-    }
-
-    fn acquire_exclusive(lock_path: &Path) -> Result<Self, SecretVaultError> {
-        let file = Self::open_lock_file(lock_path)?;
-        FileExt::lock_exclusive(&file).map_err(|err| {
-            SecretVaultError::LockError(format!(
-                "failed to acquire exclusive lock on {}: {err}",
-                lock_path.display()
-            ))
-        })?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for VaultLockGuard {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
-    }
+fn acquire_exclusive_vault_lock(lock_path: &Path) -> Result<FileLockGuard, SecretVaultError> {
+    FileLockGuard::acquire_exclusive_restricted(lock_path).map_err(|err| {
+        SecretVaultError::LockError(format!(
+            "failed to acquire exclusive lock on {}: {err}",
+            lock_path.display()
+        ))
+    })
 }
 
 /// Encrypted workspace secret vault backed by `secrets/vault.enc` and a cross-process `.vault.lock`.
@@ -445,7 +388,7 @@ impl SecretVault {
         key: &str,
     ) -> Result<Option<Zeroizing<String>>, SecretVaultError> {
         validate_secret_key(key)?;
-        let _guard = VaultLockGuard::acquire_shared(&self.lock_path)?;
+        let _guard = acquire_shared_vault_lock(&self.lock_path)?;
         let Some(payload) = self.read_payload_unlocked(master_key)? else {
             return Ok(None);
         };
@@ -459,7 +402,7 @@ impl SecretVault {
         key: &str,
     ) -> Result<bool, SecretVaultError> {
         validate_secret_key(key)?;
-        let _guard = VaultLockGuard::acquire_shared(&self.lock_path)?;
+        let _guard = acquire_shared_vault_lock(&self.lock_path)?;
         let Some(payload) = self.read_payload_unlocked(master_key)? else {
             return Ok(false);
         };
@@ -471,7 +414,7 @@ impl SecretVault {
         &self,
         master_key: &LedgerMasterKey,
     ) -> Result<Vec<SecretEntryMeta>, SecretVaultError> {
-        let _guard = VaultLockGuard::acquire_shared(&self.lock_path)?;
+        let _guard = acquire_shared_vault_lock(&self.lock_path)?;
         let Some(payload) = self.read_payload_unlocked(master_key)? else {
             return Ok(Vec::new());
         };
@@ -499,7 +442,7 @@ impl SecretVault {
         }
         validate_secret_key(key)?;
 
-        let _guard = VaultLockGuard::acquire_exclusive(&self.lock_path)?;
+        let _guard = acquire_exclusive_vault_lock(&self.lock_path)?;
         let mut payload = self
             .read_payload_unlocked(master_key)?
             .unwrap_or_else(|| VaultPayload {
@@ -540,7 +483,7 @@ impl SecretVault {
         }
         validate_secret_key(key)?;
 
-        let _guard = VaultLockGuard::acquire_exclusive(&self.lock_path)?;
+        let _guard = acquire_exclusive_vault_lock(&self.lock_path)?;
         let Some(mut payload) = self.read_payload_unlocked(master_key)? else {
             return Ok(false);
         };
@@ -563,7 +506,7 @@ impl SecretVault {
             return Err(SecretVaultError::EphemeralKeyForbidden);
         }
 
-        let _guard = VaultLockGuard::acquire_exclusive(&self.lock_path)?;
+        let _guard = acquire_exclusive_vault_lock(&self.lock_path)?;
         let Some(payload) = self.read_payload_unlocked(old_key)? else {
             return Ok(RotateReport {
                 vault_existed: false,
@@ -882,6 +825,7 @@ fn current_unix_time_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::io::Write;
 
     fn test_vault(dir: &Path) -> SecretVault {
