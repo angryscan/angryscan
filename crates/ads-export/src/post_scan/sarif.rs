@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use ads_reveal::extract_flat_file_range;
+use ads_reveal::{extract_flat_file_range, parse_file_uri_to_path};
 use ads_store::{ScanMeta, ScanStore};
 
 use crate::error::ExportError;
@@ -16,8 +16,7 @@ use crate::format_util::{
 };
 
 use super::{
-    ManifestMetaTable, PostScanExportOptions, for_each_affected_object, parse_file_uri_to_path,
-    resolve_finding_raw_value,
+    ManifestMetaTable, PostScanExportOptions, for_each_affected_object, resolve_finding_raw_value,
 };
 
 const LINE_SCAN_CHUNK_BYTES: usize = 64 * 1024;

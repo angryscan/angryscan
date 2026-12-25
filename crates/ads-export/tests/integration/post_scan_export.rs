@@ -2699,3 +2699,185 @@ fn utf8_span_formatting_and_reveal_on_export_external_analyzer_statuses() {
     assert_eq!(lines[2].raw_value, None);
     assert_eq!(RevealExportStatus::Unverifiable.to_string(), "unverifiable");
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn post_scan_rejects_malformed_and_bare_file_uris_and_accepts_canonical_forms() {
+    use ads_reveal::CompositeSourceLocatorProvider;
+
+    let tmp = TempDir::new().unwrap();
+    let gov = test_governor();
+    let (plan, packs) = build_test_plan();
+
+    let intact_path = tmp.path().join("canonical_intact.txt");
+    let content = format!("header line\ncard: {RAW_CARD}\n");
+    fs::write(&intact_path, &content).unwrap();
+    let card_offset = content.find(RAW_CARD).unwrap() as u64;
+    let span_seg = vec![LocatorSegment::FileByteRange {
+        start: card_offset,
+        end: card_offset + RAW_CARD.len() as u64,
+    }];
+
+    let canonical_uri = path_to_file_uri(&intact_path);
+    let localhost_uri = canonical_uri.replacen("file:///", "file://localhost/", 1);
+    assert!(
+        localhost_uri.starts_with("file://localhost/"),
+        "expected file://localhost/ prefix, got {localhost_uri}"
+    );
+    let bare_existing_path = intact_path.to_string_lossy().into_owned();
+
+    let rejected_uris: Vec<&str> = vec![
+        "file://localhost",
+        "file://serveronly",
+        "file:///tmp/foo\0bar",
+        "file:relative/path",
+        "../secret",
+        "../foo",
+        bare_existing_path.as_str(),
+    ];
+
+    let store = ScanStore::create(tmp.path().join("scans"), make_store_config(false), gov).unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    let mut w = store.open_worker_writer(0).unwrap();
+
+    let mut findings = Vec::new();
+    let mut summaries = Vec::new();
+
+    for (idx, &bad_uri) in rejected_uris.iter().enumerate() {
+        let obj_id = (idx as u64) + 1;
+        findings.push(make_card_finding(obj_id, bad_uri, span_seg.clone(), None));
+        let mut s = ObjectScanSummary::new(obj_id, bad_uri, ObjectStatus::Affected);
+        s.occurrence_count = 1;
+        s.distinct_value_count = 1;
+        summaries.push(s);
+    }
+
+    let ok_root_id = (rejected_uris.len() as u64) + 1;
+    findings.push(make_card_finding(
+        ok_root_id,
+        &canonical_uri,
+        span_seg.clone(),
+        None,
+    ));
+    let mut s_root = ObjectScanSummary::new(ok_root_id, &canonical_uri, ObjectStatus::Affected);
+    s_root.occurrence_count = 1;
+    s_root.distinct_value_count = 1;
+    summaries.push(s_root);
+
+    let ok_localhost_id = ok_root_id + 1;
+    findings.push(make_card_finding(
+        ok_localhost_id,
+        &localhost_uri,
+        span_seg,
+        None,
+    ));
+    let mut s_localhost =
+        ObjectScanSummary::new(ok_localhost_id, &localhost_uri, ObjectStatus::Affected);
+    s_localhost.occurrence_count = 1;
+    s_localhost.distinct_value_count = 1;
+    summaries.push(s_localhost);
+
+    w.emit_batch(FindingBatch::new(findings, summaries, vec![]))
+        .unwrap();
+    w.flush().unwrap();
+    store.finalize().unwrap();
+    drop(store);
+
+    let ro = ScanStore::open_readonly(&scan_dir).unwrap();
+    let catalog = DetectionPlanCatalog::new(Arc::clone(&plan));
+    let resolver = FlatFileLocatorResolver;
+    let valid_key = LedgerMasterKey::from_bytes(TEST_MASTER_KEY);
+    let provider = Arc::new(CompositeSourceLocatorProvider::with_local_file_provider());
+
+    // 1. JSONL with reveal_on_export: rejected URIs must never resolve or touch disk
+    let mut out_jsonl = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut out_jsonl,
+        &PostScanExportOptions {
+            format: ExportFormat::Jsonl,
+            include_raw_values: true,
+            reveal_on_export: Some(RevealOnExportContext {
+                catalog: &catalog,
+                keys: &valid_key,
+                resolver: &resolver,
+                custom_validator: None,
+                source_provider: Some(provider),
+            }),
+            localizer: Localizer::new("en"),
+            packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+
+    let dtos: Vec<ExportFindingDto> = String::from_utf8(out_jsonl)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(dtos.len(), rejected_uris.len() + 2);
+
+    for (idx, &bad_uri) in rejected_uris.iter().enumerate() {
+        let dto = &dtos[idx];
+        assert_eq!(dto.object_id, (idx as u64) + 1);
+        assert_eq!(dto.source_uri, bad_uri);
+        assert_eq!(
+            dto.raw_value, None,
+            "rejected URI must not reveal raw_value: {bad_uri:?}"
+        );
+        assert_eq!(
+            dto.reveal_status,
+            Some(RevealExportStatus::UnsupportedLocator),
+            "rejected URI must map to UnsupportedLocator: {bad_uri:?}"
+        );
+    }
+
+    for &ok_id in &[ok_root_id, ok_localhost_id] {
+        let dto = dtos.iter().find(|d| d.object_id == ok_id).unwrap();
+        assert_eq!(dto.raw_value.as_deref(), Some(RAW_CARD));
+        assert_eq!(dto.reveal_status, Some(RevealExportStatus::Revealed));
+    }
+
+    // 2. SARIF lazy line/col pass: rejected URIs (including bare path to existing file) must not open files
+    let mut out_sarif = Vec::new();
+    export_scan_to_writer(
+        &ro,
+        &mut out_sarif,
+        &PostScanExportOptions {
+            format: ExportFormat::Sarif,
+            localizer: Localizer::new("en"),
+            packs,
+            ..PostScanExportOptions::default()
+        },
+    )
+    .unwrap();
+
+    let sarif: serde_json::Value = serde_json::from_slice(&out_sarif).unwrap();
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), rejected_uris.len() + 2);
+
+    for (idx, &bad_uri) in rejected_uris.iter().enumerate() {
+        let res = &results[idx];
+        assert_eq!(res["properties"]["objectId"], (idx as u64) + 1);
+        let region = &res["locations"][0]["physicalLocation"]["region"];
+        assert!(
+            region.get("startLine").is_none(),
+            "SARIF must not open local file to compute startLine for rejected URI: {bad_uri:?}"
+        );
+        assert!(
+            region.get("startColumn").is_none(),
+            "SARIF must not open local file to compute startColumn for rejected URI: {bad_uri:?}"
+        );
+    }
+
+    for &ok_id in &[ok_root_id, ok_localhost_id] {
+        let res = results
+            .iter()
+            .find(|r| r["properties"]["objectId"] == ok_id)
+            .unwrap();
+        let region = &res["locations"][0]["physicalLocation"]["region"];
+        assert_eq!(region["startLine"], 2);
+        assert_eq!(region["startColumn"], 7);
+    }
+}

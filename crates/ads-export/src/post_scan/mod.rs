@@ -21,6 +21,7 @@ use ads_pack::Pack;
 use ads_reveal::{
     DetectorCatalog, KeyLookup, LocatorResolver, ResolveLocatorRequest, ResolveOutcome,
     SourceLocatorProvider, SpanVerifyStatus, extract_flat_file_range, is_non_file_uri,
+    parse_file_uri_to_path,
 };
 use ads_sink::{FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState};
 use ads_store::{
@@ -254,55 +255,6 @@ fn validate_export_preconditions(
     }
 
     Ok(meta)
-}
-
-/// Converts a canonical `file://` URI produced by `ads-flow` into a local [`PathBuf`]
-/// **without** URL-unescaping.
-#[must_use]
-pub(crate) fn parse_file_uri_to_path(uri: &str) -> Option<PathBuf> {
-    if let Some(mut rest) = uri.strip_prefix("file://") {
-        if rest.starts_with("localhost/") {
-            rest = &rest["localhost".len()..];
-        }
-        if rest.is_empty() {
-            return None;
-        }
-        let bytes = rest.as_bytes();
-        if bytes[0] == b'/' {
-            if bytes.len() >= 3
-                && bytes[1].is_ascii_alphabetic()
-                && bytes[2] == b':'
-                && (bytes.len() == 3 || bytes[3] == b'/')
-            {
-                let drive_path = &rest[1..];
-                #[cfg(windows)]
-                return Some(PathBuf::from(drive_path.replace('/', r"\")));
-                #[cfg(not(windows))]
-                return Some(PathBuf::from(drive_path));
-            }
-            return Some(PathBuf::from(rest));
-        }
-        if bytes.len() >= 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes.len() == 2 || bytes[2] == b'/')
-        {
-            #[cfg(windows)]
-            return Some(PathBuf::from(rest.replace('/', r"\")));
-            #[cfg(not(windows))]
-            return Some(PathBuf::from(rest));
-        }
-        #[cfg(windows)]
-        return Some(PathBuf::from(format!(r"\\{}", rest.replace('/', r"\"))));
-        #[cfg(not(windows))]
-        return Some(PathBuf::from(format!("//{rest}")));
-    }
-
-    if uri.is_empty() || uri.contains("://") {
-        return None;
-    }
-
-    Some(PathBuf::from(uri))
 }
 
 #[derive(Debug, Clone)]
@@ -844,4 +796,69 @@ pub fn build_export_distinct_dto(
         reveal_status,
         value_hmac,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::parse_file_uri_to_path;
+
+    #[test]
+    fn parse_file_uri_rejects_malformed_authorities_nul_and_bare_paths() {
+        for rejected in [
+            "",
+            "file://",
+            "file://localhost",
+            "file://serveronly",
+            "file:///tmp/foo\0bar",
+            "file://localhost/tmp/foo\0bar",
+            "file:relative/path",
+            "../secret",
+            "../foo",
+            "relative/path.txt",
+            "/tmp/bare_unix_path.txt",
+            "s3://bucket/key.txt",
+        ] {
+            assert_eq!(
+                parse_file_uri_to_path(rejected),
+                None,
+                "expected None for rejected URI: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_file_uri_accepts_canonical_root_and_localhost_forms() {
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                parse_file_uri_to_path("file:///tmp/report #1.txt"),
+                Some(PathBuf::from("/tmp/report #1.txt"))
+            );
+            assert_eq!(
+                parse_file_uri_to_path("file://localhost/tmp/report #1.txt"),
+                Some(PathBuf::from("/tmp/report #1.txt"))
+            );
+            assert_eq!(
+                parse_file_uri_to_path("file://server/share/report.txt"),
+                Some(PathBuf::from("//server/share/report.txt"))
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                parse_file_uri_to_path("file:///C:/Users/Alice/report #1.txt"),
+                Some(PathBuf::from(r"C:\Users\Alice\report #1.txt"))
+            );
+            assert_eq!(
+                parse_file_uri_to_path("file://localhost/C:/Users/Alice/report #1.txt"),
+                Some(PathBuf::from(r"C:\Users\Alice\report #1.txt"))
+            );
+            assert_eq!(
+                parse_file_uri_to_path("file://server/share/report.txt"),
+                Some(PathBuf::from(r"\\server\share\report.txt"))
+            );
+        }
+    }
 }
