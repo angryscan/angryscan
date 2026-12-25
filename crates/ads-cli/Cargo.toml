@@ -24,7 +24,6 @@ path = "src/main.rs"
 ads-app = { version = "0.1.0", path = "../ads-app", default-features = false }
 ads-config = { version = "0.1.0", path = "../ads-config" }
 ads-detect = { version = "0.1.0", path = "../ads-detect" }
-ads-mem = { version = "0.1.0", path = "../ads-mem" }
 ads-pack = { version = "0.1.0", path = "../ads-pack", features = ["compiler"] }
 ads-pattern = { version = "0.1.0", path = "../ads-pattern" }
 ads-plugin = { version = "0.1.0", path = "../ads-plugin" }

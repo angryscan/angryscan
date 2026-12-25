@@ -99,7 +99,6 @@ dependencies = [
  "ads-config",
  "ads-detect",
  "ads-extract",
- "ads-mem",
  "ads-pack",
  "ads-pattern",
  "ads-plugin",
