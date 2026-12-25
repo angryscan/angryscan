@@ -4591,9 +4591,7 @@ fn has_safe_pdf_header_filters_containers_rasters_text_and_conflicting_hints() {
 
 #[test]
 fn hybrid_pdf_preflight_do_form_xobject_inline_image_and_inherited_logo() {
-    use ads_extract::SharedSupervisorAttemptObserver;
-    use ads_plugin::{PluginKind, PluginSupervisor};
-    use std::sync::Mutex;
+    use ads_extract::{AttemptObserver, ExtractorCapabilities};
 
     let ext = PdfFastExtractor::new();
     let gov = test_governor();
@@ -4714,15 +4712,19 @@ fn hybrid_pdf_preflight_do_form_xobject_inline_image_and_inherited_logo() {
             }
         }
 
+        struct ToggleOcrObserver(AtomicBool);
+        impl AttemptObserver for ToggleOcrObserver {
+            fn is_candidate_enabled(&self, caps: &ExtractorCapabilities) -> bool {
+                caps.id != "ads-extractor-ocr" || self.0.load(Ordering::SeqCst)
+            }
+            fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+                self.is_candidate_enabled(caps)
+            }
+        }
+
         let mut registry = ExtractorRegistry::with_builtin_extractors();
         registry.register(Arc::new(MockOcrExtractor));
-        let sup = Arc::new(Mutex::new(PluginSupervisor::new(
-            "ads-extractor-ocr",
-            PluginKind::Extractor,
-            Arc::clone(&gov),
-            1,
-        )));
-        let obs = SharedSupervisorAttemptObserver::from_option(Some(Arc::clone(&sup)));
+        let obs = ToggleOcrObserver(AtomicBool::new(true));
         let probe = ProbeInfo::new(&hybrid_do_bytes).with_file_name("hybrid.pdf");
 
         // Active OCR -> escalates from builtin.pdf.fast to ads-extractor-ocr
@@ -4742,7 +4744,7 @@ fn hybrid_pdf_preflight_do_form_xobject_inline_image_and_inherited_logo() {
         ));
 
         // Fault OCR -> builtin.pdf.fast gets ocr_available = false and preserves digital text + EmbeddedFiles
-        sup.lock().expect("lock").record_fault("ocr crashed");
+        obs.0.store(false, Ordering::SeqCst);
         let mut sink_faulted = CapturingSink::default();
         let route_faulted = registry
             .extract_with_escalation_observed(

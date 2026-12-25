@@ -75,14 +75,12 @@ pub use ads_export::{
     ExportError, ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry,
     PostScanExportOptions, PostScanExporter, StreamExportFormat, StreamingExportSink,
 };
-pub use ads_extract::{
-    AttemptObserver, ExtractorRegistry, ExtractorTier, NoopAttemptObserver,
-    SharedSupervisorAttemptObserver,
-};
+pub use ads_extract::{AttemptObserver, ExtractorRegistry, ExtractorTier, NoopAttemptObserver};
 pub use ads_extract_reveal::LocatorResolverDelegate;
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
+pub use ads_plugin_runtime::SharedSupervisorAttemptObserver;
 pub use ads_reveal::{
     CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
     KeyProviderConfig, KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,

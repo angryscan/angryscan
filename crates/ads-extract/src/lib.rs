@@ -56,10 +56,7 @@ pub use ooxml::{DocxExtractor, PptxExtractor, SharedStringTable, XlsxExtractor};
 pub use pdf::{
     PdfFastExtractor, has_raster_magic, has_safe_pdf_header, has_safe_pdf_header_with_hints,
 };
-pub use registry::{
-    AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver,
-    SharedSupervisorAttemptObserver, SupervisorAttemptObserver,
-};
+pub use registry::{AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver};
 pub use rtf::{MAX_RTF_DEPTH, RtfExtractor};
 pub use sevenz::SevenzExtractor;
 pub use source::{

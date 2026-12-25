@@ -217,7 +217,6 @@ name = "ads-extract"
 version = "0.1.0"
 dependencies = [
  "ads-mem",
- "ads-plugin",
  "ads-sink",
  "ads-types",
  "bzip2-rs",

@@ -5,10 +5,9 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-use ads_plugin::{PluginState, PluginSupervisor};
-use ads_sink::{ErrorKind, SkipReason};
+use ads_sink::SkipReason;
 
 use crate::context::ExtractContext;
 use crate::contracts::{
@@ -66,7 +65,7 @@ pub trait AttemptObserver {
 
     /// Called when an attempt finishes with [`ExtractOutcome::Escalate`].
     ///
-    /// Cooperative escalation MUST NOT be counted as a fault in [`PluginSupervisor`].
+    /// Cooperative escalation MUST NOT be counted as a fault in `PluginSupervisor`.
     fn on_escalate(&self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {}
 
     /// Called when an attempt fails with a hard [`ExtractError`].
@@ -78,197 +77,6 @@ pub trait AttemptObserver {
 pub struct NoopAttemptObserver;
 
 impl AttemptObserver for NoopAttemptObserver {}
-
-fn supervisor_before_attempt(supervisor: &Mutex<PluginSupervisor>) -> bool {
-    let guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.state() != PluginState::DisabledFaulted
-}
-
-fn supervisor_on_completed(supervisor: &Mutex<PluginSupervisor>) {
-    let mut guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.record_success();
-}
-
-fn supervisor_on_error(supervisor: &Mutex<PluginSupervisor>, error: &ExtractError) {
-    if matches!(
-        error,
-        ExtractError::Cancelled
-            | ExtractError::Aborted(ErrorKind::PermissionDenied)
-            | ExtractError::Sink(_)
-    ) {
-        return;
-    }
-    let mut guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.record_fault(error.to_string());
-}
-
-/// [`AttemptObserver`] integrating one or more [`PluginSupervisor`] instances without
-/// penalizing `consecutive_faults` on cooperative [`ExtractOutcome::Escalate`].
-pub struct SupervisorAttemptObserver<'a> {
-    supervisors: BTreeMap<String, &'a Mutex<PluginSupervisor>>,
-}
-
-impl<'a> SupervisorAttemptObserver<'a> {
-    /// Creates an empty [`SupervisorAttemptObserver`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            supervisors: BTreeMap::new(),
-        }
-    }
-
-    /// Creates a [`SupervisorAttemptObserver`] observing a single optional [`PluginSupervisor`].
-    #[must_use]
-    pub fn from_option(supervisor: Option<&'a Mutex<PluginSupervisor>>) -> Self {
-        let mut observer = Self::new();
-        if let Some(sup) = supervisor {
-            observer.add_supervisor(sup);
-        }
-        observer
-    }
-
-    /// Registers an additional [`PluginSupervisor`] matched by [`ExtractorCapabilities::id`].
-    pub fn add_supervisor(&mut self, supervisor: &'a Mutex<PluginSupervisor>) {
-        let plugin_id = {
-            let guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.plugin_id().to_owned()
-        };
-        self.supervisors.insert(plugin_id, supervisor);
-    }
-
-    fn find_supervisor(&self, plugin_id: &str) -> Option<&'a Mutex<PluginSupervisor>> {
-        self.supervisors.get(plugin_id).copied()
-    }
-}
-
-impl Default for SupervisorAttemptObserver<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AttemptObserver for SupervisorAttemptObserver<'_> {
-    fn is_candidate_enabled(&self, caps: &ExtractorCapabilities) -> bool {
-        self.find_supervisor(&caps.id)
-            .is_none_or(supervisor_before_attempt)
-    }
-
-    fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
-        self.find_supervisor(&caps.id)
-            .is_none_or(supervisor_before_attempt)
-    }
-
-    fn on_completed(&self, caps: &ExtractorCapabilities) {
-        if let Some(sup) = self.find_supervisor(&caps.id) {
-            supervisor_on_completed(sup);
-        }
-    }
-
-    fn on_escalate(&self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {
-        // Deliberate no-op: cooperative escalation never increments `consecutive_faults`.
-    }
-
-    fn on_error(&self, caps: &ExtractorCapabilities, error: &ExtractError) {
-        if let Some(sup) = self.find_supervisor(&caps.id) {
-            supervisor_on_error(sup, error);
-        }
-    }
-}
-
-impl fmt::Debug for SupervisorAttemptObserver<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SupervisorAttemptObserver")
-            .field("supervisor_count", &self.supervisors.len())
-            .finish()
-    }
-}
-
-/// `'static`, thread-safe [`AttemptObserver`] holding shared [`Arc<Mutex<PluginSupervisor>>`]
-/// instances for concurrent `ads-flow` worker pools.
-#[derive(Default, Clone)]
-pub struct SharedSupervisorAttemptObserver {
-    supervisors: BTreeMap<String, Arc<Mutex<PluginSupervisor>>>,
-}
-
-impl SharedSupervisorAttemptObserver {
-    /// Creates an empty [`SharedSupervisorAttemptObserver`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            supervisors: BTreeMap::new(),
-        }
-    }
-
-    /// Creates a [`SharedSupervisorAttemptObserver`] observing a single optional [`PluginSupervisor`].
-    #[must_use]
-    pub fn from_option(supervisor: Option<Arc<Mutex<PluginSupervisor>>>) -> Self {
-        let mut observer = Self::new();
-        if let Some(sup) = supervisor {
-            observer.add_supervisor(sup);
-        }
-        observer
-    }
-
-    /// Registers an additional shared [`PluginSupervisor`] matched by [`ExtractorCapabilities::id`].
-    pub fn add_supervisor(&mut self, supervisor: Arc<Mutex<PluginSupervisor>>) {
-        let plugin_id = {
-            let guard = supervisor.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.plugin_id().to_owned()
-        };
-        self.supervisors.insert(plugin_id, supervisor);
-    }
-
-    /// Builder-style helper registering an additional shared [`PluginSupervisor`].
-    #[must_use]
-    pub fn with_supervisor(mut self, supervisor: Arc<Mutex<PluginSupervisor>>) -> Self {
-        self.add_supervisor(supervisor);
-        self
-    }
-
-    /// Returns the registered supervisor handle for `plugin_id`, if present.
-    #[must_use]
-    pub fn supervisor(&self, plugin_id: &str) -> Option<&Arc<Mutex<PluginSupervisor>>> {
-        self.supervisors.get(plugin_id)
-    }
-}
-
-impl AttemptObserver for SharedSupervisorAttemptObserver {
-    fn is_candidate_enabled(&self, caps: &ExtractorCapabilities) -> bool {
-        self.supervisors
-            .get(&caps.id)
-            .is_none_or(|sup| supervisor_before_attempt(sup))
-    }
-
-    fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
-        self.supervisors
-            .get(&caps.id)
-            .is_none_or(|sup| supervisor_before_attempt(sup))
-    }
-
-    fn on_completed(&self, caps: &ExtractorCapabilities) {
-        if let Some(sup) = self.supervisors.get(&caps.id) {
-            supervisor_on_completed(sup);
-        }
-    }
-
-    fn on_escalate(&self, _caps: &ExtractorCapabilities, _reason: &EscalateReason) {
-        // Deliberate no-op: cooperative escalation never increments `consecutive_faults`.
-    }
-
-    fn on_error(&self, caps: &ExtractorCapabilities, error: &ExtractError) {
-        if let Some(sup) = self.supervisors.get(&caps.id) {
-            supervisor_on_error(sup, error);
-        }
-    }
-}
-
-impl fmt::Debug for SharedSupervisorAttemptObserver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SharedSupervisorAttemptObserver")
-            .field("supervisor_count", &self.supervisors.len())
-            .finish()
-    }
-}
 
 #[derive(Clone)]
 struct RegisteredExtractor {
@@ -557,20 +365,6 @@ impl ExtractorRegistry {
         sink: &mut dyn ExtractSink,
     ) -> Result<ExtractRouteOutcome, ExtractError> {
         let observer = NoopAttemptObserver;
-        self.extract_with_escalation_observed(info, input, ctx, sink, &observer)
-    }
-
-    /// Convenience wrapper over [`ExtractorRegistry::extract_with_escalation_observed`] integrating
-    /// an optional [`PluginSupervisor`].
-    pub fn extract_with_supervisor(
-        &self,
-        info: &ProbeInfo<'_>,
-        input: &mut ExtractInput<'_>,
-        ctx: &ExtractContext<'_>,
-        sink: &mut dyn ExtractSink,
-        supervisor: Option<&Mutex<PluginSupervisor>>,
-    ) -> Result<ExtractRouteOutcome, ExtractError> {
-        let observer = SupervisorAttemptObserver::from_option(supervisor);
         self.extract_with_escalation_observed(info, input, ctx, sink, &observer)
     }
 

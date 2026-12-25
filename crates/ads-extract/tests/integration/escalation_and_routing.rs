@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,15 +8,111 @@ use ads_extract::{
     AttemptEmitter, AttemptObserver, ChildStreamData, EscalateReason, ExtractContext, ExtractError,
     ExtractEvent, ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink,
     ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, OwnedRecordField,
-    ProbeInfo, ProbeMatch, RandomAccessSource, SharedSupervisorAttemptObserver,
-    SupervisorAttemptObserver, ZipWriter, extract_recursive_with_observer,
+    ProbeInfo, ProbeMatch, RandomAccessSource, ZipWriter, extract_recursive_with_observer,
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
-use ads_plugin::{PluginKind, PluginState, PluginSupervisor};
 use ads_sink::{
     ActiveObjectHandle, ErrorKind, SinkError, SkipReason, StructuralUnit, TelemetryTracker,
 };
 use ads_types::LocatorSegment;
+
+struct MockFaultTracker {
+    plugin_id: String,
+    max_faults: u32,
+    consecutive_faults: u32,
+    fault_count: u32,
+    disabled_faulted: bool,
+}
+
+impl MockFaultTracker {
+    fn new(plugin_id: &str, max_faults: u32) -> Self {
+        Self {
+            plugin_id: String::from(plugin_id),
+            max_faults,
+            consecutive_faults: 0,
+            fault_count: 0,
+            disabled_faulted: false,
+        }
+    }
+
+    fn with_default_threshold(plugin_id: &str) -> Self {
+        Self::new(plugin_id, 3)
+    }
+
+    fn consecutive_faults(&self) -> u32 {
+        self.consecutive_faults
+    }
+
+    fn fault_count(&self) -> u32 {
+        self.fault_count
+    }
+
+    fn is_disabled_faulted(&self) -> bool {
+        self.disabled_faulted
+    }
+
+    fn record_fault(&mut self) {
+        self.consecutive_faults += 1;
+        self.fault_count += 1;
+        if self.consecutive_faults >= self.max_faults {
+            self.disabled_faulted = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct MockFaultObserver {
+    trackers: BTreeMap<String, Arc<Mutex<MockFaultTracker>>>,
+}
+
+impl MockFaultObserver {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn from_tracker(tracker: Arc<Mutex<MockFaultTracker>>) -> Self {
+        let mut obs = Self::new();
+        obs.add_tracker(tracker);
+        obs
+    }
+
+    fn add_tracker(&mut self, tracker: Arc<Mutex<MockFaultTracker>>) {
+        let id = tracker.lock().unwrap().plugin_id.clone();
+        self.trackers.insert(id, tracker);
+    }
+}
+
+impl AttemptObserver for MockFaultObserver {
+    fn is_candidate_enabled(&self, caps: &ExtractorCapabilities) -> bool {
+        self.trackers
+            .get(&caps.id)
+            .is_none_or(|t| !t.lock().unwrap().is_disabled_faulted())
+    }
+
+    fn before_attempt(&self, caps: &ExtractorCapabilities) -> bool {
+        self.is_candidate_enabled(caps)
+    }
+
+    fn on_completed(&self, caps: &ExtractorCapabilities) {
+        if let Some(t) = self.trackers.get(&caps.id) {
+            t.lock().unwrap().consecutive_faults = 0;
+        }
+    }
+
+    fn on_error(&self, caps: &ExtractorCapabilities, error: &ExtractError) {
+        if matches!(
+            error,
+            ExtractError::Cancelled
+                | ExtractError::Aborted(ErrorKind::PermissionDenied)
+                | ExtractError::Sink(_)
+        ) {
+            return;
+        }
+        if let Some(t) = self.trackers.get(&caps.id) {
+            t.lock().unwrap().record_fault();
+        }
+    }
+}
 
 type StructuralSnapshot = (StructuralUnit, u64, Option<u64>);
 
@@ -220,11 +317,10 @@ fn precommit_escalation_with_tier2_has_zero_duplicates_and_zero_supervisor_fault
     registry.register(Arc::clone(&tier1) as Arc<dyn FormatExtractor>);
 
     let governor = test_governor();
-    let supervisor = Mutex::new(PluginSupervisor::with_default_threshold(
+    let supervisor = Arc::new(Mutex::new(MockFaultTracker::with_default_threshold(
         "builtin.pdf.fast",
-        PluginKind::Extractor,
-        Arc::clone(&governor),
-    ));
+    )));
+    let observer = MockFaultObserver::from_tracker(Arc::clone(&supervisor));
 
     let (_tracker, active_handle) = test_active_handle(u64::try_from(payload.len()).unwrap());
     let ctx = ExtractContext::new(governor).with_active_handle(active_handle.clone());
@@ -232,7 +328,7 @@ fn precommit_escalation_with_tier2_has_zero_duplicates_and_zero_supervisor_fault
     let mut sink = RecordingSink::default();
 
     let outcome = registry
-        .extract_with_supervisor(&probe, &mut input, &ctx, &mut sink, Some(&supervisor))
+        .extract_with_observer(&probe, &mut input, &ctx, &mut sink, &observer)
         .expect("tiered escalation succeeds");
 
     assert_eq!(
@@ -533,11 +629,10 @@ fn skipped_outcome_stops_escalation_chain_immediately() {
 #[test]
 fn multi_tier_escalation_runs_through_wasm_to_native_and_preserves_plugin_supervisor_health() {
     let governor = test_governor();
-    let wasm_supervisor = Mutex::new(PluginSupervisor::with_default_threshold(
+    let wasm_supervisor = Arc::new(Mutex::new(MockFaultTracker::with_default_threshold(
         "doc.wasm",
-        PluginKind::Extractor,
-        Arc::clone(&governor),
-    ));
+    )));
+    let wasm_observer = MockFaultObserver::from_tracker(Arc::clone(&wasm_supervisor));
 
     let mut registry = ExtractorRegistry::new();
     registry.register(Arc::new(StubExtractor {
@@ -562,7 +657,7 @@ fn multi_tier_escalation_runs_through_wasm_to_native_and_preserves_plugin_superv
     let mut sink = RecordingSink::default();
 
     let outcome = registry
-        .extract_with_supervisor(&probe, &mut input, &ctx, &mut sink, Some(&wasm_supervisor))
+        .extract_with_observer(&probe, &mut input, &ctx, &mut sink, &wasm_observer)
         .expect("escalation across tiers succeeds");
 
     assert_eq!(
@@ -586,12 +681,8 @@ fn multi_tier_escalation_runs_through_wasm_to_native_and_preserves_plugin_superv
 #[test]
 fn real_extract_error_increments_plugin_supervisor_faults_and_disables_at_threshold() {
     let governor = test_governor();
-    let supervisor = Mutex::new(PluginSupervisor::new(
-        "plugin.bad",
-        PluginKind::Extractor,
-        Arc::clone(&governor),
-        2,
-    ));
+    let supervisor = Arc::new(Mutex::new(MockFaultTracker::new("plugin.bad", 2)));
+    let observer = MockFaultObserver::from_tracker(Arc::clone(&supervisor));
 
     let mut registry = ExtractorRegistry::new();
     registry.register(Arc::new(StubExtractor {
@@ -607,31 +698,24 @@ fn real_extract_error_increments_plugin_supervisor_faults_and_disables_at_thresh
     let mut input1 = ExtractInput::from_slice(b"CUST1");
     let mut sink1 = RecordingSink::default();
     let err1 = registry
-        .extract_with_supervisor(&probe, &mut input1, &ctx, &mut sink1, Some(&supervisor))
+        .extract_with_observer(&probe, &mut input1, &ctx, &mut sink1, &observer)
         .expect_err("first failure returns ExtractError");
     assert_eq!(err1, ExtractError::Corrupt(String::from("bad header")));
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 1);
-    assert_eq!(
-        supervisor.lock().expect("lock").state(),
-        PluginState::Active
-    );
+    assert!(!supervisor.lock().expect("lock").is_disabled_faulted());
 
     // Second failure -> consecutive_faults == 2 (DisabledFaulted)
     let mut input2 = ExtractInput::from_slice(b"CUST2");
     let mut sink2 = RecordingSink::default();
     let _ = registry
-        .extract_with_supervisor(&probe, &mut input2, &ctx, &mut sink2, Some(&supervisor))
+        .extract_with_observer(&probe, &mut input2, &ctx, &mut sink2, &observer)
         .expect_err("second failure returns ExtractError");
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 2);
-    assert_eq!(
-        supervisor.lock().expect("lock").state(),
-        PluginState::DisabledFaulted
-    );
+    assert!(supervisor.lock().expect("lock").is_disabled_faulted());
 
-    // Third attempt -> bypassed by SupervisorAttemptObserver without invoking extractor
+    // Third attempt -> bypassed by AttemptObserver without invoking extractor
     let mut input3 = ExtractInput::from_slice(b"CUST3");
     let mut sink3 = RecordingSink::default();
-    let observer = SupervisorAttemptObserver::from_option(Some(&supervisor));
     let bypassed = registry
         .extract_with_escalation_observed(&probe, &mut input3, &ctx, &mut sink3, &observer)
         .expect("bypassed faulted plugin returns EscalationUnavailable");
@@ -782,12 +866,8 @@ impl ExtractSink for FailingSink {
 #[test]
 fn non_plugin_errors_and_sink_commit_failures_do_not_penalize_plugin_supervisor() {
     let governor = test_governor();
-    let supervisor = Mutex::new(PluginSupervisor::new(
-        "plugin.healthy",
-        PluginKind::Extractor,
-        Arc::clone(&governor),
-        1,
-    ));
+    let supervisor = Arc::new(Mutex::new(MockFaultTracker::new("plugin.healthy", 1)));
+    let observer = MockFaultObserver::from_tracker(Arc::clone(&supervisor));
     let probe = ProbeInfo::new(b"CUST");
     let ctx = ExtractContext::new(governor);
 
@@ -800,20 +880,17 @@ fn non_plugin_errors_and_sink_commit_failures_do_not_penalize_plugin_supervisor(
     }));
     let mut sink = RecordingSink::default();
     let err = cancel_reg
-        .extract_with_supervisor(
+        .extract_with_observer(
             &probe,
             &mut ExtractInput::from_slice(b"CUST"),
             &ctx,
             &mut sink,
-            Some(&supervisor),
+            &observer,
         )
         .expect_err("cancelled");
     assert_eq!(err, ExtractError::Cancelled);
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(
-        supervisor.lock().expect("lock").state(),
-        PluginState::Active
-    );
+    assert!(!supervisor.lock().expect("lock").is_disabled_faulted());
 
     // 2. PermissionDenied -> does not increment consecutive_faults
     let mut perm_reg = ExtractorRegistry::new();
@@ -823,20 +900,17 @@ fn non_plugin_errors_and_sink_commit_failures_do_not_penalize_plugin_supervisor(
         outcome: StubOutcome::Fail(ExtractError::Aborted(ErrorKind::PermissionDenied)),
     }));
     let err = perm_reg
-        .extract_with_supervisor(
+        .extract_with_observer(
             &probe,
             &mut ExtractInput::from_slice(b"CUST"),
             &ctx,
             &mut sink,
-            Some(&supervisor),
+            &observer,
         )
         .expect_err("permission denied");
     assert_eq!(err, ExtractError::Aborted(ErrorKind::PermissionDenied));
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(
-        supervisor.lock().expect("lock").state(),
-        PluginState::Active
-    );
+    assert!(!supervisor.lock().expect("lock").is_disabled_faulted());
 
     // 3. Downstream ExtractSink failure on mark_committed() after Ok(Completed) -> does not fault plugin
     let mut ok_reg = ExtractorRegistry::new();
@@ -847,20 +921,17 @@ fn non_plugin_errors_and_sink_commit_failures_do_not_penalize_plugin_supervisor(
     }));
     let mut failing_sink = FailingSink;
     let err = ok_reg
-        .extract_with_supervisor(
+        .extract_with_observer(
             &probe,
             &mut ExtractInput::from_slice(b"CUST"),
             &ctx,
             &mut failing_sink,
-            Some(&supervisor),
+            &observer,
         )
         .expect_err("sink failure");
     assert_eq!(err, ExtractError::Io(String::from("sink closed")));
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(
-        supervisor.lock().expect("lock").state(),
-        PluginState::Active
-    );
+    assert!(!supervisor.lock().expect("lock").is_disabled_faulted());
 }
 
 struct OverflowingTier1;
@@ -1037,12 +1108,8 @@ impl ExtractSink for SinkErrorInjectingSink {
 #[test]
 fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
     let governor = test_governor();
-    let supervisor = Mutex::new(PluginSupervisor::new(
-        "plugin.streaming",
-        PluginKind::Extractor,
-        Arc::clone(&governor),
-        1,
-    ));
+    let supervisor = Arc::new(Mutex::new(MockFaultTracker::new("plugin.streaming", 1)));
+    let single_obs = MockFaultObserver::from_tracker(Arc::clone(&supervisor));
 
     let mut registry = ExtractorRegistry::new();
     registry.register(Arc::new(StreamingCommittedExtractor));
@@ -1054,32 +1121,29 @@ fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
         err: SinkError::Closed,
     };
     let closed_err = registry
-        .extract_with_supervisor(
+        .extract_with_observer(
             &probe,
             &mut ExtractInput::from_slice(b"CUST"),
             &ctx,
             &mut closed_sink,
-            Some(&supervisor),
+            &single_obs,
         )
         .expect_err("closed sink error propagates");
     assert_eq!(closed_err, ExtractError::Sink(SinkError::Closed));
     assert_eq!(closed_err.to_error_kind(), None);
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(
-        supervisor.lock().expect("lock").state(),
-        PluginState::Active
-    );
+    assert!(!supervisor.lock().expect("lock").is_disabled_faulted());
 
     let mut io_sink = SinkErrorInjectingSink {
         err: SinkError::Io(String::from("disk full")),
     };
     let io_err = registry
-        .extract_with_supervisor(
+        .extract_with_observer(
             &probe,
             &mut ExtractInput::from_slice(b"CUST"),
             &ctx,
             &mut io_sink,
-            Some(&supervisor),
+            &single_obs,
         )
         .expect_err("io sink error propagates");
     assert_eq!(
@@ -1088,22 +1152,14 @@ fn streaming_post_commit_sink_errors_do_not_penalize_plugin_supervisor() {
     );
     assert_eq!(io_err.to_error_kind(), Some(ErrorKind::Io));
     assert_eq!(supervisor.lock().expect("lock").consecutive_faults(), 0);
-    assert_eq!(
-        supervisor.lock().expect("lock").state(),
-        PluginState::Active
-    );
+    assert!(!supervisor.lock().expect("lock").is_disabled_faulted());
 
-    // Direct SupervisorAttemptObserver::on_error must also ignore ExtractError::Sink(_),
-    // and add_supervisor caches plugin_id so non-matching supervisors are never touched.
-    let unrelated_sup = Mutex::new(PluginSupervisor::new(
-        "plugin.unrelated",
-        PluginKind::Extractor,
-        Arc::clone(&ctx.governor),
-        1,
-    ));
-    let mut observer = SupervisorAttemptObserver::new();
-    observer.add_supervisor(&supervisor);
-    observer.add_supervisor(&unrelated_sup);
+    // Direct AttemptObserver::on_error must also ignore ExtractError::Sink(_),
+    // and non-matching trackers are never touched.
+    let unrelated_sup = Arc::new(Mutex::new(MockFaultTracker::new("plugin.unrelated", 1)));
+    let mut observer = MockFaultObserver::new();
+    observer.add_tracker(Arc::clone(&supervisor));
+    observer.add_tracker(Arc::clone(&unrelated_sup));
     let caps =
         ExtractorCapabilities::new("plugin.streaming", "custom", ExtractorTier::PluginNative);
     observer.on_error(&caps, &ExtractError::Sink(SinkError::Closed));
@@ -1529,14 +1585,9 @@ fn shared_supervisor_observer_and_extract_recursive_isolate_depth1_rollback() {
     let zip_bytes = zip_writer.finish().unwrap().into_inner();
 
     let governor = test_governor();
-    let supervisor = Arc::new(Mutex::new(PluginSupervisor::new(
-        "plugin.pdfium",
-        PluginKind::Extractor,
-        Arc::clone(&governor),
-        2,
-    )));
-    let mut shared_obs = SharedSupervisorAttemptObserver::new();
-    shared_obs.add_supervisor(Arc::clone(&supervisor));
+    let supervisor = Arc::new(Mutex::new(MockFaultTracker::new("plugin.pdfium", 2)));
+    let mut shared_obs = MockFaultObserver::new();
+    shared_obs.add_tracker(Arc::clone(&supervisor));
     let shared_obs: Arc<dyn AttemptObserver + Send + Sync> = Arc::new(shared_obs);
     let rec_obs = RecordingRefObserver::new();
     let composite = CompositeAttemptObserver {
@@ -2216,14 +2267,9 @@ fn ocr_gating_availability_observers_depth1_propagation_and_zero_phantom_before_
     }));
     assert!(registry.has_ocr_extractor());
 
-    let supervisor = Arc::new(Mutex::new(PluginSupervisor::new(
-        "ads-extractor-ocr",
-        PluginKind::Extractor,
-        Arc::clone(&governor),
-        1,
-    )));
-    let sup_obs = SupervisorAttemptObserver::from_option(Some(supervisor.as_ref()));
-    let shared_obs = SharedSupervisorAttemptObserver::from_option(Some(Arc::clone(&supervisor)));
+    let supervisor = Arc::new(Mutex::new(MockFaultTracker::new("ads-extractor-ocr", 1)));
+    let sup_obs = MockFaultObserver::from_tracker(Arc::clone(&supervisor));
+    let shared_obs = MockFaultObserver::from_tracker(Arc::clone(&supervisor));
     let rec_obs = RecordingRefObserver::new();
     let composite = CompositeAttemptObserver {
         observers: vec![&shared_obs, &rec_obs],
@@ -2278,15 +2324,9 @@ fn ocr_gating_availability_observers_depth1_propagation_and_zero_phantom_before_
     assert!(zip_out.is_completed());
     assert_eq!(*observed.lock().expect("lock"), vec![(0, true), (1, true)]);
 
-    // Trip supervisor to DisabledFaulted -> observer.is_candidate_enabled == false -> ocr_available == false
-    supervisor
-        .lock()
-        .expect("lock")
-        .record_fault("ocr worker crashed");
-    assert_eq!(
-        supervisor.lock().expect("lock").state(),
-        PluginState::DisabledFaulted
-    );
+    // Trip tracker to disabled_faulted -> observer.is_candidate_enabled == false -> ocr_available == false
+    supervisor.lock().expect("lock").record_fault();
+    assert!(supervisor.lock().expect("lock").is_disabled_faulted());
     assert!(registry.has_ocr_extractor());
     assert!(!registry.has_active_ocr_extractor(&sup_obs));
     assert!(!registry.has_active_ocr_extractor(&shared_obs));
@@ -2312,7 +2352,7 @@ fn ocr_gating_availability_observers_depth1_propagation_and_zero_phantom_before_
 
     // FormatExtractor::is_available() == false -> both has_ocr_extractor and has_active_ocr_extractor return false
     ocr_available_flag.store(false, Ordering::SeqCst);
-    let fresh_sup = SharedSupervisorAttemptObserver::new();
+    let fresh_sup = MockFaultObserver::new();
     assert!(!registry.has_ocr_extractor());
     assert!(!registry.has_active_ocr_extractor(&fresh_sup));
 

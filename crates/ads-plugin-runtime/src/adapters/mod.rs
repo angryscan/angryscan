@@ -9,6 +9,7 @@ mod exporter;
 mod extractor;
 mod lazy_extractor;
 mod reveal;
+mod supervisor_observer;
 mod validator;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,6 +61,7 @@ pub use exporter::PluginExporterAdapter;
 pub use extractor::PluginExtractorAdapter;
 pub use lazy_extractor::{ExtractorLaunchMode, LazyExtractorBackend};
 pub use reveal::PluginLocatorDelegate;
+pub use supervisor_observer::{SharedSupervisorAttemptObserver, SupervisorAttemptObserver};
 pub use validator::{
     PluginValidatorBackend, ValidatorRuntimeBackend, map_plugin_error_to_supervisor,
     register_oop_validator,

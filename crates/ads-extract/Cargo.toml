@@ -14,7 +14,6 @@ doctest = false
 
 [dependencies]
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
-ads-plugin = { version = "0.1.0", path = "../ads-plugin" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 bzip2-rs = "0.1"

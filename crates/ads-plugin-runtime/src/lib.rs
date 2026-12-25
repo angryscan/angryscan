@@ -18,7 +18,8 @@ pub use adapters::{
     MIN_EXTERNAL_LLR, PluginAnalyzerAdapter, PluginAnalyzerBackend, PluginAnalyzerConfig,
     PluginConnectorAdapter, PluginEngineAdapter, PluginExporterAdapter, PluginExporterBackend,
     PluginExtractorAdapter, PluginExtractorBackend, PluginLocatorDelegate, PluginValidatorBackend,
-    RemoteObjectWriteBackend, ValidatorRuntimeBackend, map_plugin_error_to_supervisor,
+    RemoteObjectWriteBackend, SharedSupervisorAttemptObserver, SupervisorAttemptObserver,
+    ValidatorRuntimeBackend, map_plugin_error_to_supervisor,
     parse_max_concurrent_inferences_from_json, register_oop_validator,
 };
 pub use native_in_process::{
