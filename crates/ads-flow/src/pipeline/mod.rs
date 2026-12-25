@@ -5,6 +5,10 @@ pub mod config;
 pub mod context;
 pub mod emitter;
 pub mod extract_sink;
+#[cfg(test)]
+mod extract_sink_tests;
+mod finding_builder;
+mod record_stream;
 pub mod striping;
 mod text_overlap;
 pub mod workers;
