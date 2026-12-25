@@ -1,10 +1,11 @@
 //! Runtime cryptographic autoloading of enabled workspace plugins during `Workspace::open`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ads_config::{ExtractorTierSetting, IsolationOverride, WorkspaceStore};
+use ads_config::{ExtractorTierSetting, IsolationOverride, PluginStateConfig, WorkspaceStore};
 use ads_detect::{AnalyzerBackend, CandidateBackend};
 use ads_export::ExporterRegistry;
 use ads_extract::{
@@ -13,10 +14,11 @@ use ads_extract::{
 };
 use ads_mem::{MemoryGovernor, MemoryProfile};
 use ads_plugin::{
-    ADS_ERR_UNSUPPORTED, AnalyzerManifestMetadata, BundleError, DEFAULT_ENGINE_ESTIMATED_DB_MIB,
-    DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode, ExecutionPolicy, ExtractorManifestMetadata,
-    NativeTrustOrigin, PluginAbi, PluginError, PluginIsolation, PluginKind, PluginManifest,
-    PluginState, PluginSupervisor, PluginValidatorDispatcher, select_execution_mode_with_policy,
+    ADS_ERR_UNSUPPORTED, AnalyzerManifestMetadata, BundleError, ConfigSchema,
+    DEFAULT_ENGINE_ESTIMATED_DB_MIB, DEFAULT_MAX_CONSECUTIVE_FAULTS, ExecutionMode,
+    ExecutionPolicy, ExtractorManifestMetadata, NativeTrustOrigin, PluginAbi, PluginError,
+    PluginIsolation, PluginKind, PluginManifest, PluginState, PluginSupervisor,
+    PluginValidatorDispatcher, RegistryTrustStore, select_execution_mode_with_policy,
 };
 use ads_plugin_runtime::{
     AnalyzerLaunchMode, DEFAULT_MAX_OOP_WORKERS, ExporterRuntimeBackend, ExtractorLaunchMode,
@@ -28,6 +30,7 @@ use ads_plugin_runtime::{
 };
 use ads_types::PluginFaultSummary;
 use ads_validate::{CustomValidator, Verdict};
+use semver::Version;
 use sha2::{Digest, Sha256};
 
 use crate::error::AppError;
@@ -105,6 +108,309 @@ impl CustomValidator for CompositeCustomValidator {
 /// Default estimated RSS footprint (MiB) when `[analyzer].estimated_rss_mib` is omitted.
 const DEFAULT_ANALYZER_ESTIMATED_RSS_MIB: u32 = 256;
 
+/// Kind filtering and test-only unsigned bypass policy applied by the shared autoload prelude.
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+enum AutoloadKindPolicy {
+    /// Keyless engine loader: strictly `allow_unsigned == false`, loads only `PluginKind::Engine`.
+    EnginesOnly,
+    /// Keyless connector loader: strictly `allow_unsigned == false`, loads only `PluginKind::Connector`.
+    ConnectorsOnly,
+    /// Full `Workspace::open` plugin loader with post-signature `disable_*` gates.
+    Workspace {
+        disable_engines: bool,
+        disable_analyzers: bool,
+        disable_validators: bool,
+        allow_unsigned_plugins_for_test: bool,
+    },
+}
+
+impl AutoloadKindPolicy {
+    const fn allow_unsigned_for_test(self) -> bool {
+        matches!(
+            self,
+            Self::Workspace {
+                allow_unsigned_plugins_for_test: true,
+                ..
+            }
+        )
+    }
+
+    const fn is_kind_enabled(self, kind: PluginKind) -> bool {
+        match self {
+            Self::EnginesOnly => matches!(kind, PluginKind::Engine),
+            Self::ConnectorsOnly => matches!(kind, PluginKind::Connector),
+            Self::Workspace {
+                disable_engines,
+                disable_analyzers,
+                disable_validators,
+                ..
+            } => match kind {
+                PluginKind::Engine => !disable_engines,
+                PluginKind::Analyzer => !disable_analyzers,
+                PluginKind::Validator => !disable_validators,
+                PluginKind::Extractor | PluginKind::Exporter | PluginKind::Connector => true,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectedExecutionMode {
+    Run(ExecutionMode),
+    SkipUnsupportedEngineIsolation,
+}
+
+fn resolve_plugin_execution_mode(
+    kind: PluginKind,
+    abi: PluginAbi,
+    trust_origin: NativeTrustOrigin,
+    manifest_iso: PluginIsolation,
+    override_iso: Option<IsolationOverride>,
+) -> Result<SelectedExecutionMode, AppError> {
+    let policy =
+        ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
+    match select_execution_mode_with_policy(abi, trust_origin, policy) {
+        Ok(mode) => Ok(SelectedExecutionMode::Run(mode)),
+        Err(PluginError::IsolationPolicyViolation(_)) if kind == PluginKind::Engine => {
+            Ok(SelectedExecutionMode::SkipUnsupportedEngineIsolation)
+        }
+        Err(err) => Err(AppError::Plugin(err)),
+    }
+}
+
+struct VerifiedAutoloadPlugin {
+    plugin_id: String,
+    lazy_verified: LazyVerifiedInstalledModule,
+    manifest: Option<PluginManifest>,
+    config_schema: Option<ConfigSchema>,
+    cfg_json_str: String,
+    cfg_json_bytes: Vec<u8>,
+    mode: ExecutionMode,
+}
+
+/// Shared workspace trust, state, paths, and single-pass security prelude for plugin autoloading.
+struct AutoloadPrelude<'a> {
+    store: &'a WorkspaceStore,
+    policy: AutoloadKindPolicy,
+    state_cfg: PluginStateConfig,
+    trust_store: Arc<RegistryTrustStore>,
+    modules_dir: PathBuf,
+    core_version: Version,
+    enabled_idx: usize,
+    seen_enabled: BTreeSet<String>,
+}
+
+impl<'a> AutoloadPrelude<'a> {
+    fn load(
+        store: &'a WorkspaceStore,
+        policy: AutoloadKindPolicy,
+    ) -> Result<(Self, Vec<PluginLoadWarning>), AppError> {
+        let trust_cfg = store.load_plugin_trust()?;
+        let state_cfg = store.load_plugin_state()?;
+        let trust_store = Arc::new(build_registry_trust_store_from_config(&trust_cfg, &[])?);
+        let modules_dir = store.paths().plugins_modules_dir();
+        let core_version = host_core_version()?;
+
+        let mut warnings = Vec::new();
+        for id in state_cfg.isolation_overrides.keys() {
+            if !modules_dir.join(id).is_dir() {
+                warnings.push(PluginLoadWarning::UnknownIsolationOverride {
+                    plugin_id: id.clone(),
+                });
+            }
+        }
+
+        Ok((
+            Self {
+                store,
+                policy,
+                state_cfg,
+                trust_store,
+                modules_dir,
+                core_version,
+                enabled_idx: 0,
+                seen_enabled: BTreeSet::new(),
+            },
+            warnings,
+        ))
+    }
+
+    fn load_keyless(
+        store: &'a WorkspaceStore,
+        policy: AutoloadKindPolicy,
+    ) -> Result<(Self, Arc<MemoryGovernor>, Vec<PluginLoadWarning>), AppError> {
+        let (prelude, warnings) = Self::load(store, policy)?;
+        let ws_cfg = store.load_or_default_config()?;
+        let governor = Arc::new(MemoryGovernor::from_system(
+            ws_cfg.memory_profile.to_memory_profile(),
+        ));
+        Ok((prelude, governor, warnings))
+    }
+
+    fn next_verified(
+        &mut self,
+        warnings: &mut Vec<PluginLoadWarning>,
+    ) -> Result<Option<VerifiedAutoloadPlugin>, AppError> {
+        while self.enabled_idx < self.state_cfg.enabled.len() {
+            let idx = self.enabled_idx;
+            self.enabled_idx += 1;
+            let plugin_id = &self.state_cfg.enabled[idx];
+            if !self.seen_enabled.insert(plugin_id.clone()) {
+                continue;
+            }
+            let plugin_dir = self.modules_dir.join(plugin_id);
+            if !plugin_dir.is_dir() {
+                warnings.push(PluginLoadWarning::UnknownEnabledPlugin {
+                    plugin_id: plugin_id.clone(),
+                });
+                continue;
+            }
+
+            let override_iso = self.state_cfg.isolation_overrides.get(plugin_id).copied();
+            let (lazy_verified, bypassed_unsigned_for_test) = verify_installed_plugin_module(
+                &plugin_dir,
+                plugin_id,
+                &self.trust_store,
+                override_iso,
+                self.policy.allow_unsigned_for_test(),
+            )?;
+
+            // Security Invariant 4:
+            // `disable_*` (and keyless kind filtering) executes strictly AFTER signature
+            // verification so untrusted or tampered enabled modules never bypass verification.
+            let kind = lazy_verified.module().kind;
+            if !self.policy.is_kind_enabled(kind) {
+                continue;
+            }
+            if bypassed_unsigned_for_test {
+                warnings.push(
+                    PluginLoadWarning::UnsignedPluginSignatureCheckBypassedForTest {
+                        plugin_id: plugin_id.clone(),
+                    },
+                );
+            }
+
+            if !lazy_verified
+                .module()
+                .requires_core
+                .matches(&self.core_version)
+            {
+                return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
+                    required: lazy_verified.module().requires_core.to_string(),
+                    host: self.core_version.to_string(),
+                }));
+            }
+
+            // Load manifest.toml and config.schema.json strictly from cryptographically verified
+            // companion_paths — never from unverified files on disk.
+            let manifest = load_verified_manifest_from_parts(
+                lazy_verified.module(),
+                lazy_verified.companion_paths(),
+            )?;
+            let config_schema = load_verified_config_schema_from_companions(
+                lazy_verified.companion_paths(),
+                manifest.as_ref(),
+            )?;
+            let (cfg_json_str, cfg_json_bytes) =
+                load_plugin_config_for_kind(self.store, plugin_id, kind, config_schema.as_ref())?;
+
+            // Security Invariant 3:
+            // Catching `IsolationPolicyViolation` into `UnsupportedEngineIsolation` + `continue`
+            // applies strictly ONLY to `PluginKind::Engine`; all other kinds propagate the error.
+            let manifest_iso = manifest
+                .as_ref()
+                .map_or(PluginIsolation::Auto, |m| m.isolation);
+            let mode = match resolve_plugin_execution_mode(
+                kind,
+                lazy_verified.module().abi,
+                lazy_verified.trust_origin(),
+                manifest_iso,
+                override_iso,
+            )? {
+                SelectedExecutionMode::Run(mode) => mode,
+                SelectedExecutionMode::SkipUnsupportedEngineIsolation => {
+                    warnings.push(PluginLoadWarning::UnsupportedEngineIsolation {
+                        plugin_id: plugin_id.clone(),
+                    });
+                    continue;
+                }
+            };
+
+            return Ok(Some(VerifiedAutoloadPlugin {
+                plugin_id: plugin_id.clone(),
+                lazy_verified,
+                manifest,
+                config_schema,
+                cfg_json_str,
+                cfg_json_bytes,
+                mode,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+/// Security Invariant 1:
+/// `InvalidRegistrySignature` + `IsolationOverride::InProcess` MUST execute strictly BEFORE
+/// `allow_unsigned_plugins_for_test` (which is strictly `false` in keyless modes and applies
+/// ONLY to `PluginKind::Validator && PluginAbi::NativeCAbi`).
+fn verify_installed_plugin_module(
+    plugin_dir: &Path,
+    plugin_id: &str,
+    trust_store: &RegistryTrustStore,
+    override_iso: Option<IsolationOverride>,
+    allow_unsigned_for_test: bool,
+) -> Result<(LazyVerifiedInstalledModule, bool), AppError> {
+    match verify_installed_module_auto_target_lazy(plugin_dir, plugin_id, trust_store) {
+        Ok(v) => Ok((v, false)),
+        Err(BundleError::InvalidRegistrySignature)
+            if override_iso == Some(IsolationOverride::InProcess) =>
+        {
+            Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
+                format!(
+                    "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
+                ),
+            )))
+        }
+        Err(BundleError::InvalidRegistrySignature) if allow_unsigned_for_test => {
+            let v =
+                verify_installed_module_auto_target_lazy_unsigned_for_test(plugin_dir, plugin_id)?;
+            if v.module().kind != PluginKind::Validator || v.module().abi != PluginAbi::NativeCAbi {
+                return Err(AppError::Bundle(BundleError::InvalidRegistrySignature));
+            }
+            Ok((v, true))
+        }
+        Err(err) => Err(AppError::Bundle(err)),
+    }
+}
+
+/// Security Invariant 2:
+/// `PluginKind::Connector` does NOT read `plugins/config/<id>.toml` (connector connection
+/// parameters live in `connections/<id>.toml`). All other plugin kinds load and validate their
+/// module config against `schema`.
+fn load_plugin_config_for_kind(
+    store: &WorkspaceStore,
+    plugin_id: &str,
+    kind: PluginKind,
+    schema: Option<&ConfigSchema>,
+) -> Result<(String, Vec<u8>), AppError> {
+    if kind == PluginKind::Connector {
+        return Ok((String::new(), Vec::new()));
+    }
+    let config_val = load_module_config_value(store, plugin_id)?;
+    if let Some(schema) = schema {
+        validate_plugin_config_against_schema(&config_val, schema)?;
+    }
+    let json_str = serde_json::to_string(&config_val).map_err(|err| {
+        AppError::InvalidInput(format!(
+            "failed to serialize plugin '{plugin_id}' config: {err}"
+        ))
+    })?;
+    let json_bytes = json_str.as_bytes().to_vec();
+    Ok((json_str, json_bytes))
+}
+
 /// Result of keylessly loading enabled workspace `PluginKind::Engine` plugins.
 pub struct LoadedWorkspaceEngines {
     /// Loaded external [`CandidateBackend`]s (`PluginKind::Engine`).
@@ -126,7 +432,6 @@ impl std::fmt::Debug for LoadedWorkspaceEngines {
 /// Keylessly loads enabled workspace `PluginKind::Engine` plugins directly from [`WorkspaceStore`]
 /// without unlocking `LedgerMasterKey`, preserving the exact same trust, isolation, schema/secret
 /// validation, and `MemoryGovernor` admission rules as [`crate::Workspace::open`].
-#[allow(clippy::too_many_lines)]
 pub fn autoload_workspace_engines_keyless(
     store: &WorkspaceStore,
     disable_engines: bool,
@@ -138,115 +443,19 @@ pub fn autoload_workspace_engines_keyless(
         });
     }
 
-    let trust_cfg = store.load_plugin_trust()?;
-    let state_cfg = store.load_plugin_state()?;
-    let ws_cfg = store.load_or_default_config()?;
-    let trust_store = build_registry_trust_store_from_config(&trust_cfg, &[])?;
-    let modules_dir = store.paths().plugins_modules_dir();
-    let core_version = host_core_version()?;
-    let governor = Arc::new(MemoryGovernor::from_system(
-        ws_cfg.memory_profile.to_memory_profile(),
-    ));
-
-    let mut warnings = Vec::new();
-    for id in state_cfg.isolation_overrides.keys() {
-        if !modules_dir.join(id).is_dir() {
-            warnings.push(PluginLoadWarning::UnknownIsolationOverride {
-                plugin_id: id.clone(),
-            });
-        }
-    }
-
+    let (mut prelude, governor, mut warnings) =
+        AutoloadPrelude::load_keyless(store, AutoloadKindPolicy::EnginesOnly)?;
     let engine_db_budget_bytes = governor.plan().total_budget_bytes / 8;
     let engine_budget_mib = (governor.plan().total_budget_bytes / (1024 * 1024)) / 8;
     let mut used_engine_db_bytes: u64 = 0;
     let mut engines: Vec<Arc<dyn CandidateBackend>> = Vec::new();
-    let mut seen_enabled = BTreeSet::new();
 
-    for plugin_id in &state_cfg.enabled {
-        if !seen_enabled.insert(plugin_id.as_str()) {
-            continue;
-        }
-        let plugin_dir = modules_dir.join(plugin_id);
-        if !plugin_dir.is_dir() {
-            warnings.push(PluginLoadWarning::UnknownEnabledPlugin {
-                plugin_id: plugin_id.clone(),
-            });
-            continue;
-        }
-
-        let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
-        let lazy_verified = match verify_installed_module_auto_target_lazy(
-            &plugin_dir,
-            plugin_id,
-            &trust_store,
-        ) {
-            Ok(v) => v,
-            Err(BundleError::InvalidRegistrySignature)
-                if override_iso == Some(IsolationOverride::InProcess) =>
-            {
-                return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
-                    format!(
-                        "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
-                    ),
-                )));
-            }
-            Err(err) => return Err(AppError::Bundle(err)),
-        };
-
-        if lazy_verified.module().kind != PluginKind::Engine {
-            continue;
-        }
-
-        if !lazy_verified.module().requires_core.matches(&core_version) {
-            return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
-                required: lazy_verified.module().requires_core.to_string(),
-                host: core_version.to_string(),
-            }));
-        }
-
-        let manifest = load_verified_manifest_from_parts(
-            lazy_verified.module(),
-            lazy_verified.companion_paths(),
-        )?;
-        let config_val = load_module_config_value(store, plugin_id)?;
-        if let Some(schema) = load_verified_config_schema_from_companions(
-            lazy_verified.companion_paths(),
-            manifest.as_ref(),
-        )? {
-            validate_plugin_config_against_schema(&config_val, &schema)?;
-        }
-        let cfg_json_bytes = serde_json::to_vec(&config_val).map_err(|err| {
-            AppError::InvalidInput(format!(
-                "failed to serialize plugin '{plugin_id}' config: {err}"
-            ))
-        })?;
-
-        let manifest_iso = manifest
-            .as_ref()
-            .map_or(PluginIsolation::Auto, |m| m.isolation);
-        let policy =
-            ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
-        let mode = match select_execution_mode_with_policy(
-            lazy_verified.module().abi,
-            lazy_verified.trust_origin(),
-            policy,
-        ) {
-            Ok(mode) => mode,
-            Err(PluginError::IsolationPolicyViolation(_)) => {
-                warnings.push(PluginLoadWarning::UnsupportedEngineIsolation {
-                    plugin_id: plugin_id.clone(),
-                });
-                continue;
-            }
-            Err(err) => return Err(AppError::Plugin(err)),
-        };
-
+    while let Some(plugin) = prelude.next_verified(&mut warnings)? {
         if let Some(adapter) = load_verified_engine_from_lazy(
-            &lazy_verified,
-            manifest.as_ref(),
-            mode,
-            &cfg_json_bytes,
+            &plugin.lazy_verified,
+            plugin.manifest.as_ref(),
+            plugin.mode,
+            &plugin.cfg_json_bytes,
             &governor,
             engine_db_budget_bytes,
             engine_budget_mib,
@@ -275,100 +484,22 @@ pub struct LoadedWorkspaceConnectors {
 /// Mirrors the exact trust, isolation, and SHA-256 verification rules used by
 /// [`crate::Workspace::open`]. Zero `dlopen` calls happen here; modules are verified and
 /// loaded lazily on [`ConnectorRegistry::open_connection`].
-#[allow(clippy::too_many_lines)]
 pub fn autoload_workspace_connectors_keyless(
     store: &WorkspaceStore,
 ) -> Result<LoadedWorkspaceConnectors, AppError> {
-    let trust_cfg = store.load_plugin_trust()?;
-    let state_cfg = store.load_plugin_state()?;
-    let ws_cfg = store.load_or_default_config()?;
-    let trust_store = Arc::new(build_registry_trust_store_from_config(&trust_cfg, &[])?);
-    let modules_dir = store.paths().plugins_modules_dir();
-    let core_version = host_core_version()?;
-    let governor = Arc::new(MemoryGovernor::from_system(
-        ws_cfg.memory_profile.to_memory_profile(),
-    ));
-
+    let (mut prelude, governor, mut warnings) =
+        AutoloadPrelude::load_keyless(store, AutoloadKindPolicy::ConnectorsOnly)?;
     let mut registry = ConnectorRegistry::new(governor);
-    let mut warnings = Vec::new();
-    for id in state_cfg.isolation_overrides.keys() {
-        if !modules_dir.join(id).is_dir() {
-            warnings.push(PluginLoadWarning::UnknownIsolationOverride {
-                plugin_id: id.clone(),
-            });
-        }
-    }
 
-    let mut seen_enabled = BTreeSet::new();
-    for plugin_id in &state_cfg.enabled {
-        if !seen_enabled.insert(plugin_id.as_str()) {
-            continue;
-        }
-        let plugin_dir = modules_dir.join(plugin_id);
-        if !plugin_dir.is_dir() {
-            warnings.push(PluginLoadWarning::UnknownEnabledPlugin {
-                plugin_id: plugin_id.clone(),
-            });
-            continue;
-        }
-
-        let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
-        let lazy_verified = match verify_installed_module_auto_target_lazy(
-            &plugin_dir,
-            plugin_id,
-            &trust_store,
-        ) {
-            Ok(v) => v,
-            Err(BundleError::InvalidRegistrySignature)
-                if override_iso == Some(IsolationOverride::InProcess) =>
-            {
-                return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
-                    format!(
-                        "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
-                    ),
-                )));
-            }
-            Err(err) => return Err(AppError::Bundle(err)),
-        };
-
-        if lazy_verified.module().kind != PluginKind::Connector {
-            continue;
-        }
-
-        if !lazy_verified.module().requires_core.matches(&core_version) {
-            return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
-                required: lazy_verified.module().requires_core.to_string(),
-                host: core_version.to_string(),
-            }));
-        }
-
-        let manifest = load_verified_manifest_from_parts(
-            lazy_verified.module(),
-            lazy_verified.companion_paths(),
-        )?;
-        let config_schema = load_verified_config_schema_from_companions(
-            lazy_verified.companion_paths(),
-            manifest.as_ref(),
-        )?;
-        let manifest_iso = manifest
-            .as_ref()
-            .map_or(PluginIsolation::Auto, |m| m.isolation);
-        let policy =
-            ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
-        let mode = select_execution_mode_with_policy(
-            lazy_verified.module().abi,
-            lazy_verified.trust_origin(),
-            policy,
-        )?;
-
+    while let Some(plugin) = prelude.next_verified(&mut warnings)? {
         register_connector_from_lazy(
             &mut registry,
-            plugin_id,
-            &lazy_verified,
-            manifest.as_ref(),
-            config_schema,
-            mode,
-            &trust_store,
+            &plugin.plugin_id,
+            &plugin.lazy_verified,
+            plugin.manifest.as_ref(),
+            plugin.config_schema,
+            plugin.mode,
+            &prelude.trust_store,
             &mut warnings,
         );
     }
@@ -382,9 +513,9 @@ fn register_connector_from_lazy(
     plugin_id: &str,
     lazy_verified: &LazyVerifiedInstalledModule,
     manifest: Option<&PluginManifest>,
-    config_schema: Option<ads_plugin::ConfigSchema>,
+    config_schema: Option<ConfigSchema>,
     mode: ExecutionMode,
-    trust_store: &Arc<ads_plugin::RegistryTrustStore>,
+    trust_store: &Arc<RegistryTrustStore>,
     warnings: &mut Vec<PluginLoadWarning>,
 ) {
     if connector_registry.has_plugin(plugin_id) {
@@ -633,21 +764,15 @@ pub(crate) fn autoload_workspace_plugins(
         explicit_exporter_registry,
         connector_factories,
     } = opts;
-    let trust_cfg = store.load_plugin_trust()?;
-    let state_cfg = store.load_plugin_state()?;
-    let trust_store = Arc::new(build_registry_trust_store_from_config(&trust_cfg, &[])?);
-    let modules_dir = store.paths().plugins_modules_dir();
-    let core_version = host_core_version()?;
-
-    let mut warnings = Vec::new();
-
-    for id in state_cfg.isolation_overrides.keys() {
-        if !modules_dir.join(id).is_dir() {
-            warnings.push(PluginLoadWarning::UnknownIsolationOverride {
-                plugin_id: id.clone(),
-            });
-        }
-    }
+    let (mut prelude, mut warnings) = AutoloadPrelude::load(
+        store,
+        AutoloadKindPolicy::Workspace {
+            disable_engines,
+            disable_analyzers,
+            disable_validators,
+            allow_unsigned_plugins_for_test,
+        },
+    )?;
 
     let build_extractor_reg = explicit_extractor_registry.is_none();
     let mut extractor_reg = ExtractorRegistry::with_builtin_extractors();
@@ -687,121 +812,17 @@ pub(crate) fn autoload_workspace_plugins(
     let mut validator_dispatcher = PluginValidatorDispatcher::new();
     let mut autoloaded_validator_metas: Vec<ActiveValidatorFingerprintMeta> = Vec::new();
 
-    let mut seen_enabled = BTreeSet::new();
-    for plugin_id in &state_cfg.enabled {
-        if !seen_enabled.insert(plugin_id.as_str()) {
-            continue;
-        }
-        let plugin_dir = modules_dir.join(plugin_id);
-        if !plugin_dir.is_dir() {
-            warnings.push(PluginLoadWarning::UnknownEnabledPlugin {
-                plugin_id: plugin_id.clone(),
-            });
-            continue;
-        }
-
-        let override_iso = state_cfg.isolation_overrides.get(plugin_id).copied();
-        let (lazy_verified, bypassed_unsigned_for_test) =
-            match verify_installed_module_auto_target_lazy(&plugin_dir, plugin_id, &trust_store) {
-                Ok(v) => (v, false),
-                Err(BundleError::InvalidRegistrySignature)
-                    if override_iso == Some(IsolationOverride::InProcess) =>
-                {
-                    return Err(AppError::Plugin(PluginError::IsolationPolicyViolation(
-                        format!(
-                            "untrusted native plugin '{plugin_id}' cannot be downgraded to in-process execution"
-                        ),
-                    )));
-                }
-                Err(BundleError::InvalidRegistrySignature) if allow_unsigned_plugins_for_test => {
-                    let v = verify_installed_module_auto_target_lazy_unsigned_for_test(
-                        &plugin_dir,
-                        plugin_id,
-                    )?;
-                    if v.module().kind != PluginKind::Validator
-                        || v.module().abi != PluginAbi::NativeCAbi
-                    {
-                        return Err(AppError::Bundle(BundleError::InvalidRegistrySignature));
-                    }
-                    (v, true)
-                }
-                Err(err) => return Err(AppError::Bundle(err)),
-            };
-
-        if lazy_verified.module().kind == PluginKind::Analyzer && disable_analyzers {
-            continue;
-        }
-        if lazy_verified.module().kind == PluginKind::Engine && disable_engines {
-            continue;
-        }
-        if lazy_verified.module().kind == PluginKind::Validator && disable_validators {
-            continue;
-        }
-        if bypassed_unsigned_for_test {
-            warnings.push(
-                PluginLoadWarning::UnsignedPluginSignatureCheckBypassedForTest {
-                    plugin_id: plugin_id.clone(),
-                },
-            );
-        }
-
-        if !lazy_verified.module().requires_core.matches(&core_version) {
-            return Err(AppError::Plugin(PluginError::IncompatibleCoreVersion {
-                required: lazy_verified.module().requires_core.to_string(),
-                host: core_version.to_string(),
-            }));
-        }
-
-        // Load manifest.toml and config.schema.json strictly from cryptographically verified
-        // companion_paths — never from unverified files on disk.
-        let manifest = load_verified_manifest_from_parts(
-            lazy_verified.module(),
-            lazy_verified.companion_paths(),
-        )?;
-        let config_schema = load_verified_config_schema_from_companions(
-            lazy_verified.companion_paths(),
-            manifest.as_ref(),
-        )?;
-        let (cfg_json_str, cfg_json_bytes) = if lazy_verified.module().kind == PluginKind::Connector
-        {
-            // Connector connection parameters live in `connections/<id>.toml`, not `plugins/config/<id>.toml`.
-            (String::new(), Vec::new())
-        } else {
-            let config_val = load_module_config_value(store, plugin_id)?;
-            if let Some(ref schema) = config_schema {
-                validate_plugin_config_against_schema(&config_val, schema)?;
-            }
-            let json_str = serde_json::to_string(&config_val).map_err(|err| {
-                AppError::InvalidInput(format!(
-                    "failed to serialize plugin '{plugin_id}' config: {err}"
-                ))
-            })?;
-            let json_bytes = json_str.as_bytes().to_vec();
-            (json_str, json_bytes)
-        };
-
-        let manifest_iso = manifest
-            .as_ref()
-            .map_or(PluginIsolation::Auto, |m| m.isolation);
-        let policy =
-            ExecutionPolicy::with_override(manifest_iso, override_iso.map(map_isolation_override));
-        let mode = match select_execution_mode_with_policy(
-            lazy_verified.module().abi,
-            lazy_verified.trust_origin(),
-            policy,
-        ) {
-            Ok(mode) => mode,
-            Err(PluginError::IsolationPolicyViolation(_))
-                if lazy_verified.module().kind == PluginKind::Engine =>
-            {
-                warnings.push(PluginLoadWarning::UnsupportedEngineIsolation {
-                    plugin_id: plugin_id.clone(),
-                });
-                continue;
-            }
-            Err(err) => return Err(AppError::Plugin(err)),
-        };
-
+    while let Some(VerifiedAutoloadPlugin {
+        plugin_id,
+        lazy_verified,
+        manifest,
+        config_schema,
+        cfg_json_str,
+        cfg_json_bytes,
+        mode,
+    }) = prelude.next_verified(&mut warnings)?
+    {
+        let plugin_id = &plugin_id;
         match lazy_verified.module().kind {
             PluginKind::Engine => {
                 if let Some(adapter) = load_verified_engine_from_lazy(
@@ -957,7 +978,8 @@ pub(crate) fn autoload_workspace_plugins(
                 }
                 let caps_for_delegate = adapter.runtime_capabilities().clone();
                 let adapter_caps = adapter.capabilities();
-                let delegate_tier = state_cfg
+                let delegate_tier = prelude
+                    .state_cfg
                     .extractor_tier_overrides
                     .get(plugin_id)
                     .map_or(adapter_caps.tier, |setting| map_extractor_tier(*setting));
@@ -1013,7 +1035,7 @@ pub(crate) fn autoload_workspace_plugins(
                     manifest.as_ref(),
                     config_schema,
                     mode,
-                    &trust_store,
+                    &prelude.trust_store,
                     &mut warnings,
                 );
             }
@@ -1059,7 +1081,7 @@ pub(crate) fn autoload_workspace_plugins(
     }
 
     if build_extractor_reg {
-        for extractor_id in &state_cfg.disabled_extractors {
+        for extractor_id in &prelude.state_cfg.disabled_extractors {
             if extractor_reg.disable(extractor_id) {
                 extractor_reg_modified = true;
             } else {
@@ -1068,7 +1090,7 @@ pub(crate) fn autoload_workspace_plugins(
                 });
             }
         }
-        for (extractor_id, tier_setting) in &state_cfg.extractor_tier_overrides {
+        for (extractor_id, tier_setting) in &prelude.state_cfg.extractor_tier_overrides {
             if extractor_reg.override_tier(extractor_id, map_extractor_tier(*tier_setting)) {
                 extractor_reg_modified = true;
             } else {
@@ -1540,6 +1562,681 @@ supports_reveal_resolve = true
                 "ads-extractor-ocr",
             ],
             "explicit delegates must come first in original order, followed by autoloaded delegates sorted by (tier, priority, id)"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestSigMode<'a> {
+        Signed(&'a ed25519_dalek::SigningKey),
+        BadSig,
+        MissingSig,
+    }
+
+    struct TestModuleSpec<'a> {
+        plugin_id: &'a str,
+        kind: PluginKind,
+        abi: PluginAbi,
+        isolation: &'a str,
+        extra_manifest_toml: &'a str,
+        config_schema_json: Option<&'a str>,
+    }
+
+    fn setup_autoload_test_store() -> (
+        tempfile::TempDir,
+        WorkspaceStore,
+        ed25519_dalek::SigningKey,
+        Arc<MemoryGovernor>,
+    ) {
+        use ads_config::PluginTrustConfig;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws_root = tmp.path().join("ws");
+        let store = WorkspaceStore::portable(&ws_root);
+        store.init_dirs().expect("init dirs");
+
+        let trusted_key = ed25519_dalek::SigningKey::from_bytes(&[0x71u8; 32]);
+        let pubkey_hex = hex::encode(trusted_key.verifying_key().to_bytes());
+        store
+            .save_plugin_trust(&PluginTrustConfig {
+                schema_version: 1,
+                use_builtin_keys: false,
+                trusted_pubkeys: vec![pubkey_hex],
+            })
+            .expect("save plugin trust");
+
+        let gov = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            256 * 1024 * 1024,
+            None,
+            2,
+        ));
+        (tmp, store, trusted_key, gov)
+    }
+
+    fn default_autoload_options() -> AutoloadOptions {
+        AutoloadOptions {
+            memory_profile: MemoryProfile::Balanced,
+            disable_engines: false,
+            explicit_candidate_backends: Vec::new(),
+            disable_analyzers: false,
+            explicit_analyzer_backends: Vec::new(),
+            disable_validators: false,
+            allow_unsigned_plugins_for_test: false,
+            explicit_custom_validator: None,
+            explicit_extractor_registry: None,
+            explicit_attempt_observer: None,
+            explicit_locator_delegates: Vec::new(),
+            explicit_exporter_registry: None,
+            connector_factories: BTreeMap::new(),
+        }
+    }
+
+    fn write_test_installed_module(
+        store: &WorkspaceStore,
+        spec: &TestModuleSpec<'_>,
+        sig_mode: TestSigMode<'_>,
+    ) {
+        use ads_plugin_runtime::current_native_target_triple;
+        use ed25519_dalek::Signer;
+        use serde_json::json;
+
+        let mod_dir = store.paths().plugins_modules_dir().join(spec.plugin_id);
+        std::fs::create_dir_all(&mod_dir).expect("create module dir");
+
+        let (target_triple, filename) = match spec.abi {
+            PluginAbi::NativeCAbi => (
+                current_native_target_triple(),
+                format!("lib{}.so", spec.plugin_id.replace(['-', '.'], "_")),
+            ),
+            PluginAbi::WasmWit => (
+                crate::plugins::WASM_TARGET_TRIPLE,
+                format!("{}.wasm", spec.plugin_id.replace(['-', '.'], "_")),
+            ),
+        };
+        let artifact_bytes = b"dummy-plugin-artifact-bytes";
+        let manifest_toml = format!(
+            "id = \"{id}\"\n\
+             version = \"1.0.0\"\n\
+             kind = \"{kind}\"\n\
+             abi = \"{abi}\"\n\
+             license = \"Apache-2.0\"\n\
+             requires_core = \">=0.1.0\"\n\
+             capabilities = [\"{kind}:test\"]\n\
+             isolation = \"{iso}\"\n\
+             {extra}\n",
+            id = spec.plugin_id,
+            kind = spec.kind.as_str(),
+            abi = spec.abi.as_str(),
+            iso = spec.isolation,
+            extra = spec.extra_manifest_toml,
+        );
+        std::fs::write(mod_dir.join("manifest.toml"), manifest_toml.as_bytes())
+            .expect("write manifest");
+        std::fs::write(mod_dir.join(&filename), artifact_bytes).expect("write artifact");
+
+        let mut companions = vec![json!({
+            "filename": "manifest.toml",
+            "sha256_hex": hex::encode(Sha256::digest(manifest_toml.as_bytes())),
+            "size_bytes": manifest_toml.len(),
+            "install_relpath": "manifest.toml"
+        })];
+        if let Some(schema_str) = spec.config_schema_json {
+            std::fs::write(mod_dir.join("config.schema.json"), schema_str.as_bytes())
+                .expect("write config.schema.json");
+            companions.push(json!({
+                "filename": "config.schema.json",
+                "sha256_hex": hex::encode(Sha256::digest(schema_str.as_bytes())),
+                "size_bytes": schema_str.len(),
+                "install_relpath": "config.schema.json"
+            }));
+        }
+
+        let index = json!({
+            "schema_version": 1,
+            "generated_at": "2026-04-01T00:00:00Z",
+            "modules": [{
+                "id": spec.plugin_id,
+                "version": "1.0.0",
+                "kind": spec.kind.as_str(),
+                "abi": spec.abi.as_str(),
+                "target_triple": target_triple,
+                "filename": filename,
+                "sha256_hex": hex::encode(Sha256::digest(artifact_bytes)),
+                "size_bytes": artifact_bytes.len(),
+                "requires_core": ">=0.1.0",
+                "companions": companions,
+            }]
+        });
+        let index_bytes = serde_json::to_vec(&index).expect("serialize bundle-index.json");
+        std::fs::write(mod_dir.join("bundle-index.json"), &index_bytes)
+            .expect("write bundle-index.json");
+
+        let sig_path = mod_dir.join("bundle-index.sig");
+        let _ = std::fs::remove_file(&sig_path);
+        match sig_mode {
+            TestSigMode::Signed(sk) => {
+                let sig = sk.sign(&index_bytes);
+                std::fs::write(&sig_path, sig.to_bytes()).expect("write bundle-index.sig");
+            }
+            TestSigMode::BadSig => {
+                std::fs::write(&sig_path, [0xEEu8; 64]).expect("write bad sig");
+            }
+            TestSigMode::MissingSig => {}
+        }
+    }
+
+    #[test]
+    fn security_invariant_1_in_process_override_precedes_unsigned_bypass_and_scopes_to_native_validator()
+     {
+        let (_tmp, store, _trusted_key, gov) = setup_autoload_test_store();
+
+        let candidates = [
+            ("test-eng", PluginKind::Engine, PluginAbi::NativeCAbi),
+            ("test-conn", PluginKind::Connector, PluginAbi::NativeCAbi),
+            ("test-ext", PluginKind::Extractor, PluginAbi::NativeCAbi),
+            ("test-anl", PluginKind::Analyzer, PluginAbi::NativeCAbi),
+            ("test-exp", PluginKind::Exporter, PluginAbi::NativeCAbi),
+            ("test-val-wasm", PluginKind::Validator, PluginAbi::WasmWit),
+            ("test-val-c", PluginKind::Validator, PluginAbi::NativeCAbi),
+        ];
+
+        for (plugin_id, kind, abi) in candidates {
+            write_test_installed_module(
+                &store,
+                &TestModuleSpec {
+                    plugin_id,
+                    kind,
+                    abi,
+                    isolation: "auto",
+                    extra_manifest_toml: "",
+                    config_schema_json: None,
+                },
+                TestSigMode::MissingSig,
+            );
+
+            // 1a. With `IsolationOverride::InProcess`, EVERY unsigned/untrusted module MUST fail
+            // with `IsolationPolicyViolation` strictly BEFORE `allow_unsigned_plugins_for_test`
+            // (even when `allow_unsigned_plugins_for_test = true`, and in both keyless loaders).
+            let mut overrides = BTreeMap::new();
+            overrides.insert(String::from(plugin_id), IsolationOverride::InProcess);
+            store
+                .save_plugin_state(&PluginStateConfig {
+                    schema_version: 1,
+                    enabled: vec![String::from(plugin_id)],
+                    isolation_overrides: overrides,
+                    ..PluginStateConfig::default()
+                })
+                .expect("save state with InProcess override");
+
+            let mut opts_allow = default_autoload_options();
+            opts_allow.allow_unsigned_plugins_for_test = true;
+            let ws_err = autoload_workspace_plugins(&store, &gov, opts_allow)
+                .err()
+                .expect("unsigned + InProcess must fail in workspace autoload");
+            assert!(
+                matches!(
+                    ws_err,
+                    AppError::Plugin(PluginError::IsolationPolicyViolation(_))
+                ),
+                "expected IsolationPolicyViolation before unsigned check for {plugin_id} ({kind:?}/{abi:?}), got {ws_err:?}"
+            );
+
+            let eng_err = autoload_workspace_engines_keyless(&store, false)
+                .expect_err("unsigned + InProcess must fail in keyless engine autoload");
+            assert!(
+                matches!(
+                    eng_err,
+                    AppError::Plugin(PluginError::IsolationPolicyViolation(_))
+                ),
+                "expected IsolationPolicyViolation in engines_keyless for {plugin_id}, got {eng_err:?}"
+            );
+
+            let conn_err = autoload_workspace_connectors_keyless(&store)
+                .expect_err("unsigned + InProcess must fail in keyless connector autoload");
+            assert!(
+                matches!(
+                    conn_err,
+                    AppError::Plugin(PluginError::IsolationPolicyViolation(_))
+                ),
+                "expected IsolationPolicyViolation in connectors_keyless for {plugin_id}, got {conn_err:?}"
+            );
+
+            // 1b. Without `InProcess` override:
+            // - Keyless loaders ALWAYS enforce `allow_unsigned == false` (`InvalidRegistrySignature`).
+            // - `autoload_workspace_plugins` with `allow_unsigned_plugins_for_test = true` rejects
+            //   every non-`(Validator, NativeCAbi)` module with `InvalidRegistrySignature`.
+            store
+                .save_plugin_state(&PluginStateConfig {
+                    schema_version: 1,
+                    enabled: vec![String::from(plugin_id)],
+                    ..PluginStateConfig::default()
+                })
+                .expect("save state without overrides");
+
+            assert!(
+                matches!(
+                    autoload_workspace_engines_keyless(&store, false),
+                    Err(AppError::Bundle(BundleError::InvalidRegistrySignature))
+                ),
+                "engines_keyless must reject unsigned {plugin_id}"
+            );
+            assert!(
+                matches!(
+                    autoload_workspace_connectors_keyless(&store),
+                    Err(AppError::Bundle(BundleError::InvalidRegistrySignature))
+                ),
+                "connectors_keyless must reject unsigned {plugin_id}"
+            );
+
+            if !(kind == PluginKind::Validator && abi == PluginAbi::NativeCAbi) {
+                let mut opts_allow = default_autoload_options();
+                opts_allow.allow_unsigned_plugins_for_test = true;
+                let err = autoload_workspace_plugins(&store, &gov, opts_allow)
+                    .err()
+                    .expect("non-native-validator unsigned plugin must be rejected");
+                assert!(
+                    matches!(err, AppError::Bundle(BundleError::InvalidRegistrySignature)),
+                    "expected InvalidRegistrySignature for unsigned {plugin_id} ({kind:?}/{abi:?}), got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn security_invariant_2_connector_never_reads_plugins_config_toml_unlike_other_kinds() {
+        use ads_config::ConfigError;
+
+        let (_tmp, store, trusted_key, gov) = setup_autoload_test_store();
+        let strict_schema = r#"{
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "api_secret": { "type": "string", "x-ads-widget": "password" }
+            }
+        }"#;
+
+        write_test_installed_module(
+            &store,
+            &TestModuleSpec {
+                plugin_id: "ads-connector-s3",
+                kind: PluginKind::Connector,
+                abi: PluginAbi::NativeCAbi,
+                isolation: "auto",
+                extra_manifest_toml: "[connector]\ncategory = \"file_object\"\nuri_schemes = [\"s3\"]\n",
+                config_schema_json: Some(strict_schema),
+            },
+            TestSigMode::Signed(&trusted_key),
+        );
+
+        // Write deliberately broken TOML directly to `plugins/config/ads-connector-s3.toml`
+        // (using `plugin_config_path`, the exact path read by `load_plugin_config_raw`).
+        let connector_cfg_path = store
+            .paths()
+            .plugin_config_path("ads-connector-s3")
+            .expect("connector plugin_config_path");
+        std::fs::create_dir_all(connector_cfg_path.parent().expect("parent"))
+            .expect("mkdir plugins/config");
+        std::fs::write(
+            &connector_cfg_path,
+            "{{{{ broken toml AND api_secret = \"plaintext\" !!!",
+        )
+        .expect("write poisoned connector plugin config");
+
+        store
+            .save_plugin_state(&PluginStateConfig {
+                schema_version: 1,
+                enabled: vec![String::from("ads-connector-s3")],
+                ..PluginStateConfig::default()
+            })
+            .expect("save connector state");
+
+        let keyless_connectors = autoload_workspace_connectors_keyless(&store)
+            .expect("keyless connector autoload must NOT read plugins/config/<id>.toml");
+        assert_eq!(keyless_connectors.warnings, Vec::new());
+        assert!(keyless_connectors.registry.has_plugin("ads-connector-s3"));
+
+        let ws_loaded = autoload_workspace_plugins(&store, &gov, default_autoload_options())
+            .expect("workspace connector autoload must NOT read plugins/config/<id>.toml");
+        assert_eq!(ws_loaded.warnings, Vec::new());
+        assert!(ws_loaded.connector_registry.has_plugin("ads-connector-s3"));
+
+        // Also test valid TOML containing a plaintext secret in `plugins/config/ads-connector-s3.toml`.
+        store
+            .save_plugin_config_raw("ads-connector-s3", "api_secret = \"plaintext-secret\"\n")
+            .expect("save valid toml with plaintext secret");
+        assert!(autoload_workspace_connectors_keyless(&store).is_ok());
+        assert!(autoload_workspace_plugins(&store, &gov, default_autoload_options()).is_ok());
+
+        // Negative control: non-connector plugins (e.g. Engine) DO read and validate
+        // `plugins/config/<id>.toml` in both keyless and workspace autoloaders.
+        write_test_installed_module(
+            &store,
+            &TestModuleSpec {
+                plugin_id: "ads-engine-cfg-check",
+                kind: PluginKind::Engine,
+                abi: PluginAbi::NativeCAbi,
+                isolation: "out-of-process",
+                extra_manifest_toml: "[engine]\ndialect = \"vectorscan\"\n",
+                config_schema_json: Some(strict_schema),
+            },
+            TestSigMode::Signed(&trusted_key),
+        );
+        let engine_cfg_path = store
+            .paths()
+            .plugin_config_path("ads-engine-cfg-check")
+            .expect("engine plugin_config_path");
+        std::fs::write(&engine_cfg_path, "{{{{ broken toml").expect("write broken engine config");
+        store
+            .save_plugin_state(&PluginStateConfig {
+                schema_version: 1,
+                enabled: vec![String::from("ads-engine-cfg-check")],
+                ..PluginStateConfig::default()
+            })
+            .expect("save engine state");
+
+        assert!(matches!(
+            autoload_workspace_engines_keyless(&store, false),
+            Err(AppError::Config(ConfigError::InvalidConfig { .. }))
+        ));
+        assert!(matches!(
+            autoload_workspace_plugins(&store, &gov, default_autoload_options()),
+            Err(AppError::Config(ConfigError::InvalidConfig { .. }))
+        ));
+
+        store
+            .save_plugin_config_raw(
+                "ads-engine-cfg-check",
+                "api_secret = \"plaintext-secret\"\n",
+            )
+            .expect("save plaintext secret engine config");
+        assert!(matches!(
+            autoload_workspace_engines_keyless(&store, false),
+            Err(AppError::PlaintextSecretRejected { .. })
+        ));
+        assert!(matches!(
+            autoload_workspace_plugins(&store, &gov, default_autoload_options()),
+            Err(AppError::PlaintextSecretRejected { .. })
+        ));
+    }
+
+    #[test]
+    fn security_invariant_3_isolation_policy_violation_warns_only_for_engine_and_propagates_for_others()
+     {
+        // Direct unit check on `resolve_plugin_execution_mode` across all 6 `PluginKind` variants:
+        // when `select_execution_mode_with_policy` returns `Err(IsolationPolicyViolation)`
+        // (`NativeCAbi` + `Untrusted` + `IsolationOverride::InProcess`), ONLY `PluginKind::Engine`
+        // converts it to `SkipUnsupportedEngineIsolation`; all other 5 kinds propagate the error.
+        assert_eq!(
+            resolve_plugin_execution_mode(
+                PluginKind::Engine,
+                PluginAbi::NativeCAbi,
+                NativeTrustOrigin::Untrusted,
+                PluginIsolation::Auto,
+                Some(IsolationOverride::InProcess),
+            )
+            .expect("Engine IsolationPolicyViolation must degrade to skip+warning"),
+            SelectedExecutionMode::SkipUnsupportedEngineIsolation
+        );
+
+        for non_engine_kind in [
+            PluginKind::Connector,
+            PluginKind::Validator,
+            PluginKind::Extractor,
+            PluginKind::Analyzer,
+            PluginKind::Exporter,
+        ] {
+            let err = resolve_plugin_execution_mode(
+                non_engine_kind,
+                PluginAbi::NativeCAbi,
+                NativeTrustOrigin::Untrusted,
+                PluginIsolation::Auto,
+                Some(IsolationOverride::InProcess),
+            )
+            .expect_err("non-Engine IsolationPolicyViolation must propagate");
+            assert!(
+                matches!(
+                    err,
+                    AppError::Plugin(PluginError::IsolationPolicyViolation(_))
+                ),
+                "expected IsolationPolicyViolation for {non_engine_kind:?}, got {err:?}"
+            );
+        }
+
+        // End-to-end check: an enabled Engine whose isolation cannot run in-process emits
+        // `UnsupportedEngineIsolation` and allows subsequent enabled plugins to load cleanly
+        // in both `autoload_workspace_engines_keyless` and `autoload_workspace_plugins`.
+        let (_tmp, store, trusted_key, gov) = setup_autoload_test_store();
+        write_test_installed_module(
+            &store,
+            &TestModuleSpec {
+                plugin_id: "ads-engine-oop-skip",
+                kind: PluginKind::Engine,
+                abi: PluginAbi::NativeCAbi,
+                isolation: "out-of-process",
+                extra_manifest_toml: "[engine]\ndialect = \"vectorscan\"\n",
+                config_schema_json: None,
+            },
+            TestSigMode::Signed(&trusted_key),
+        );
+        write_test_installed_module(
+            &store,
+            &TestModuleSpec {
+                plugin_id: "ads-analyzer-after-engine",
+                kind: PluginKind::Analyzer,
+                abi: PluginAbi::NativeCAbi,
+                isolation: "out-of-process",
+                extra_manifest_toml: "[analyzer]\ntarget_detectors = [\"pii.person_name\"]\nestimated_rss_mib = 16\n",
+                config_schema_json: None,
+            },
+            TestSigMode::Signed(&trusted_key),
+        );
+        store
+            .save_plugin_state(&PluginStateConfig {
+                schema_version: 1,
+                enabled: vec![
+                    String::from("ads-engine-oop-skip"),
+                    String::from("ads-analyzer-after-engine"),
+                ],
+                ..PluginStateConfig::default()
+            })
+            .expect("save state");
+
+        let keyless_engines = autoload_workspace_engines_keyless(&store, false)
+            .expect("engines_keyless must warn and continue on non-in-process engine");
+        assert!(keyless_engines.engines.is_empty());
+        assert_eq!(
+            keyless_engines.warnings,
+            vec![PluginLoadWarning::UnsupportedEngineIsolation {
+                plugin_id: String::from("ads-engine-oop-skip"),
+            }]
+        );
+
+        let ws_loaded = autoload_workspace_plugins(&store, &gov, default_autoload_options())
+            .expect("workspace autoload must warn on engine isolation and continue to analyzer");
+        assert!(ws_loaded.candidate_backends.is_empty());
+        assert_eq!(ws_loaded.analyzer_backends.len(), 1);
+        assert_eq!(
+            ws_loaded.warnings,
+            vec![PluginLoadWarning::UnsupportedEngineIsolation {
+                plugin_id: String::from("ads-engine-oop-skip"),
+            }]
+        );
+    }
+
+    #[test]
+    fn security_invariant_4_workspace_disable_flags_execute_after_signature_verification() {
+        let (_tmp, store, _trusted_key, gov) = setup_autoload_test_store();
+
+        // `disable_engines`, `disable_analyzers`, and `disable_validators` in
+        // `autoload_workspace_plugins` MUST NOT skip signature verification of enabled plugins!
+        for (plugin_id, kind) in [
+            ("tampered-engine", PluginKind::Engine),
+            ("tampered-analyzer", PluginKind::Analyzer),
+            ("tampered-validator", PluginKind::Validator),
+        ] {
+            write_test_installed_module(
+                &store,
+                &TestModuleSpec {
+                    plugin_id,
+                    kind,
+                    abi: PluginAbi::NativeCAbi,
+                    isolation: "auto",
+                    extra_manifest_toml: "",
+                    config_schema_json: None,
+                },
+                TestSigMode::BadSig,
+            );
+            store
+                .save_plugin_state(&PluginStateConfig {
+                    schema_version: 1,
+                    enabled: vec![String::from(plugin_id)],
+                    ..PluginStateConfig::default()
+                })
+                .expect("save tampered state");
+
+            let mut opts_all_disabled = default_autoload_options();
+            opts_all_disabled.disable_engines = true;
+            opts_all_disabled.disable_analyzers = true;
+            opts_all_disabled.disable_validators = true;
+
+            let err = autoload_workspace_plugins(&store, &gov, opts_all_disabled)
+                .err()
+                .expect("disable_* must NOT bypass signature verification");
+            assert!(
+                matches!(err, AppError::Bundle(BundleError::InvalidRegistrySignature)),
+                "expected InvalidRegistrySignature for disabled {plugin_id} ({kind:?}), got {err:?}"
+            );
+        }
+
+        // Even with `allow_unsigned_plugins_for_test = true`, a disabled unsigned WasmWit
+        // Validator MUST still fail with `InvalidRegistrySignature`, whereas a disabled unsigned
+        // NativeCAbi Validator passes verification and skips cleanly without emitting a warning.
+        write_test_installed_module(
+            &store,
+            &TestModuleSpec {
+                plugin_id: "unsigned-wasm-val",
+                kind: PluginKind::Validator,
+                abi: PluginAbi::WasmWit,
+                isolation: "auto",
+                extra_manifest_toml: "",
+                config_schema_json: None,
+            },
+            TestSigMode::MissingSig,
+        );
+        store
+            .save_plugin_state(&PluginStateConfig {
+                schema_version: 1,
+                enabled: vec![String::from("unsigned-wasm-val")],
+                ..PluginStateConfig::default()
+            })
+            .expect("save unsigned wasm validator");
+        let mut opts_disabled_val = default_autoload_options();
+        opts_disabled_val.disable_validators = true;
+        opts_disabled_val.allow_unsigned_plugins_for_test = true;
+        assert!(matches!(
+            autoload_workspace_plugins(&store, &gov, opts_disabled_val),
+            Err(AppError::Bundle(BundleError::InvalidRegistrySignature))
+        ));
+
+        write_test_installed_module(
+            &store,
+            &TestModuleSpec {
+                plugin_id: "unsigned-native-val-disabled",
+                kind: PluginKind::Validator,
+                abi: PluginAbi::NativeCAbi,
+                isolation: "auto",
+                extra_manifest_toml: "",
+                config_schema_json: None,
+            },
+            TestSigMode::MissingSig,
+        );
+        store
+            .save_plugin_state(&PluginStateConfig {
+                schema_version: 1,
+                enabled: vec![String::from("unsigned-native-val-disabled")],
+                ..PluginStateConfig::default()
+            })
+            .expect("save unsigned native validator");
+        let mut opts_disabled_native_val = default_autoload_options();
+        opts_disabled_native_val.disable_validators = true;
+        opts_disabled_native_val.allow_unsigned_plugins_for_test = true;
+        let loaded = autoload_workspace_plugins(&store, &gov, opts_disabled_native_val)
+            .expect("disabled unsigned native validator skips after test-bypass check");
+        assert!(loaded.custom_validator.is_none());
+        assert_eq!(loaded.warnings, Vec::new());
+    }
+
+    #[test]
+    fn security_invariant_4_keyless_kind_filters_execute_after_signature_verification() {
+        let (_tmp, store, trusted_key, _gov) = setup_autoload_test_store();
+
+        for (plugin_id, kind) in [
+            ("tampered-engine", PluginKind::Engine),
+            ("tampered-analyzer", PluginKind::Analyzer),
+        ] {
+            write_test_installed_module(
+                &store,
+                &TestModuleSpec {
+                    plugin_id,
+                    kind,
+                    abi: PluginAbi::NativeCAbi,
+                    isolation: "auto",
+                    extra_manifest_toml: "",
+                    config_schema_json: None,
+                },
+                TestSigMode::BadSig,
+            );
+        }
+        write_test_installed_module(
+            &store,
+            &TestModuleSpec {
+                plugin_id: "signed-connector-ok",
+                kind: PluginKind::Connector,
+                abi: PluginAbi::NativeCAbi,
+                isolation: "auto",
+                extra_manifest_toml: "[connector]\ncategory = \"file_object\"\nuri_schemes = [\"s3\"]\n",
+                config_schema_json: None,
+            },
+            TestSigMode::Signed(&trusted_key),
+        );
+        store
+            .save_plugin_state(&PluginStateConfig {
+                schema_version: 1,
+                enabled: vec![
+                    String::from("signed-connector-ok"),
+                    String::from("tampered-engine"),
+                ],
+                ..PluginStateConfig::default()
+            })
+            .expect("save mixed state");
+
+        assert!(
+            matches!(
+                autoload_workspace_connectors_keyless(&store),
+                Err(AppError::Bundle(BundleError::InvalidRegistrySignature))
+            ),
+            "connectors_keyless must verify tampered non-connector enabled module before skipping"
+        );
+        assert!(
+            autoload_workspace_engines_keyless(&store, true)
+                .expect("disable_engines=true short-circuits keyless engine loader")
+                .engines
+                .is_empty()
+        );
+
+        store
+            .save_plugin_state(&PluginStateConfig {
+                schema_version: 1,
+                enabled: vec![String::from("tampered-analyzer")],
+                ..PluginStateConfig::default()
+            })
+            .expect("save tampered analyzer state");
+        assert!(
+            matches!(
+                autoload_workspace_engines_keyless(&store, false),
+                Err(AppError::Bundle(BundleError::InvalidRegistrySignature))
+            ),
+            "engines_keyless(false) must verify tampered non-engine enabled module before skipping"
         );
     }
 }
