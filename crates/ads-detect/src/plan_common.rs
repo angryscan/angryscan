@@ -24,13 +24,12 @@ use crate::contracts::{
 };
 use crate::error::{DetectError, ScratchBudget};
 use crate::resolver::{Candidate, resolve_conflicts};
-use crate::scorer::{
-    CompiledFieldScoring, NormalizedFieldName, active_threshold, confidence_to_bp, sigmoid,
-};
+use crate::scorer::{CompiledFieldScoring, active_threshold, confidence_to_bp, sigmoid};
 
 pub(crate) const DEFAULT_STANDALONE_MAX_MATCH_BYTES: usize = 640;
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ResolvedPlanInputs {
     pub(crate) detectors: Vec<ResolvedDetector>,
     pub(crate) user_signatures: Vec<UserSignature>,
@@ -46,7 +45,9 @@ pub(crate) struct ResolvedPlanInputs {
     pub(crate) positive_peer_boost_sum: Vec<f64>,
     pub(crate) has_any_peer_weights: bool,
     pub(crate) compiled_field_scoring: Vec<CompiledFieldScoring>,
+    pub(crate) detector_has_field_weights: Vec<bool>,
     pub(crate) has_any_field_token_weights: bool,
+    pub(crate) has_any_empty_match_rule: bool,
     pub(crate) has_custom_validator: Vec<bool>,
     pub(crate) has_any_custom_validator: bool,
     pub(crate) custom_pairs: Vec<(String, String)>,
@@ -475,6 +476,7 @@ fn finalize_plan_inputs(
     let mut positive_peer_boost_sum = Vec::with_capacity(detectors.len());
     let mut has_any_peer_weights = false;
     let mut compiled_field_scoring = Vec::with_capacity(detectors.len());
+    let mut detector_has_field_weights = Vec::with_capacity(detectors.len());
     let mut has_any_field_token_weights = false;
 
     for resolved in &detectors {
@@ -494,12 +496,25 @@ fn finalize_plan_inputs(
         peer_entries.push(entries);
         positive_peer_boost_sum.push(pos_sum);
 
-        let compiled = CompiledFieldScoring::from_scoring(&resolved.detector.scoring);
+        let scoring = &resolved.detector.scoring;
+        detector_has_field_weights
+            .push(!scoring.field_weights.is_empty() || !scoring.field_token_weights.is_empty());
+        let compiled = CompiledFieldScoring::from_scoring(scoring);
         if compiled.has_token_weights() {
             has_any_field_token_weights = true;
         }
         compiled_field_scoring.push(compiled);
     }
+
+    let has_any_empty_match_rule = detectors.iter().any(|resolved| {
+        resolved
+            .detector
+            .pattern
+            .as_linear()
+            .is_none_or(|linear| linear.min_match_bytes() == 0)
+    }) || user_regexes
+        .iter()
+        .any(|compiled| compiled.pattern.min_match_bytes() == 0);
 
     let custom_index = build_custom_validator_index(&detectors);
 
@@ -518,7 +533,9 @@ fn finalize_plan_inputs(
         positive_peer_boost_sum,
         has_any_peer_weights,
         compiled_field_scoring,
+        detector_has_field_weights,
         has_any_field_token_weights,
+        has_any_empty_match_rule,
         has_custom_validator: custom_index.has_custom_validator,
         has_any_custom_validator: custom_index.has_any_custom_validator,
         custom_pairs: custom_index.custom_pairs,
@@ -1338,15 +1355,32 @@ impl RecordPhaseBuffers {
     }
 
     pub(crate) fn finalize_confirmed_counts(&mut self) {
+        self.distinct_confirmed_counts.clear();
+        if self.confirmed_pairs.is_empty() {
+            return;
+        }
         self.confirmed_pairs.sort_unstable();
         self.confirmed_pairs.dedup();
-        self.distinct_confirmed_counts.clear();
 
-        let mut counts: BTreeMap<DetectorId, u32> = BTreeMap::new();
-        for &(_field_idx, det_id) in &self.confirmed_pairs {
-            *counts.entry(det_id).or_insert(0) += 1;
+        self.distinct_confirmed_counts.extend(
+            self.confirmed_pairs
+                .iter()
+                .map(|&(_field_idx, det_id)| (det_id, 1u32)),
+        );
+        self.distinct_confirmed_counts
+            .sort_unstable_by_key(|&(id, _)| id);
+
+        let mut write = 0usize;
+        for read in 1..self.distinct_confirmed_counts.len() {
+            let (id, count) = self.distinct_confirmed_counts[read];
+            if self.distinct_confirmed_counts[write].0 == id {
+                self.distinct_confirmed_counts[write].1 += count;
+            } else {
+                write += 1;
+                self.distinct_confirmed_counts[write] = (id, count);
+            }
         }
-        self.distinct_confirmed_counts.extend(counts);
+        self.distinct_confirmed_counts.truncate(write + 1);
     }
 
     pub(crate) fn is_peer_confirmed_in_other_column(
@@ -1485,7 +1519,6 @@ pub(crate) trait RecordScanDriver {
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
-        normalized_field: &NormalizedFieldName,
         collect_subthreshold: bool,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError>;
@@ -1598,15 +1631,10 @@ fn run_single_pass_record_scan<D: RecordScanDriver>(
         for (idx, &field) in fields.iter().enumerate() {
             let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
             phase_bufs.phase_candidates.clear();
-            let normalized_field =
-                NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-            driver.collect_field(
-                field_idx,
-                field,
-                &normalized_field,
-                collect_subthreshold,
-                phase_bufs,
-            )?;
+            driver.collect_field(field_idx, field, collect_subthreshold, phase_bufs)?;
+            if phase_bufs.phase_candidates.is_empty() {
+                continue;
+            }
             resolve_single_pass_field_candidates(
                 inputs,
                 phase_bufs,
@@ -1624,15 +1652,7 @@ fn run_single_pass_record_scan<D: RecordScanDriver>(
     for (idx, &field) in fields.iter().enumerate() {
         let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
         let range_start = phase_bufs.phase_candidates.len();
-        let normalized_field =
-            NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-        driver.collect_field(
-            field_idx,
-            field,
-            &normalized_field,
-            collect_subthreshold,
-            phase_bufs,
-        )?;
+        driver.collect_field(field_idx, field, collect_subthreshold, phase_bufs)?;
         let range_end = phase_bufs.phase_candidates.len();
         phase_bufs.field_ranges.push(range_start..range_end);
         driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
@@ -1643,6 +1663,9 @@ fn run_single_pass_record_scan<D: RecordScanDriver>(
 
     for range_idx in 0..phase_bufs.field_ranges.len() {
         let range = phase_bufs.field_ranges[range_idx].clone();
+        if range.is_empty() {
+            continue;
+        }
         resolve_single_pass_field_candidates(
             inputs,
             phase_bufs,
@@ -1673,6 +1696,9 @@ fn resolve_phase1_field<D: RecordScanDriver>(
         }
     }
     driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
+    if candidates_buf.is_empty() {
+        return Ok(());
+    }
 
     let winners = resolve_conflicts(candidates_buf, accepted_spans, |id| {
         inputs.detector_key(id).unwrap_or_default()
@@ -1702,15 +1728,7 @@ fn run_two_phase_phase1<D: RecordScanDriver>(
         for (idx, &field) in fields.iter().enumerate() {
             let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
             let range_start = phase_bufs.phase_candidates.len();
-            let normalized_field =
-                NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-            driver.collect_field(
-                field_idx,
-                field,
-                &normalized_field,
-                collect_subthreshold,
-                phase_bufs,
-            )?;
+            driver.collect_field(field_idx, field, collect_subthreshold, phase_bufs)?;
             let range_end = phase_bufs.phase_candidates.len();
             phase_bufs.field_ranges.push(range_start..range_end);
             driver.charge_buffers(phase_bufs, candidates_buf, accepted_spans, 0)?;
@@ -1738,15 +1756,7 @@ fn run_two_phase_phase1<D: RecordScanDriver>(
         for (idx, &field) in fields.iter().enumerate() {
             let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
             let range_start = phase_bufs.phase_candidates.len();
-            let normalized_field =
-                NormalizedFieldName::new(field.name, inputs.has_any_field_token_weights);
-            driver.collect_field(
-                field_idx,
-                field,
-                &normalized_field,
-                collect_subthreshold,
-                phase_bufs,
-            )?;
+            driver.collect_field(field_idx, field, collect_subthreshold, phase_bufs)?;
             let range_end = phase_bufs.phase_candidates.len();
             phase_bufs.field_ranges.push(range_start..range_end);
             resolve_phase1_field(
@@ -1806,6 +1816,9 @@ pub(crate) fn run_two_phase_record_scan<D: RecordScanDriver>(
 
     // Phase 2: apply 1-hop `peer_detector_weights` from `\bigcup_{j != i} Confirmed_1(j)` per column.
     for (idx, range) in phase_bufs.field_ranges.iter().enumerate() {
+        if range.is_empty() {
+            continue;
+        }
         let field_idx = u32::try_from(idx).unwrap_or(u32::MAX);
         let field_diag_start = out_candidates.as_ref().map_or(0, |v| v.len());
         candidates_buf.clear();

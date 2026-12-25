@@ -16,13 +16,12 @@ use crate::plan_common::{
     run_two_phase_record_scan,
 };
 use crate::resolver::Candidate;
-use crate::scorer::NormalizedFieldName;
 
 use super::analyzers::{
     ActiveExternalSignal, mark_matching_signals_absorbed, prepare_active_signals,
     run_analyzers_record, select_deduped_standalone_signals,
 };
-use super::scratch::{bill_with_idle_ctx_buf, external_used_bytes_from};
+use super::scratch::{ScratchCaches, bill_with_idle_caches, external_used_bytes_from};
 use super::{
     DetectionPlan, DetectionScratch, ScoreValidateOutcome, WindowEvalCtx, eval_candidate_span,
     rust_span_to_plan_index, scan_backends_for_window, score_and_validate_pack_candidate,
@@ -50,7 +49,7 @@ struct RustRecordDriver<'a> {
     external_scratches: &'a mut [Box<dyn CandidateScratch>],
     ext_raw_buf: &'a mut Vec<CandidateSpan>,
     merged_candidates: &'a mut Vec<CandidateSpan>,
-    ctx_lower_buf: &'a mut Vec<u8>,
+    caches: &'a mut ScratchCaches,
     custom_batch: &'a mut CustomBatchScratch,
     budget: ScratchBudget,
     peak_bytes: &'a mut usize,
@@ -71,14 +70,14 @@ impl RustRecordDriver<'_> {
             ScoreValidateOutcome::Ready(pc) | ScoreValidateOutcome::Deferred(pc) => pc,
         };
         phase_bufs.phase_candidates.push(pc);
-        let used_without_ctx = engine_live
+        let used_without_caches = engine_live
             .saturating_add(phase_bufs.byte_usage())
             .saturating_add(self.custom_batch.byte_usage());
-        bill_with_idle_ctx_buf(
+        bill_with_idle_caches(
             self.budget,
             self.peak_bytes,
-            self.ctx_lower_buf,
-            used_without_ctx,
+            self.caches,
+            used_without_caches,
         )
     }
 
@@ -102,7 +101,7 @@ impl RustRecordDriver<'_> {
             .saturating_add(phase_bufs.byte_usage());
         let budget = self.budget;
         let peak_bytes = &mut *self.peak_bytes;
-        let ctx_lower_buf = &mut *self.ctx_lower_buf;
+        let caches = &mut *self.caches;
 
         execute_custom_validator_batches(
             &self.plan.inner.inputs,
@@ -112,7 +111,7 @@ impl RustRecordDriver<'_> {
                 let used = base_bytes
                     .saturating_add(batch.byte_usage())
                     .saturating_add(extra);
-                bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used)
+                bill_with_idle_caches(budget, peak_bytes, caches, used)
             },
         )?;
 
@@ -148,10 +147,24 @@ impl RecordScanDriver for RustRecordDriver<'_> {
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
-        normalized_field: &NormalizedFieldName,
         collect_subthreshold: bool,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
+        let mut active_signals = prepare_active_signals(
+            self.plan,
+            self.external_signals,
+            field.value,
+            Some(field_idx),
+        );
+        if field.value.is_empty()
+            && !self.plan.inner.inputs.has_any_empty_match_rule
+            && self.plan.inner.external_backends.is_empty()
+            && active_signals.is_empty()
+        {
+            self.engine_scratch.reset();
+            return Ok(());
+        }
+
         let win_ctx = ScanWindowContext {
             text: field.value,
             core_range: 0..field.value.len(),
@@ -168,7 +181,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             &win_ctx,
             self.budget,
             self.peak_bytes,
-            self.ctx_lower_buf,
+            self.caches,
             phase_bufs
                 .byte_usage()
                 .saturating_add(self.custom_batch.byte_usage()),
@@ -181,16 +194,10 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             window_is_bof: true,
             window_is_eof: true,
             field_index: Some(field_idx),
-            field: Some(normalized_field),
+            raw_field_name: Some(field.name),
             is_cell: true,
             profile: self.profile,
         };
-        let mut active_signals = prepare_active_signals(
-            self.plan,
-            self.external_signals,
-            field.value,
-            Some(field_idx),
-        );
 
         let raw_len = if use_merged {
             self.merged_candidates.len()
@@ -217,7 +224,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 &mut active_signals,
                 collect_subthreshold,
                 engine_live,
-                self.ctx_lower_buf,
+                self.caches,
                 self.budget,
                 self.peak_bytes,
                 base_phase,
@@ -234,35 +241,37 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             self.flush_custom_validators_with_signals(phase_bufs, Some(&mut active_signals))?;
         }
 
-        let standalone_items = select_deduped_standalone_signals(
-            self.plan,
-            &active_signals,
-            field.value,
-            None,
-            true,
-            true,
-        );
-        for item in standalone_items {
-            let base_phase = phase_bufs.byte_usage();
-            let phase_idx = phase_bufs.phase_candidates.len();
-            let outcome = score_and_validate_pack_candidate(
-                &eval,
-                item.detector_id.as_usize(),
-                item.sig.start,
-                item.sig.end,
-                false,
-                item.ext_llr,
+        if !active_signals.is_empty() {
+            let standalone_items = select_deduped_standalone_signals(
+                self.plan,
+                &active_signals,
+                field.value,
                 None,
-                collect_subthreshold,
-                engine_live,
-                self.ctx_lower_buf,
-                self.budget,
-                self.peak_bytes,
-                base_phase,
-                phase_idx,
-                self.custom_batch,
-            )?;
-            self.push_field_outcome(outcome, engine_live, phase_bufs)?;
+                true,
+                true,
+            );
+            for item in standalone_items {
+                let base_phase = phase_bufs.byte_usage();
+                let phase_idx = phase_bufs.phase_candidates.len();
+                let outcome = score_and_validate_pack_candidate(
+                    &eval,
+                    item.detector_id.as_usize(),
+                    item.sig.start,
+                    item.sig.end,
+                    false,
+                    item.ext_llr,
+                    None,
+                    collect_subthreshold,
+                    engine_live,
+                    self.caches,
+                    self.budget,
+                    self.peak_bytes,
+                    base_phase,
+                    phase_idx,
+                    self.custom_batch,
+                )?;
+                self.push_field_outcome(outcome, engine_live, phase_bufs)?;
+            }
         }
         Ok(())
     }
@@ -286,7 +295,7 @@ impl RecordScanDriver for RustRecordDriver<'_> {
             self.ext_raw_buf,
             self.merged_candidates,
         );
-        let used_without_ctx = self
+        let used_without_caches = self
             .engine_scratch
             .current_used_bytes()
             .saturating_add(ext_bytes)
@@ -296,11 +305,11 @@ impl RecordScanDriver for RustRecordDriver<'_> {
                 accepted_spans,
                 self.custom_batch.byte_usage().saturating_add(extra_bytes),
             ));
-        bill_with_idle_ctx_buf(
+        bill_with_idle_caches(
             self.budget,
             self.peak_bytes,
-            self.ctx_lower_buf,
-            used_without_ctx,
+            self.caches,
+            used_without_caches,
         )
     }
 }
@@ -328,7 +337,7 @@ pub fn scan_record_with_analyzers(
     analyzers: &[Arc<dyn AnalyzerBackend>],
 ) -> Result<ScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
-    scratch.reset();
+    scratch.reset_for_record(fields);
 
     let tracker = FaultTracker::new(custom_validator);
     let signals = run_analyzers_record(analyzers, fields, &tracker);
@@ -345,7 +354,7 @@ pub fn scan_record_with_signals(
     external_signals: &[ExternalSpanSignal],
 ) -> Result<ScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
-    scratch.reset();
+    scratch.reset_for_record(fields);
 
     let tracker = FaultTracker::new(custom_validator);
     scan_record_with_signals_tracked(plan, scratch, fields, profile, tracker, external_signals)
@@ -374,7 +383,7 @@ pub fn scan_record_candidates_with_analyzers(
     analyzers: &[Arc<dyn AnalyzerBackend>],
 ) -> Result<CandidateScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
-    scratch.reset();
+    scratch.reset_for_record(fields);
 
     let tracker = FaultTracker::new(custom_validator);
     let signals = run_analyzers_record(analyzers, fields, &tracker);
@@ -392,7 +401,7 @@ pub fn scan_record_candidates_with_signals(
     external_signals: &[ExternalSpanSignal],
 ) -> Result<CandidateScanOutput, DetectError> {
     scratch.ensure_plan(plan)?;
-    scratch.reset();
+    scratch.reset_for_record(fields);
 
     let tracker = FaultTracker::new(custom_validator);
     scan_record_candidates_with_signals_tracked(
@@ -419,7 +428,7 @@ fn scan_record_with_signals_tracked(
         external_scratches: &mut scratch.external_scratches,
         ext_raw_buf: &mut scratch.ext_raw_buf,
         merged_candidates: &mut scratch.merged_candidates,
-        ctx_lower_buf: &mut scratch.ctx_lower_buf,
+        caches: &mut scratch.caches,
         custom_batch: &mut scratch.custom_batch,
         budget: scratch.budget,
         peak_bytes: &mut scratch.peak_bytes,
@@ -459,7 +468,7 @@ fn scan_record_candidates_with_signals_tracked(
         external_scratches: &mut scratch.external_scratches,
         ext_raw_buf: &mut scratch.ext_raw_buf,
         merged_candidates: &mut scratch.merged_candidates,
-        ctx_lower_buf: &mut scratch.ctx_lower_buf,
+        caches: &mut scratch.caches,
         custom_batch: &mut scratch.custom_batch,
         budget: scratch.budget,
         peak_bytes: &mut scratch.peak_bytes,

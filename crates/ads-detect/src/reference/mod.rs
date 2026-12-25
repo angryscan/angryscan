@@ -454,10 +454,13 @@ impl RecordScanDriver for RefRecordDriver<'_> {
         &mut self,
         field_idx: u32,
         field: RecordField<'_>,
-        normalized_field: &NormalizedFieldName,
         collect_subthreshold: bool,
         phase_bufs: &mut RecordPhaseBuffers,
     ) -> Result<(), DetectError> {
+        let normalized_field = NormalizedFieldName::new(
+            field.name,
+            self.program.inner.inputs.has_any_field_token_weights,
+        );
         let budget = self.budget;
         let peak_bytes = &mut *self.peak_bytes;
         let win = RefWindow {
@@ -468,7 +471,7 @@ impl RecordScanDriver for RefRecordDriver<'_> {
             is_eof: true,
             is_cell: true,
             field_index: Some(field_idx),
-            field: Some(normalized_field),
+            field: Some(&normalized_field),
         };
         collect_window_candidates(
             self.program,

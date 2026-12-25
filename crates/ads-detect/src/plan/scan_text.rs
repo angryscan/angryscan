@@ -23,7 +23,7 @@ use super::analyzers::{
     ActiveExternalSignal, mark_matching_signals_absorbed, prepare_active_signals,
     run_analyzers_text, select_deduped_standalone_signals,
 };
-use super::scratch::{bill_with_idle_ctx_buf, external_used_bytes_from};
+use super::scratch::{bill_with_idle_caches, external_used_bytes_from};
 use super::{
     DetectionPlan, DetectionScratch, ScoreValidateOutcome, WindowEvalCtx, eval_candidate_span,
     rust_span_to_plan_index, scan_backends_for_window, score_and_validate_pack_candidate,
@@ -111,7 +111,7 @@ pub(super) fn collect_window_text_candidates(
         &win_ctx,
         scratch.budget,
         &mut scratch.peak_bytes,
-        &mut scratch.ctx_lower_buf,
+        &mut scratch.caches,
         shared_bytes,
     )?;
 
@@ -122,7 +122,7 @@ pub(super) fn collect_window_text_candidates(
         window_is_bof: is_bof,
         window_is_eof: is_eof,
         field_index: None,
-        field: None,
+        raw_field_name: None,
         is_cell: false,
         profile,
     };
@@ -157,7 +157,7 @@ pub(super) fn collect_window_text_candidates(
             &mut active_signals,
             collect_subthreshold,
             engine_live,
-            &mut scratch.ctx_lower_buf,
+            &mut scratch.caches,
             scratch.budget,
             &mut scratch.peak_bytes,
             base_other,
@@ -181,22 +181,24 @@ pub(super) fn collect_window_text_candidates(
         )?;
     }
 
-    let standalone_items = select_deduped_standalone_signals(
-        plan,
-        &active_signals,
-        window_text,
-        Some(&win_ctx.core_range),
-        is_bof,
-        is_eof,
-    );
-    for item in standalone_items {
-        push_standalone_window_candidate(
-            &eval,
-            item,
-            engine_live,
-            scratch,
-            out_candidates.as_deref_mut(),
-        )?;
+    if !active_signals.is_empty() {
+        let standalone_items = select_deduped_standalone_signals(
+            plan,
+            &active_signals,
+            window_text,
+            Some(&win_ctx.core_range),
+            is_bof,
+            is_eof,
+        );
+        for item in standalone_items {
+            push_standalone_window_candidate(
+                &eval,
+                item,
+                engine_live,
+                scratch,
+                out_candidates.as_deref_mut(),
+            )?;
+        }
     }
 
     if !scratch.custom_batch.requests.is_empty() {
@@ -230,7 +232,7 @@ fn flush_window_custom_validators(
         ));
     let budget = scratch.budget;
     let peak_bytes = &mut scratch.peak_bytes;
-    let ctx_lower_buf = &mut scratch.ctx_lower_buf;
+    let caches = &mut scratch.caches;
     execute_custom_validator_batches(
         &plan.inner.inputs,
         &mut scratch.custom_batch,
@@ -239,7 +241,7 @@ fn flush_window_custom_validators(
             let used = base_bytes
                 .saturating_add(batch.byte_usage())
                 .saturating_add(extra);
-            bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used)
+            bill_with_idle_caches(budget, peak_bytes, caches, used)
         },
     )?;
     for pending in &scratch.custom_batch.pending_candidates {
@@ -328,7 +330,7 @@ fn push_standalone_window_candidate(
         None,
         collect_subthreshold,
         engine_live,
-        &mut scratch.ctx_lower_buf,
+        &mut scratch.caches,
         scratch.budget,
         &mut scratch.peak_bytes,
         base_other,

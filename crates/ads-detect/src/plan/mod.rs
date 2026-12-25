@@ -27,15 +27,13 @@ use crate::plan_common::{
     active_candidate_threshold, bill_bytes, pre_evaluate_or_defer_chain, spec_has_custom_validator,
 };
 use crate::resolver::Candidate;
-use crate::scorer::{
-    ContextScorer, NormalizedFieldName, compute_full_cell_llr, confidence_to_bp, sigmoid,
-};
+use crate::scorer::{ContextScorer, compute_full_cell_llr, confidence_to_bp, sigmoid};
 use crate::text::fold_lowercase_into;
 
 use self::analyzers::{ActiveExternalSignal, mark_matching_signals_absorbed, match_external_llr};
 use self::compile::CompiledExternalBackend;
 use self::scratch::{
-    bill_with_idle_ctx_buf, external_used_bytes_from, release_ctx_buf_if_over_budget,
+    ScratchCaches, bill_with_idle_caches, external_used_bytes_from, release_ctx_buf_if_over_budget,
 };
 
 pub use compile::DetectionPlan;
@@ -211,7 +209,7 @@ struct WindowEvalCtx<'a> {
     window_is_bof: bool,
     window_is_eof: bool,
     field_index: Option<u32>,
-    field: Option<&'a NormalizedFieldName>,
+    raw_field_name: Option<&'a str>,
     is_cell: bool,
     profile: ScanProfile,
 }
@@ -222,7 +220,7 @@ fn score_candidate_context(
     raw: CandidateSpan,
     scoring: &ads_pack::ScoringConfig,
     engine_peak: usize,
-    ctx_lower_buf: &mut Vec<u8>,
+    caches: &mut ScratchCaches,
     budget: ScratchBudget,
     peak_bytes: &mut usize,
     base_other_bytes: usize,
@@ -238,38 +236,53 @@ fn score_candidate_context(
         eval.window_is_bof,
         eval.window_is_eof,
     );
-    if ctx_lower_buf.capacity() > ctx_slice.text.len() {
+    let base_live = engine_peak.saturating_add(base_other_bytes);
+    if caches.ctx_lower_buf.capacity() > ctx_slice.text.len() {
         release_ctx_buf_if_over_budget(
-            ctx_lower_buf,
-            engine_peak.saturating_add(base_other_bytes),
+            &mut caches.ctx_lower_buf,
+            base_live.saturating_add(caches.field_cache.byte_usage()),
             budget,
         );
     }
-    let needed_cap = ctx_lower_buf.capacity().max(ctx_slice.text.len());
+    let needed_cap = caches.ctx_lower_buf.capacity().max(ctx_slice.text.len());
+    if base_live
+        .saturating_add(needed_cap)
+        .saturating_add(caches.field_cache.byte_usage())
+        > budget.max_bytes
+    {
+        caches.field_cache.evict_entries_preserving_schema();
+    }
     bill_bytes(
         budget,
         peak_bytes,
-        engine_peak
+        base_live
             .saturating_add(needed_cap)
-            .saturating_add(base_other_bytes),
+            .saturating_add(caches.field_cache.byte_usage()),
     )?;
-    if ctx_lower_buf.capacity() < ctx_slice.text.len() {
-        *ctx_lower_buf = Vec::with_capacity(ctx_slice.text.len());
+    if caches.ctx_lower_buf.capacity() < ctx_slice.text.len() {
+        caches.ctx_lower_buf = Vec::with_capacity(ctx_slice.text.len());
     } else {
-        ctx_lower_buf.clear();
+        caches.ctx_lower_buf.clear();
     }
-    fold_lowercase_into(ctx_slice.text, ctx_lower_buf);
+    fold_lowercase_into(ctx_slice.text, &mut caches.ctx_lower_buf);
+    if base_live
+        .saturating_add(caches.ctx_lower_buf.capacity())
+        .saturating_add(caches.field_cache.byte_usage())
+        > budget.max_bytes
+    {
+        caches.field_cache.evict_entries_preserving_schema();
+    }
     if let Err(err) = bill_bytes(
         budget,
         peak_bytes,
-        engine_peak
-            .saturating_add(ctx_lower_buf.capacity())
-            .saturating_add(base_other_bytes),
+        base_live
+            .saturating_add(caches.ctx_lower_buf.capacity())
+            .saturating_add(caches.field_cache.byte_usage()),
     ) {
-        *ctx_lower_buf = Vec::new();
+        caches.ctx_lower_buf = Vec::new();
         return Err(err);
     }
-    let folded_ctx = std::str::from_utf8(ctx_lower_buf).unwrap_or_default();
+    let folded_ctx = std::str::from_utf8(&caches.ctx_lower_buf).unwrap_or_default();
     Ok(eval.plan.inner.context_scorer.score_folded_window(
         raw.rule_index,
         folded_ctx,
@@ -296,7 +309,7 @@ fn score_and_validate_pack_candidate(
     matched_rel_span: Option<(usize, usize)>,
     collect_subthreshold: bool,
     engine_peak: usize,
-    ctx_lower_buf: &mut Vec<u8>,
+    caches: &mut ScratchCaches,
     budget: ScratchBudget,
     peak_bytes: &mut usize,
     base_other_bytes: usize,
@@ -308,7 +321,25 @@ fn score_and_validate_pack_candidate(
     let abs_end = eval.window_offset + span_end;
     let resolved = &inputs.detectors[rule_index];
     let det = &resolved.detector;
-    let field_llr = inputs.compiled_field_scoring[rule_index].score(eval.field);
+    let field_llr = if inputs.detector_has_field_weights[rule_index]
+        && let (Some(field_idx), Some(raw_name)) = (eval.field_index, eval.raw_field_name)
+    {
+        let used_without_field_cache = engine_peak
+            .saturating_add(base_other_bytes)
+            .saturating_add(custom_batch.byte_usage())
+            .saturating_add(caches.ctx_lower_buf.capacity());
+        caches.field_cache.score_field(
+            &inputs.compiled_field_scoring[rule_index],
+            field_idx,
+            raw_name,
+            inputs.has_any_field_token_weights,
+            used_without_field_cache,
+            budget,
+            peak_bytes,
+        )
+    } else {
+        0.0
+    };
     let context_llr = score_candidate_context(
         eval,
         CandidateSpan {
@@ -318,7 +349,7 @@ fn score_and_validate_pack_candidate(
         },
         &det.scoring,
         engine_peak,
-        ctx_lower_buf,
+        caches,
         budget,
         peak_bytes,
         base_other_bytes.saturating_add(custom_batch.byte_usage()),
@@ -407,7 +438,7 @@ fn score_and_validate_pack_candidate(
         logit_base,
         passes_phase1,
         engine_peak,
-        ctx_lower_buf,
+        caches,
         budget,
         peak_bytes,
         base_other_bytes,
@@ -428,7 +459,7 @@ fn validate_or_defer_pack_candidate(
     logit_base: f64,
     passes_phase1: bool,
     engine_peak: usize,
-    ctx_lower_buf: &mut Vec<u8>,
+    caches: &mut ScratchCaches,
     budget: ScratchBudget,
     peak_bytes: &mut usize,
     base_other_bytes: usize,
@@ -460,11 +491,11 @@ fn validate_or_defer_pack_candidate(
     };
 
     if !has_custom {
-        let used_without_ctx = engine_peak
+        let used_without_caches = engine_peak
             .saturating_add(base_other_bytes)
             .saturating_add(custom_batch.byte_usage())
             .saturating_add(normalized.len());
-        bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+        bill_with_idle_caches(budget, peak_bytes, caches, used_without_caches)?;
 
         let validation = validate_chain(
             validators,
@@ -504,11 +535,11 @@ fn validate_or_defer_pack_candidate(
     ) {
         ChainEvalOutcome::Rejected => Ok(ScoreValidateOutcome::Rejected),
         ChainEvalOutcome::Ready(strength, flags) => {
-            let used_without_ctx = engine_peak
+            let used_without_caches = engine_peak
                 .saturating_add(base_other_bytes)
                 .saturating_add(custom_batch.byte_usage())
                 .saturating_add(normalized.len());
-            bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+            bill_with_idle_caches(budget, peak_bytes, caches, used_without_caches)?;
             Ok(ScoreValidateOutcome::Ready(PhaseCandidate {
                 candidate: Candidate {
                     flags: base_candidate.flags | flags,
@@ -521,10 +552,10 @@ fn validate_or_defer_pack_candidate(
             }))
         }
         ChainEvalOutcome::Deferred => {
-            let used_without_ctx = engine_peak
+            let used_without_caches = engine_peak
                 .saturating_add(base_other_bytes)
                 .saturating_add(custom_batch.byte_usage());
-            bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+            bill_with_idle_caches(budget, peak_bytes, caches, used_without_caches)?;
             Ok(ScoreValidateOutcome::Deferred(PhaseCandidate {
                 candidate: base_candidate,
                 logit_base,
@@ -542,7 +573,7 @@ fn eval_candidate_span(
     active_signals: &mut [ActiveExternalSignal<'_>],
     collect_subthreshold: bool,
     engine_peak: usize,
-    ctx_lower_buf: &mut Vec<u8>,
+    caches: &mut ScratchCaches,
     budget: ScratchBudget,
     peak_bytes: &mut usize,
     base_other_bytes: usize,
@@ -602,7 +633,7 @@ fn eval_candidate_span(
         matched_rel_span,
         collect_subthreshold,
         engine_peak,
-        ctx_lower_buf,
+        caches,
         budget,
         peak_bytes,
         base_other_bytes,
@@ -722,7 +753,7 @@ fn scan_backends_for_window(
     win_ctx: &ScanWindowContext<'_>,
     budget: ScratchBudget,
     peak_bytes: &mut usize,
-    ctx_lower_buf: &mut Vec<u8>,
+    caches: &mut ScratchCaches,
     shared_bytes: usize,
 ) -> Result<(usize, bool), DetectError> {
     plan.inner
@@ -730,10 +761,10 @@ fn scan_backends_for_window(
         .scan_window(engine_scratch, win_ctx)?;
 
     if plan.inner.external_backends.is_empty() {
-        let used_without_ctx = engine_scratch
+        let used_without_caches = engine_scratch
             .window_peak_bytes()
             .saturating_add(shared_bytes);
-        bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+        bill_with_idle_caches(budget, peak_bytes, caches, used_without_caches)?;
         return Ok((engine_scratch.current_used_bytes(), false));
     }
 
@@ -765,7 +796,7 @@ fn scan_backends_for_window(
                 merged_candidates,
             ))
             .saturating_add(shared_bytes);
-        bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_during_ext)?;
+        bill_with_idle_caches(budget, peak_bytes, caches, used_during_ext)?;
 
         ext_raw_buf.clear();
         external_scratches[idx].reset();
@@ -775,11 +806,11 @@ fn scan_backends_for_window(
     merged_candidates.dedup();
 
     let ext_live = external_used_bytes_from(external_scratches, ext_raw_buf, merged_candidates);
-    let used_without_ctx = engine_scratch
+    let used_without_caches = engine_scratch
         .window_peak_bytes()
         .saturating_add(ext_live)
         .saturating_add(shared_bytes);
-    bill_with_idle_ctx_buf(budget, peak_bytes, ctx_lower_buf, used_without_ctx)?;
+    bill_with_idle_caches(budget, peak_bytes, caches, used_without_caches)?;
 
     Ok((
         engine_scratch.current_used_bytes().saturating_add(ext_live),
@@ -1213,5 +1244,152 @@ mod tests {
             "middle stripe analyzer slice must include >=128 B left & right padding, got len={}",
             recorded[1].len()
         );
+    }
+
+    #[test]
+    fn perf01_field_cache_zero_init_and_purges_across_schema_change_text_and_reset() {
+        let linear = LinearPattern::parse(r"\d{4}").unwrap();
+        let mut det = make_resolved_detector("test.pin", PatternSpec::Linear(linear), None);
+        det.detector.scoring.prior = -1.0;
+        det.detector.scoring.pattern_llr = 0.5;
+        det.detector
+            .scoring
+            .field_token_weights
+            .insert(String::from("pin"), 3.0);
+
+        let inputs = finalize_plan_inputs_for_test(vec![det]).unwrap();
+        let plan = DetectionPlan::from_inputs_with_backends(inputs, &[]).unwrap();
+        let min_budget = ScratchBudget::new(crate::ADS_SCRATCH_MIN_BYTES).unwrap();
+        let mut scratch = plan.new_scratch(min_budget).unwrap();
+
+        // 0 B allocated for field_cache on new_scratch.
+        assert_eq!(scratch.caches.field_cache.byte_usage(), 0);
+        assert_eq!(scratch.caches.field_cache.cached_entry_count(), 0);
+
+        // Clean/empty cells must NOT populate field_cache.
+        let clean_row = [
+            RecordField {
+                name: "user_pin",
+                value: "",
+            },
+            RecordField {
+                name: "department_code",
+                value: "FIN",
+            },
+        ];
+        let out_clean = scan_record(&plan, &mut scratch, &clean_row, None).unwrap();
+        assert_eq!(out_clean.findings.len(), 0);
+        assert_eq!(scratch.caches.field_cache.cached_entry_count(), 0);
+        assert_eq!(scratch.caches.field_cache.byte_usage(), 0);
+
+        // Hit in col 0 populates ONLY col 0 in field_cache.
+        let hit_row = [
+            RecordField {
+                name: "user_pin",
+                value: "1234",
+            },
+            RecordField {
+                name: "department_code",
+                value: "FIN",
+            },
+        ];
+        let out_hit = scan_record(&plan, &mut scratch, &hit_row, None).unwrap();
+        assert_eq!(out_hit.findings.len(), 1);
+        assert_eq!(scratch.caches.field_cache.cached_entry_count(), 1);
+        assert!(scratch.caches.field_cache.byte_usage() > 0);
+        assert!(scratch.peak_bytes() <= crate::ADS_SCRATCH_MIN_BYTES);
+
+        // Schema change (different column name or count, e.g. next CSV object) purges old cache.
+        let next_object_row = [
+            RecordField {
+                name: "other_col",
+                value: "none",
+            },
+            RecordField {
+                name: "department_code",
+                value: "HR",
+            },
+        ];
+        let _ = scan_record(&plan, &mut scratch, &next_object_row, None).unwrap();
+        assert_eq!(scratch.caches.field_cache.cached_entry_count(), 0);
+        assert_eq!(scratch.caches.field_cache.byte_usage(), 0);
+
+        // Re-populate and verify scan_text and scratch.reset() both purge field_cache.
+        let _ = scan_record(&plan, &mut scratch, &hit_row, None).unwrap();
+        assert_eq!(scratch.caches.field_cache.cached_entry_count(), 1);
+        let _ = scan_text(&plan, &mut scratch, "no hits", None).unwrap();
+        assert_eq!(scratch.caches.field_cache.cached_entry_count(), 0);
+        assert_eq!(scratch.caches.field_cache.byte_usage(), 0);
+
+        let _ = scan_record(&plan, &mut scratch, &hit_row, None).unwrap();
+        assert_eq!(scratch.caches.field_cache.cached_entry_count(), 1);
+        scratch.reset();
+        assert_eq!(scratch.caches.field_cache.cached_entry_count(), 0);
+        assert_eq!(scratch.caches.field_cache.byte_usage(), 0);
+    }
+
+    #[test]
+    fn perf01_nullable_empty_match_rule_is_not_short_circuited_on_empty_cell() {
+        let nullable = LinearPattern::parse("a?").unwrap();
+        assert_eq!(nullable.min_match_bytes(), 0);
+        let mut det = make_resolved_detector("test.nullable", PatternSpec::Linear(nullable), None);
+        det.detector.boundary = BoundaryRule::default();
+        det.detector.scoring.prior = 1.0;
+        det.detector.scoring.pattern_llr = 1.0;
+
+        let inputs = finalize_plan_inputs_for_test(vec![det.clone()]).unwrap();
+        assert!(inputs.has_any_empty_match_rule);
+
+        let plan = DetectionPlan::from_inputs_with_backends(inputs, &[]).unwrap();
+        let mut scratch = plan.new_scratch(ScratchBudget::default()).unwrap();
+
+        let fields = [RecordField {
+            name: "empty_cell",
+            value: "",
+        }];
+        let out = scan_record(&plan, &mut scratch, &fields, None).unwrap();
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].start, 0);
+        assert_eq!(out.findings[0].end, 0);
+        assert_eq!(out.findings[0].field_index, Some(0));
+    }
+
+    #[test]
+    fn perf01_finalize_confirmed_counts_preserves_confirmed_pairs_order_and_dedups() {
+        use crate::plan_common::RecordPhaseBuffers;
+
+        let mut bufs = RecordPhaseBuffers::default();
+        let d1 = DetectorId(1);
+        let d2 = DetectorId(2);
+        let d3 = DetectorId(3);
+
+        // Unsorted with duplicate (field_idx, det_id) and multi-column confirmations.
+        bufs.confirmed_pairs.extend([
+            (3, d2),
+            (1, d1),
+            (1, d1),
+            (0, d2),
+            (2, d1),
+            (2, d3),
+            (3, d2),
+        ]);
+        bufs.finalize_confirmed_counts();
+
+        assert_eq!(
+            bufs.confirmed_pairs,
+            vec![(0, d2), (1, d1), (2, d1), (2, d3), (3, d2)]
+        );
+        assert_eq!(
+            bufs.distinct_confirmed_counts,
+            vec![(d1, 2), (d2, 2), (d3, 1)]
+        );
+
+        // d3 is ONLY in col 2 -> false for col 2, true for cols 0/1/3.
+        assert!(!bufs.is_peer_confirmed_in_other_column(2, d3));
+        assert!(bufs.is_peer_confirmed_in_other_column(0, d3));
+        // d1 is in cols 1 and 2 -> true even for col 1 and col 2!
+        assert!(bufs.is_peer_confirmed_in_other_column(1, d1));
+        assert!(bufs.is_peer_confirmed_in_other_column(2, d1));
+        assert!(!bufs.is_peer_confirmed_in_other_column(0, DetectorId(99)));
     }
 }
