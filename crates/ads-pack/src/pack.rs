@@ -200,51 +200,16 @@ impl Pack {
         key_id: [u8; 32],
         untrusted: bool,
     ) -> Result<Self, PackError> {
-        #[derive(Deserialize)]
-        struct PackAbiProbe {
-            #[serde(default = "default_legacy_engine_abi")]
-            min_engine_abi: u16,
-        }
-
-        let mut probe_cursor = cbor_bytes;
-        if let Ok(probe) = ciborium::from_reader::<PackAbiProbe, _>(&mut probe_cursor)
-            && probe_cursor.is_empty()
-        {
-            if probe.min_engine_abi == 0 {
-                return Err(PackError::CorruptCbor(String::from(
-                    "min_engine_abi must be >= 1",
-                )));
-            }
-            if probe.min_engine_abi > CURRENT_ENGINE_ABI {
-                return Err(PackError::UnsupportedEngineAbi {
-                    required: probe.min_engine_abi,
-                    supported: CURRENT_ENGINE_ABI,
-                });
-            }
-        }
-
         let mut cursor = cbor_bytes;
-        let payload: PackPayloadWire =
-            ciborium::from_reader(&mut cursor).map_err(|decode_err| {
-                PackError::CorruptCbor(format!("CBOR decode error: {decode_err}"))
-            })?;
+        let payload: PackPayloadWire = ciborium::from_reader(&mut cursor)
+            .map_err(|decode_err| map_cbor_decode_error(cbor_bytes, &decode_err))?;
         if !cursor.is_empty() {
             return Err(PackError::CorruptCbor(String::from(
                 "unexpected trailing bytes after CBOR payload",
             )));
         }
 
-        if payload.min_engine_abi == 0 {
-            return Err(PackError::CorruptCbor(String::from(
-                "min_engine_abi must be >= 1",
-            )));
-        }
-        if payload.min_engine_abi > CURRENT_ENGINE_ABI {
-            return Err(PackError::UnsupportedEngineAbi {
-                required: payload.min_engine_abi,
-                supported: CURRENT_ENGINE_ABI,
-            });
-        }
+        validate_engine_abi(payload.min_engine_abi)?;
 
         if payload.detectors.len() > MAX_DETECTORS {
             return Err(PackError::TooManyDetectors {
@@ -284,17 +249,7 @@ impl Pack {
         dictionaries: InMemoryDictionaryProvider,
         raw_locales: BTreeMap<String, String>,
     ) -> Result<Self, PackError> {
-        if min_engine_abi == 0 {
-            return Err(PackError::CorruptCbor(String::from(
-                "min_engine_abi must be >= 1",
-            )));
-        }
-        if min_engine_abi > CURRENT_ENGINE_ABI {
-            return Err(PackError::UnsupportedEngineAbi {
-                required: min_engine_abi,
-                supported: CURRENT_ENGINE_ABI,
-            });
-        }
+        validate_engine_abi(min_engine_abi)?;
         if detectors.len() > MAX_DETECTORS {
             return Err(PackError::TooManyDetectors {
                 count: detectors.len(),
@@ -485,6 +440,39 @@ impl Pack {
 #[must_use]
 pub fn detector_ftl_slug(detector_key: &str) -> String {
     detector_key.replace(['.', '_'], "-")
+}
+
+fn validate_engine_abi(min_engine_abi: u16) -> Result<(), PackError> {
+    if min_engine_abi == 0 {
+        return Err(PackError::CorruptCbor(String::from(
+            "min_engine_abi must be >= 1",
+        )));
+    }
+    if min_engine_abi > CURRENT_ENGINE_ABI {
+        return Err(PackError::UnsupportedEngineAbi {
+            required: min_engine_abi,
+            supported: CURRENT_ENGINE_ABI,
+        });
+    }
+    Ok(())
+}
+
+fn map_cbor_decode_error<E: fmt::Display>(cbor_bytes: &[u8], decode_err: &E) -> PackError {
+    #[derive(Deserialize)]
+    struct PackAbiProbe {
+        #[serde(default = "default_legacy_engine_abi")]
+        min_engine_abi: u16,
+    }
+
+    let mut probe_cursor = cbor_bytes;
+    if let Ok(probe) = ciborium::from_reader::<PackAbiProbe, _>(&mut probe_cursor)
+        && probe_cursor.is_empty()
+        && let Err(abi_err) = validate_engine_abi(probe.min_engine_abi)
+    {
+        return abi_err;
+    }
+
+    PackError::CorruptCbor(format!("CBOR decode error: {decode_err}"))
 }
 
 fn sort_and_index_detectors(mut detectors: Vec<Detector>) -> Result<Vec<Detector>, PackError> {

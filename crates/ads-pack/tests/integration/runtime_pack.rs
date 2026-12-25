@@ -1192,6 +1192,130 @@ fn pack_id_and_engine_abi_version_checks() {
         }
     ));
 
+    // ABI v4 pack where even `pack_version` / `dictionaries` wire types differ from ABI v2
+    // must still map to UnsupportedEngineAbi via fallback PackAbiProbe.
+    let future_v4_incompatible_wire = cbor!({
+        "pack_id" => "ads.future.v4",
+        "pack_version" => 4,
+        "min_engine_abi" => 4,
+        "dictionaries" => "opaque_v4_blob"
+    })
+    .unwrap();
+    let mut future_v4_cbor = Vec::new();
+    ciborium::into_writer(&future_v4_incompatible_wire, &mut future_v4_cbor).unwrap();
+    let future_v4_compressed =
+        compress_to_vec(future_v4_cbor.as_slice(), CompressionLevel::Fastest);
+    let future_v4_signed = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        None,
+        None,
+        &future_v4_compressed,
+        future_v4_cbor.len() as u64,
+    );
+    assert!(matches!(
+        Pack::from_bytes(&future_v4_signed, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::UnsupportedEngineAbi {
+            required: 4,
+            supported: 2
+        }
+    ));
+
+    // Invalid min_engine_abi = 0 combined with unknown fields must still report the exact
+    // min_engine_abi >= 1 CorruptCbor error.
+    let zero_abi_unknown_field = cbor!({
+        "pack_id" => "ads.bad.zero",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 0,
+        "unexpected_field" => true
+    })
+    .unwrap();
+    let mut zero_unknown_cbor = Vec::new();
+    ciborium::into_writer(&zero_abi_unknown_field, &mut zero_unknown_cbor).unwrap();
+    let zero_unknown_compressed =
+        compress_to_vec(zero_unknown_cbor.as_slice(), CompressionLevel::Fastest);
+    let zero_unknown_signed = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        None,
+        None,
+        &zero_unknown_compressed,
+        zero_unknown_cbor.len() as u64,
+    );
+    assert!(matches!(
+        Pack::from_bytes(&zero_unknown_signed, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(ref msg) if msg == "min_engine_abi must be >= 1"
+    ));
+
+    // Supported min_engine_abi (<= CURRENT_ENGINE_ABI) with unknown top-level field must fail
+    // with CorruptCbor ("CBOR decode error: ..."), not UnsupportedEngineAbi.
+    let abi2_unknown_field = cbor!({
+        "pack_id" => "ads.bad.v2",
+        "pack_version" => "2.0.0",
+        "min_engine_abi" => 2,
+        "unknown_top_level" => 123,
+        "detectors" => [],
+        "dictionaries" => ciborium::Value::serialized(&InMemoryDictionaryProvider::default()).unwrap(),
+        "locales" => ciborium::Value::serialized(&BTreeMap::<&str, &str>::new()).unwrap()
+    })
+    .unwrap();
+    let mut abi2_unknown_cbor = Vec::new();
+    ciborium::into_writer(&abi2_unknown_field, &mut abi2_unknown_cbor).unwrap();
+    let abi2_unknown_compressed =
+        compress_to_vec(abi2_unknown_cbor.as_slice(), CompressionLevel::Fastest);
+    let abi2_unknown_signed = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        None,
+        None,
+        &abi2_unknown_compressed,
+        abi2_unknown_cbor.len() as u64,
+    );
+    assert!(matches!(
+        Pack::from_bytes(&abi2_unknown_signed, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(ref msg) if msg.starts_with("CBOR decode error:")
+    ));
+
+    // Trailing bytes after CBOR payload (even when min_engine_abi > CURRENT_ENGINE_ABI)
+    // and truncated CBOR map claiming min_engine_abi = 3 must return CorruptCbor.
+    let mut future_with_trailing = future_cbor.clone();
+    future_with_trailing.push(0x00);
+    let future_trailing_compressed =
+        compress_to_vec(future_with_trailing.as_slice(), CompressionLevel::Fastest);
+    let future_trailing_signed = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        None,
+        None,
+        &future_trailing_compressed,
+        future_with_trailing.len() as u64,
+    );
+    assert!(matches!(
+        Pack::from_bytes(&future_trailing_signed, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(_)
+    ));
+
+    let truncated_future_cbor = &future_cbor[..future_cbor.len() / 2];
+    let truncated_future_compressed =
+        compress_to_vec(truncated_future_cbor, CompressionLevel::Fastest);
+    let truncated_future_signed = sign_adspack_container(
+        &sk,
+        &[],
+        0,
+        None,
+        None,
+        &truncated_future_compressed,
+        truncated_future_cbor.len() as u64,
+    );
+    assert!(matches!(
+        Pack::from_bytes(&truncated_future_signed, &trust, &PackLoadLimits::default()).unwrap_err(),
+        PackError::CorruptCbor(ref msg) if msg.starts_with("CBOR decode error:")
+    ));
+
     // Non-finite standalone_prior / standalone_llr_weight and negative standalone_llr_weight
     // in CBOR are rejected as CorruptCbor.
     for (field, bad_val) in [

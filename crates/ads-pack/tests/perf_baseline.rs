@@ -9,6 +9,7 @@ use std::alloc::System;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ads_mask::{MaskConfig, MaskStrategy};
@@ -26,6 +27,8 @@ use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+static ALLOC_LOCK: Mutex<()> = Mutex::new(());
 
 fn build_multi_detector_signed_pack(sk: &SigningKey, num_detectors: usize) -> (Vec<u8>, usize) {
     let mut dicts = InMemoryDictionaryProvider::new();
@@ -206,8 +209,132 @@ fn build_multi_detector_signed_pack(sk: &SigningKey, num_detectors: usize) -> (V
 }
 
 #[test]
+fn single_pass_cbor_decode_avoids_redundant_probe_scratch_buffer() {
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let sk = SigningKey::from_bytes(&[0x33; 32]);
+    let mut trust = TrustStore::empty();
+    trust
+        .add_pubkey(sk.verifying_key().as_bytes())
+        .expect("add pubkey");
+
+    // Build a minimal 1-detector pack with a ~512 KiB locale string so each full
+    // `ciborium::from_reader` pass must grow its internal scratch buffer by ~1 MiB.
+    let mut big_ftl = String::with_capacity(520 * 1024);
+    big_ftl.push_str("detector-bench-big-name = Big Locale Entry\n# ");
+    big_ftl.push_str(&"x".repeat(512 * 1024));
+    big_ftl.push('\n');
+
+    let boundary = BoundaryRule::symmetric(BoundarySpec::WordAscii);
+    let scoring = ScoringConfig {
+        prior: -2.0,
+        report_threshold: 0.7,
+        pattern_llr: 1.5,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 32,
+        right_ctx: 32,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+        external_llr_weight: 1.0,
+    };
+    let mask = MaskConfig {
+        strategy: MaskStrategy::Redact,
+        keep_first: 0,
+        keep_last: 0,
+        mask_char: '*',
+    };
+    let det = cbor!({
+        "key" => "bench.big",
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => "pii",
+        "jurisdiction" => "global",
+        "pattern" => r"\d{12}",
+        "capabilities_required" => [],
+        "boundary" => ciborium::Value::serialized(&boundary).expect("boundary"),
+        "normalizer" => ciborium::Value::serialized(&Normalizer::DigitsOnly).expect("normalizer"),
+        "normalizer_version" => 1u64,
+        "validators" => [],
+        "recognizer" => ciborium::Value::serialized(&RecognizerSpec::Regex).expect("recognizer"),
+        "scoring" => ciborium::Value::serialized(&scoring).expect("scoring"),
+        "mask_default" => ciborium::Value::serialized(&mask).expect("mask")
+    })
+    .expect("detector cbor");
+
+    let mut locales = BTreeMap::new();
+    locales.insert("en", big_ftl);
+    let dicts = InMemoryDictionaryProvider::new();
+    let payload = cbor!({
+        "pack_id" => "ads.bench.single_pass",
+        "pack_version" => "2.0.0",
+        "min_engine_abi" => 2u64,
+        "detectors" => [det],
+        "dictionaries" => ciborium::Value::serialized(&dicts).expect("dicts"),
+        "locales" => ciborium::Value::serialized(&locales).expect("locales")
+    })
+    .expect("payload cbor");
+
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).expect("write cbor");
+    let uncompressed_len = cbor_bytes.len();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(uncompressed_len as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+    let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+    signed_msg.extend_from_slice(&header);
+    signed_msg.extend_from_slice(&compressed);
+    let sig = sk.sign(&signed_msg);
+
+    let mut container = Vec::with_capacity(header.len() + 64 + compressed.len());
+    container.extend_from_slice(&header);
+    container.extend_from_slice(&sig.to_bytes());
+    container.extend_from_slice(&compressed);
+
+    let limits = PackLoadLimits::default();
+
+    // Warm up one-time lazy statics before measuring per-load allocations.
+    let warmup = Pack::from_bytes(&container, &trust, &limits).expect("warmup load");
+    assert_eq!(warmup.detector_count(), 1);
+    drop(warmup);
+
+    let region = Region::new(GLOBAL);
+    let pack = Pack::from_bytes(&container, &trust, &limits).expect("single-pass load");
+    let stats = region.change();
+    assert_eq!(pack.detector_count(), 1);
+    drop(pack);
+
+    // Decompress (~513 KiB) + 1x ciborium scratch (~1 MiB) + owned FTL String (~512 KiB)
+    // stays around ~2.2 MiB, whereas a redundant pre-decode `PackAbiProbe` adds another
+    // ~1 MiB of ciborium scratch allocations (> 3.1 MiB).
+    let max_single_pass_bytes = 2_750_000usize;
+    assert!(
+        stats.bytes_allocated <= max_single_pass_bytes,
+        "expected single-pass CBOR decode (<= {max_single_pass_bytes} bytes allocated), got {} bytes across {} allocations",
+        stats.bytes_allocated,
+        stats.allocations,
+    );
+}
+
+#[test]
 #[ignore = "release performance baseline (PERF-11): cargo test --release -p ads-pack --test perf_baseline -- --ignored --nocapture"]
 fn perf_11_pack_from_bytes_multi_detector() {
+    let _guard = ALLOC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sk = SigningKey::from_bytes(&[0x33; 32]);
     let mut trust = TrustStore::empty();
     trust
