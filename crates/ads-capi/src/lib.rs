@@ -24,7 +24,7 @@ use angryscan_detect::runtime::{
     ads_candidate_view_t, ads_field_t, ads_finding_view_t, ads_mask_config_t, ads_pack_entry_t,
     ads_pack_t, ads_plan_options_t, ads_scan_options_t, ads_slice_t, ads_status_t,
     ads_user_signature_t, ffi_free_box, ffi_guard, map_pack_error, read_input_utf8,
-    write_bytes_out,
+    read_input_utf8_with, write_bytes_out,
 };
 
 /// Opaque compiled detection plan handle (`ads_plan_t`).
@@ -158,7 +158,7 @@ unsafe fn read_slice_list(
     let mut out = Vec::with_capacity(count);
     for (idx, item) in items.iter().enumerate() {
         // SAFETY: Caller guarantees each slice is valid for `item.len` bytes.
-        let s = unsafe { read_input_utf8(item.ptr, item.len, &format!("{name}[{idx}]"))? };
+        let s = unsafe { read_input_utf8_with(item.ptr, item.len, || format!("{name}[{idx}]"))? };
         out.push(s.to_owned());
     }
     Ok(out)
@@ -198,11 +198,9 @@ unsafe fn parse_user_signature(
     let raw = unsafe { *sig_ptr };
     // SAFETY: Caller guarantees `key_utf8` slice validity.
     let key = unsafe {
-        read_input_utf8(
-            raw.key_utf8.ptr,
-            raw.key_utf8.len,
-            &format!("user_signatures[{idx}].key_utf8"),
-        )?
+        read_input_utf8_with(raw.key_utf8.ptr, raw.key_utf8.len, || {
+            format!("user_signatures[{idx}].key_utf8")
+        })?
     };
     if key.is_empty() {
         return Err(FfiError::invalid_arg(format!(
@@ -211,11 +209,9 @@ unsafe fn parse_user_signature(
     }
     // SAFETY: Caller guarantees `literal_utf8` slice validity.
     let literal = unsafe {
-        read_input_utf8(
-            raw.literal_utf8.ptr,
-            raw.literal_utf8.len,
-            &format!("user_signatures[{idx}].literal_utf8"),
-        )?
+        read_input_utf8_with(raw.literal_utf8.ptr, raw.literal_utf8.len, || {
+            format!("user_signatures[{idx}].literal_utf8")
+        })?
     };
     if literal.is_empty() {
         return Err(FfiError::invalid_arg(format!(
@@ -659,42 +655,66 @@ pub unsafe extern "C" fn ads_scan_text_ex(
     })
 }
 
+const STACK_RECORD_FIELDS_CAP: usize = 32;
+
+#[inline]
 #[allow(unsafe_code)]
-unsafe fn parse_record_fields<'a>(
+unsafe fn parse_one_record_field<'a>(
+    idx: usize,
+    field: &ads_field_t,
+) -> Result<RecordField<'a>, FfiError> {
+    // SAFETY: Caller guarantees `field.name` slice is valid when non-null.
+    let name = unsafe {
+        read_input_utf8_with(field.name, field.name_len, || format!("fields[{idx}].name"))?
+    };
+    // SAFETY: Caller guarantees `field.value` slice is valid when non-null.
+    let value = unsafe {
+        read_input_utf8_with(field.value, field.value_len, || {
+            format!("fields[{idx}].value")
+        })?
+    };
+    Ok(RecordField { name, value })
+}
+
+#[allow(unsafe_code)]
+unsafe fn with_parsed_record_fields<T, F>(
     fields: *const ads_field_t,
     num_fields: usize,
-) -> Result<Vec<RecordField<'a>>, FfiError> {
-    let field_slice: &[ads_field_t] = if fields.is_null() {
-        if num_fields == 0 {
-            &[]
-        } else {
-            return Err(FfiError::invalid_arg(
-                "fields pointer is null with non-zero num_fields",
-            ));
-        }
-    } else if num_fields == 0 {
-        &[]
-    } else {
-        // SAFETY: Caller guarantees `fields` is valid for `num_fields` elements.
-        unsafe { std::slice::from_raw_parts(fields, num_fields) }
-    };
-
-    let mut rec_fields = Vec::with_capacity(field_slice.len());
-    for (idx, field) in field_slice.iter().enumerate() {
-        // SAFETY: Caller guarantees each field's `name`/`value` slices are valid.
-        let name =
-            unsafe { read_input_utf8(field.name, field.name_len, &format!("fields[{idx}].name"))? };
-        // SAFETY: Caller guarantees each field's `value` slice is valid.
-        let value = unsafe {
-            read_input_utf8(
-                field.value,
-                field.value_len,
-                &format!("fields[{idx}].value"),
-            )?
-        };
-        rec_fields.push(RecordField { name, value });
+    f: F,
+) -> Result<T, FfiError>
+where
+    F: FnOnce(&[RecordField<'_>]) -> Result<T, FfiError>,
+{
+    if num_fields == 0 {
+        return f(&[]);
     }
-    Ok(rec_fields)
+    if fields.is_null() {
+        return Err(FfiError::invalid_arg(
+            "fields pointer is null with non-zero num_fields",
+        ));
+    }
+    // SAFETY: Caller guarantees `fields` is valid for `num_fields` elements.
+    let field_slice = unsafe { std::slice::from_raw_parts(fields, num_fields) };
+
+    if num_fields <= STACK_RECORD_FIELDS_CAP {
+        let mut stack_fields = [RecordField::default(); STACK_RECORD_FIELDS_CAP];
+        for (idx, (slot, raw_field)) in stack_fields[..num_fields]
+            .iter_mut()
+            .zip(field_slice.iter())
+            .enumerate()
+        {
+            // SAFETY: Caller guarantees each field's `name`/`value` slices are valid.
+            *slot = unsafe { parse_one_record_field(idx, raw_field)? };
+        }
+        f(&stack_fields[..num_fields])
+    } else {
+        let mut heap_fields = Vec::with_capacity(num_fields);
+        for (idx, raw_field) in field_slice.iter().enumerate() {
+            // SAFETY: Caller guarantees each field's `name`/`value` slices are valid.
+            heap_fields.push(unsafe { parse_one_record_field(idx, raw_field)? });
+        }
+        f(&heap_fields)
+    }
 }
 
 #[allow(unsafe_code)]
@@ -713,21 +733,23 @@ unsafe fn scan_record_impl(
     }
     // SAFETY: Caller guarantees `options` validity when non-null.
     let profile = unsafe { parse_scan_options(options)? };
-    // SAFETY: Caller guarantees `fields` validity for `num_fields` entries.
-    let rec_fields = unsafe { parse_record_fields(fields, num_fields)? };
 
-    // SAFETY: `plan` checked non-null.
-    let plan_ref = unsafe { &*plan };
-    // SAFETY: `scratch` checked non-null and not aliased.
-    let scratch_ref = unsafe { &mut *scratch };
-    let output = scan_record_with_profile(
-        &plan_ref.inner,
-        &mut scratch_ref.inner,
-        &rec_fields,
-        profile,
-        None,
-    )
-    .map_err(|e| map_detect_error(&e))?;
+    // SAFETY: Caller guarantees `fields` validity for `num_fields` entries; `plan` and `scratch`
+    // were checked non-null and are distinct handles.
+    let output = unsafe {
+        with_parsed_record_fields(fields, num_fields, |rec_fields| {
+            let plan_ref = &*plan;
+            let scratch_ref = &mut *scratch;
+            scan_record_with_profile(
+                &plan_ref.inner,
+                &mut scratch_ref.inner,
+                rec_fields,
+                profile,
+                None,
+            )
+            .map_err(|e| map_detect_error(&e))
+        })?
+    };
     let views = materialize_views(&output.findings);
     let boxed = Box::new(ads_findings_t { views });
     // SAFETY: `out_findings` checked non-null.
@@ -902,20 +924,22 @@ pub unsafe extern "C" fn ads_scan_record_candidates(
         }
         // SAFETY: Caller guarantees `options` validity when non-null.
         let profile = unsafe { parse_scan_options(options)? };
-        // SAFETY: Caller guarantees `fields` validity for `num_fields` entries.
-        let rec_fields = unsafe { parse_record_fields(fields, num_fields)? };
-        // SAFETY: `plan` checked non-null.
-        let plan_ref = unsafe { &*plan };
-        // SAFETY: `scratch` checked non-null and not aliased.
-        let scratch_ref = unsafe { &mut *scratch };
-        let output = scan_record_with_candidates(
-            &plan_ref.inner,
-            &mut scratch_ref.inner,
-            &rec_fields,
-            profile,
-            None,
-        )
-        .map_err(|e| map_detect_error(&e))?;
+        // SAFETY: Caller guarantees `fields` validity for `num_fields` entries; `plan` and
+        // `scratch` were checked non-null and are distinct handles.
+        let output = unsafe {
+            with_parsed_record_fields(fields, num_fields, |rec_fields| {
+                let plan_ref = &*plan;
+                let scratch_ref = &mut *scratch;
+                scan_record_with_candidates(
+                    &plan_ref.inner,
+                    &mut scratch_ref.inner,
+                    rec_fields,
+                    profile,
+                    None,
+                )
+                .map_err(|e| map_detect_error(&e))
+            })?
+        };
         let views = materialize_candidate_views(&output.candidates);
         let boxed = Box::new(ads_candidates_t { views });
         // SAFETY: `out_candidates` checked non-null.

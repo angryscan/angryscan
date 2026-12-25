@@ -10,7 +10,7 @@ use std::sync::Arc;
 use ads_mask::{MaskConfig, mask_str, mask_str_with_label};
 use ads_pack::{Pack, PackError, PackLoadLimits, TrustStore};
 use ads_pattern::{Dialect, PatternError};
-use ads_types::DetectorId;
+use ads_types::{DetectorId, Normalizer};
 use ads_validate::validate_chain;
 
 /// C-ABI status code type (`int32_t`).
@@ -397,20 +397,27 @@ fn map_pattern_error(err: &PatternError) -> FfiError {
     FfiError::new(status, err.to_string())
 }
 
-/// Reads an optional client byte slice where `(NULL, 0)` maps to `&[]` and `(NULL, >0)` is rejected.
+/// Reads an optional client byte slice where `(NULL, 0)` maps to `&[]` and `(NULL, >0)` is rejected,
+/// evaluating `label` lazily only when constructing an error diagnostic.
 ///
 /// # Safety
 /// If `ptr` is non-null and `len > 0`, `ptr` must be valid for reads of `len` bytes.
+#[inline]
 #[allow(unsafe_code)]
-pub unsafe fn read_input_bytes<'a>(
+pub unsafe fn read_input_bytes_with<'a, D, F>(
     ptr: *const u8,
     len: usize,
-    name: &str,
-) -> Result<&'a [u8], FfiError> {
+    label: F,
+) -> Result<&'a [u8], FfiError>
+where
+    D: std::fmt::Display,
+    F: FnOnce() -> D,
+{
     if ptr.is_null() {
         if len == 0 {
             return Ok(&[]);
         }
+        let name = label();
         return Err(FfiError::invalid_arg(format!(
             "{name} pointer is null with non-zero length {len}"
         )));
@@ -422,10 +429,62 @@ pub unsafe fn read_input_bytes<'a>(
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
+/// Reads an optional client byte slice where `(NULL, 0)` maps to `&[]` and `(NULL, >0)` is rejected.
+///
+/// # Safety
+/// If `ptr` is non-null and `len > 0`, `ptr` must be valid for reads of `len` bytes.
+#[inline]
+#[allow(unsafe_code)]
+pub unsafe fn read_input_bytes<'a>(
+    ptr: *const u8,
+    len: usize,
+    name: &str,
+) -> Result<&'a [u8], FfiError> {
+    // SAFETY: Forwarded from caller precondition.
+    unsafe { read_input_bytes_with(ptr, len, || name) }
+}
+
+/// Reads an optional client UTF-8 slice where `(NULL, 0)` maps to `""`,
+/// evaluating `label` lazily only when constructing an error diagnostic.
+///
+/// # Safety
+/// If `ptr` is non-null and `len > 0`, `ptr` must be valid for reads of `len` bytes.
+#[inline]
+#[allow(unsafe_code)]
+pub unsafe fn read_input_utf8_with<'a, D, F>(
+    ptr: *const u8,
+    len: usize,
+    label: F,
+) -> Result<&'a str, FfiError>
+where
+    D: std::fmt::Display,
+    F: FnOnce() -> D,
+{
+    if ptr.is_null() {
+        if len == 0 {
+            return Ok("");
+        }
+        let name = label();
+        return Err(FfiError::invalid_arg(format!(
+            "{name} pointer is null with non-zero length {len}"
+        )));
+    }
+    if len == 0 {
+        return Ok("");
+    }
+    // SAFETY: Caller guarantees `ptr` is valid for `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    std::str::from_utf8(bytes).map_err(|_| {
+        let name = label();
+        FfiError::invalid_arg(format!("{name} contains invalid UTF-8"))
+    })
+}
+
 /// Reads an optional client UTF-8 slice where `(NULL, 0)` maps to `""`.
 ///
 /// # Safety
 /// If `ptr` is non-null and `len > 0`, `ptr` must be valid for reads of `len` bytes.
+#[inline]
 #[allow(unsafe_code)]
 pub unsafe fn read_input_utf8<'a>(
     ptr: *const u8,
@@ -433,9 +492,7 @@ pub unsafe fn read_input_utf8<'a>(
     name: &str,
 ) -> Result<&'a str, FfiError> {
     // SAFETY: Forwarded from caller precondition.
-    let bytes = unsafe { read_input_bytes(ptr, len, name)? };
-    std::str::from_utf8(bytes)
-        .map_err(|_| FfiError::invalid_arg(format!("{name} contains invalid UTF-8")))
+    unsafe { read_input_utf8_with(ptr, len, || name) }
 }
 
 /// Writes `bytes` into an output buffer following the two-step `*out_len` protocol.
@@ -1037,18 +1094,90 @@ pub unsafe fn refine_span_impl(
     Ok(())
 }
 
-fn verify_one_str(pack: &ads_pack_t, det: &ads_pack::Detector, val: &str) -> ads_verdict_result_t {
-    let normalized = det.normalizer.normalize(val);
+const STACK_NORM_BYTES_CAP: usize = 128;
+
+#[inline]
+fn eval_normalized_verdict(
+    pack: &ads_pack_t,
+    det: &ads_pack::Detector,
+    normalized: &[u8],
+) -> ads_verdict_result_t {
     let result = validate_chain(
         &det.validators,
         &det.key,
-        normalized.as_bytes(),
+        normalized,
         Some(pack.inner.dictionaries()),
         None,
     );
     ads_verdict_result_t {
         verdict: result.verdict.as_u32(),
         strength: result.strength.as_u32(),
+    }
+}
+
+#[inline]
+fn try_normalize_stack<'a>(
+    normalizer: Normalizer,
+    val: &'a str,
+    stack_buf: &'a mut [u8; STACK_NORM_BYTES_CAP],
+) -> Option<&'a [u8]> {
+    match normalizer {
+        Normalizer::Raw => Some(val.as_bytes()),
+        Normalizer::TrimWhitespace => Some(val.trim().as_bytes()),
+        Normalizer::DigitsOnly => {
+            if val.as_bytes().iter().all(u8::is_ascii_digit) {
+                Some(val.as_bytes())
+            } else if val.len() <= STACK_NORM_BYTES_CAP {
+                let mut n = 0usize;
+                for &b in val.as_bytes() {
+                    if b.is_ascii_digit() {
+                        stack_buf[n] = b;
+                        n += 1;
+                    }
+                }
+                Some(&stack_buf[..n])
+            } else {
+                None
+            }
+        }
+        Normalizer::AsciiLower => {
+            if !val.as_bytes().iter().any(u8::is_ascii_uppercase) {
+                Some(val.as_bytes())
+            } else if val.len() <= STACK_NORM_BYTES_CAP {
+                let len = val.len();
+                stack_buf[..len].copy_from_slice(val.as_bytes());
+                stack_buf[..len].make_ascii_lowercase();
+                Some(&stack_buf[..len])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn verify_one_str(pack: &ads_pack_t, det: &ads_pack::Detector, val: &str) -> ads_verdict_result_t {
+    let mut stack_buf = [0u8; STACK_NORM_BYTES_CAP];
+    if let Some(bytes) = try_normalize_stack(det.normalizer, val, &mut stack_buf) {
+        eval_normalized_verdict(pack, det, bytes)
+    } else {
+        let normalized = det.normalizer.normalize_cow(val);
+        eval_normalized_verdict(pack, det, normalized.as_bytes())
+    }
+}
+
+fn verify_one_with_buf(
+    pack: &ads_pack_t,
+    det: &ads_pack::Detector,
+    val: &str,
+    stack_buf: &mut [u8; STACK_NORM_BYTES_CAP],
+    norm_buf: &mut String,
+) -> ads_verdict_result_t {
+    if let Some(bytes) = try_normalize_stack(det.normalizer, val, stack_buf) {
+        eval_normalized_verdict(pack, det, bytes)
+    } else {
+        det.normalizer.normalize_into(val, norm_buf);
+        eval_normalized_verdict(pack, det, norm_buf.as_bytes())
     }
 }
 
@@ -1116,15 +1245,19 @@ pub unsafe fn verify_batch_impl(
     let pack_ref = unsafe { &*pack };
     let det = lookup_pack_detector(pack_ref, detector_id)?;
 
-    let mut parsed = Vec::with_capacity(slice_items.len());
+    // Pass 1: validate all input pointers and UTF-8 atomically before mutating `out_verdicts`.
     for (idx, item) in slice_items.iter().enumerate() {
         // SAFETY: Caller guarantees each `ads_slice_t` element points to valid memory.
-        let s = unsafe { read_input_utf8(item.ptr, item.len, &format!("items[{idx}]"))? };
-        parsed.push(s);
+        let _ = unsafe { read_input_utf8_with(item.ptr, item.len, || format!("items[{idx}]"))? };
     }
 
-    for (idx, val) in parsed.iter().enumerate() {
-        let res = verify_one_str(pack_ref, det, val);
+    // Pass 2: re-slice validated UTF-8 and reuse stack/heap normalization buffers across the batch.
+    let mut stack_buf = [0u8; STACK_NORM_BYTES_CAP];
+    let mut norm_buf = String::new();
+    for (idx, item) in slice_items.iter().enumerate() {
+        // SAFETY: Validated in pass 1; caller holds input slices immutable during the call.
+        let val = unsafe { read_input_utf8_with(item.ptr, item.len, || format!("items[{idx}]"))? };
+        let res = verify_one_with_buf(pack_ref, det, val, &mut stack_buf, &mut norm_buf);
         // SAFETY: `out_verdicts` was checked non-null and caller guarantees `count` slots.
         unsafe {
             *out_verdicts.add(idx) = res;
@@ -1304,5 +1437,68 @@ mod tests {
             saw_destroyed.load(Ordering::SeqCst),
             "at least one TLS destructor must run after LAST_ERROR_TLS is destroyed"
         );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn read_input_utf8_with_and_bytes_with_are_lazy_and_preserve_exact_errors() {
+        let mut called = false;
+        let ok_str = unsafe {
+            read_input_utf8_with(b"hello".as_ptr(), 5, || {
+                called = true;
+                "unused[0]"
+            })
+        }
+        .expect("valid UTF-8");
+        assert_eq!(ok_str, "hello");
+        assert!(!called, "label closure must not run on valid UTF-8");
+
+        let empty_null = unsafe {
+            read_input_utf8_with(ptr::null(), 0, || {
+                called = true;
+                "unused[1]"
+            })
+        }
+        .expect("(NULL, 0) maps to empty str");
+        assert_eq!(empty_null, "");
+        assert!(!called, "label closure must not run on (NULL, 0)");
+
+        let ok_bytes = unsafe {
+            read_input_bytes_with(b"xyz".as_ptr(), 3, || {
+                called = true;
+                "unused[2]"
+            })
+        }
+        .expect("valid byte slice");
+        assert_eq!(ok_bytes, b"xyz");
+        assert!(!called, "label closure must not run on valid byte slice");
+
+        let item_idx = 3usize;
+        let null_err = unsafe {
+            read_input_utf8_with(ptr::null(), 4, || {
+                called = true;
+                format!("items[{item_idx}]")
+            })
+        }
+        .expect_err("(NULL, >0) must fail");
+        assert!(called, "label closure must run on null error");
+        assert_eq!(null_err.status, ADS_ERR_INVALID_ARGUMENT);
+        assert_eq!(
+            null_err.message,
+            "items[3] pointer is null with non-zero length 4"
+        );
+
+        called = false;
+        let field_idx = 2usize;
+        let utf8_err = unsafe {
+            read_input_utf8_with(b"ab\xFFcd".as_ptr(), 5, || {
+                called = true;
+                format!("fields[{field_idx}].value")
+            })
+        }
+        .expect_err("invalid UTF-8 must fail");
+        assert!(called, "label closure must run on invalid UTF-8");
+        assert_eq!(utf8_err.status, ADS_ERR_INVALID_ARGUMENT);
+        assert_eq!(utf8_err.message, "fields[2].value contains invalid UTF-8");
     }
 }

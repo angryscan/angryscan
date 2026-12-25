@@ -364,6 +364,28 @@ int main(int argc, char** argv) {
     CHECK(batch_out[1].verdict == ADS_VERDICT_FAIL &&
           batch_out[1].strength == ADS_STRENGTH_NONE);
 
+    /* ads_verify_batch atomic 2-pass UTF-8 validation: mid-batch error leaves out_verdicts untouched */
+    const uint8_t bad_utf8_byte = 0xFFu;
+    ads_slice_t atomic_items[3] = {
+        {(const uint8_t*)inn_tp, strlen(inn_tp)},
+        {(const uint8_t*)inn_fp, strlen(inn_fp)},
+        {&bad_utf8_byte, 1},
+    };
+    ads_verdict_result_t atomic_out[3] = {
+        {0xDEADBEEFu, 0xCAFEBABEu},
+        {0xDEADBEEFu, 0xCAFEBABEu},
+        {0xDEADBEEFu, 0xCAFEBABEu},
+    };
+    CHECK(ads_verify_batch(pack, inn_id, atomic_items, 3, atomic_out) ==
+          ADS_ERR_INVALID_ARGUMENT);
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(atomic_out[i].verdict == 0xDEADBEEFu && atomic_out[i].strength == 0xCAFEBABEu);
+    }
+    uint8_t batch_err_buf[64] = {0};
+    size_t batch_err_len = 0;
+    CHECK(ads_last_error_message(batch_err_buf, sizeof(batch_err_buf), &batch_err_len) == ADS_OK);
+    CHECK(strcmp((const char*)batch_err_buf, "items[2] contains invalid UTF-8") == 0);
+
     /* Two-step ads_mask + required == 0 + invalid mask_char/strategy */
     ads_mask_config_t mask_cfg = {ADS_MASK_PRESERVE_FORMAT, 4, 4, (uint32_t)'*'};
     uint8_t small_mask[4] = {0};

@@ -717,6 +717,48 @@ int main(int argc, char** argv) {
     ads_findings_free(f_ex);
     f_ex = NULL;
 
+    /* ads_scan_record <= 32 stack fast-path & > 32 Vec fallback + exact UTF-8 error message */
+    ads_field_t wide_fields[40];
+    for (size_t i = 0; i < 40; i++) {
+        wide_fields[i].name = (const uint8_t*)"col";
+        wide_fields[i].name_len = 3;
+        wide_fields[i].value = (const uint8_t*)"clean";
+        wide_fields[i].value_len = 5;
+    }
+    wide_fields[31].name = (const uint8_t*)"inn";
+    wide_fields[31].name_len = 3;
+    wide_fields[31].value = (const uint8_t*)raw_inn_val;
+    wide_fields[31].value_len = strlen(raw_inn_val);
+    wide_fields[39].name = (const uint8_t*)"inn";
+    wide_fields[39].name_len = 3;
+    wide_fields[39].value = (const uint8_t*)raw_inn_val;
+    wide_fields[39].value_len = strlen(raw_inn_val);
+
+    CHECK(ads_scan_record(mplan, mscratch, wide_fields, 32, &f_ex) == ADS_OK);
+    CHECK(ads_findings_len(f_ex) == 1);
+    CHECK(ads_findings_get(f_ex, 0, &rec_v) == ADS_OK);
+    CHECK(rec_v.detector_id == m_inn_id && rec_v.field_index == 31);
+    ads_findings_free(f_ex);
+    f_ex = NULL;
+
+    CHECK(ads_scan_record(mplan, mscratch, wide_fields, 40, &f_ex) == ADS_OK);
+    CHECK(ads_findings_len(f_ex) == 2);
+    CHECK(ads_findings_get(f_ex, 0, &rec_v) == ADS_OK);
+    CHECK(rec_v.detector_id == m_inn_id && rec_v.field_index == 31);
+    CHECK(ads_findings_get(f_ex, 1, &rec_v) == ADS_OK);
+    CHECK(rec_v.detector_id == m_inn_id && rec_v.field_index == 39);
+    ads_findings_free(f_ex);
+    f_ex = NULL;
+
+    const uint8_t bad_rec_utf8 = 0xFEu;
+    wide_fields[35].value = &bad_rec_utf8;
+    wide_fields[35].value_len = 1;
+    CHECK(ads_scan_record(mplan, mscratch, wide_fields, 40, &f_ex) == ADS_ERR_INVALID_ARGUMENT);
+    uint8_t rec_err_buf[64] = {0};
+    size_t rec_err_len = 0;
+    CHECK(ads_last_error_message(rec_err_buf, sizeof(rec_err_buf), &rec_err_len) == ADS_OK);
+    CHECK(strcmp((const char*)rec_err_buf, "fields[35].value contains invalid UTF-8") == 0);
+
     /* 4096 B ScratchBudget overflow with ads_scan_text_ex -> ADS_ERR_RESOURCE_LIMIT */
     ads_scratch_t* mmin_scratch = NULL;
     CHECK(ads_scratch_new(mplan, ADS_SCRATCH_MIN_BYTES, &mmin_scratch) == ADS_OK);
