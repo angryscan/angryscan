@@ -32,7 +32,7 @@ pub use archive::{
     BoundedChildSpillWriter, Bzip2Extractor, ContainerQuotaState, GzipExtractor,
     MAX_IN_MEMORY_CHILD_BYTES, QuotaLimitedReader, QuotaTripwire, SpilledTempFileSource,
     TarExtractor, ZipExtractor, ZstdExtractor, acquire_root_admission_if_needed, extract_recursive,
-    extract_recursive_with_observer, materialize_bounded_stream,
+    extract_recursive_with_chain, extract_recursive_with_observer, materialize_bounded_stream,
     materialize_sequential_for_random_access, sanitize_mime_attachment_name,
     validate_safe_archive_entry_path,
 };

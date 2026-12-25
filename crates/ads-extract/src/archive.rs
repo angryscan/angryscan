@@ -25,7 +25,7 @@ use crate::contracts::{
     ExtractorCapabilities, ExtractorTier, FormatExtractor, ProbeMatch,
 };
 use crate::emitter::{AttemptEmitter, ExtractSink};
-use crate::registry::{AttemptObserver, ExtractorRegistry, NoopAttemptObserver};
+use crate::registry::{AttemptObserver, CandidateMatch, ExtractorRegistry, NoopAttemptObserver};
 use crate::source::{
     ExtractInput, PROBE_HEAD_MAX_BYTES, ProbeInfo, RandomAccessSource, read_up_to,
 };
@@ -1674,6 +1674,32 @@ pub fn extract_recursive_with_observer(
     sink: &mut dyn ExtractSink,
     observer: &dyn AttemptObserver,
 ) -> Result<ExtractRouteOutcome, ExtractError> {
+    extract_recursive_root(registry, info, None, input, ctx, sink, observer)
+}
+
+/// Recursively routes and extracts `input` using a precomputed top-level `chain` (`depth == 0`)
+/// while probing nested child entries normally (`depth > 0`).
+pub fn extract_recursive_with_chain(
+    registry: &ExtractorRegistry,
+    info: &ProbeInfo<'_>,
+    chain: &[CandidateMatch],
+    input: &mut ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+    sink: &mut dyn ExtractSink,
+    observer: &dyn AttemptObserver,
+) -> Result<ExtractRouteOutcome, ExtractError> {
+    extract_recursive_root(registry, info, Some(chain), input, ctx, sink, observer)
+}
+
+fn extract_recursive_root(
+    registry: &ExtractorRegistry,
+    info: &ProbeInfo<'_>,
+    precomputed_chain: Option<&[CandidateMatch]>,
+    input: &mut ExtractInput<'_>,
+    ctx: &ExtractContext<'_>,
+    sink: &mut dyn ExtractSink,
+    observer: &dyn AttemptObserver,
+) -> Result<ExtractRouteOutcome, ExtractError> {
     ctx.check_cancelled()?;
     let limits = effective_limits(ctx);
     let mut root_ctx = ctx.clone();
@@ -1683,12 +1709,23 @@ pub fn extract_recursive_with_observer(
             ContainerQuotaGuard::new(limits).session(),
         )));
     }
-    extract_recursive_with_prefix(registry, info, input, &root_ctx, &[], sink, observer)
+    extract_recursive_with_prefix(
+        registry,
+        info,
+        precomputed_chain,
+        input,
+        &root_ctx,
+        &[],
+        sink,
+        observer,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_recursive_with_prefix(
     registry: &ExtractorRegistry,
     info: &ProbeInfo<'_>,
+    precomputed_chain: Option<&[CandidateMatch]>,
     input: &mut ExtractInput<'_>,
     ctx: &ExtractContext<'_>,
     prefix: &[LocatorSegment],
@@ -1705,8 +1742,18 @@ fn extract_recursive_with_prefix(
         outer_sink,
         observer,
     };
-    let result =
-        registry.extract_with_escalation_observed(info, input, ctx, &mut recursive_sink, observer);
+    let result = if let Some(chain) = precomputed_chain {
+        registry.extract_with_escalation_chain_observed(
+            info,
+            chain,
+            input,
+            ctx,
+            &mut recursive_sink,
+            observer,
+        )
+    } else {
+        registry.extract_with_escalation_observed(info, input, ctx, &mut recursive_sink, observer)
+    };
     if ctx.depth > 0 {
         match &result {
             Ok(ExtractRouteOutcome::Completed { .. }) => outer_sink.commit_child_attempt(),
@@ -1839,6 +1886,7 @@ fn route_child_stream(
             let _ = extract_recursive_with_prefix(
                 registry,
                 &info,
+                None,
                 &mut input,
                 child_ctx,
                 child_prefix,
@@ -1874,6 +1922,7 @@ fn route_child_stream(
             let _ = extract_recursive_with_prefix(
                 registry,
                 &info,
+                None,
                 &mut input,
                 child_ctx,
                 child_prefix,
@@ -1894,6 +1943,7 @@ fn route_child_stream(
             let _ = extract_recursive_with_prefix(
                 registry,
                 &info,
+                None,
                 &mut input,
                 child_ctx,
                 child_prefix,

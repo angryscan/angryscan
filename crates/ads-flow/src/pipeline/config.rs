@@ -523,6 +523,7 @@ pub(crate) struct PipelineShared<'a> {
     pub(crate) active_epoch: u32,
     pub(crate) plan: Arc<DetectionPlan>,
     pub(crate) registry: Arc<ExtractorRegistry>,
+    pub(crate) has_external_extractors: bool,
     pub(crate) governor: Arc<MemoryGovernor>,
     pub(crate) slab_pool: Arc<ChunkSlabPool>,
     pub(crate) sink: Arc<dyn ResultSink>,
@@ -589,12 +590,14 @@ impl<'a> PipelineShared<'a> {
         });
         let extractor_cpu_threads = config.effective_extractor_cpu_threads();
         let cpu_thread_limiter = Arc::new(CpuThreadLimiter::new(extractor_cpu_threads));
+        let has_external_extractors = registry.has_external_extractors();
         Self {
             config,
             key_id: compute_key_id(&config.master_key),
             active_epoch,
             plan,
             registry,
+            has_external_extractors,
             governor,
             slab_pool,
             sink,

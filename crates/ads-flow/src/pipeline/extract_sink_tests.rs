@@ -841,6 +841,7 @@ fn commit_child_attempt_quota_exceeded_marks_only_object_errored_not_fatal_detec
         obj,
         head,
         None,
+        None,
         &mut input,
         &shared,
         &mut scratch,

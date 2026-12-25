@@ -275,6 +275,7 @@ struct RegisteredExtractor {
     capabilities: ExtractorCapabilities,
     extractor: Arc<dyn FormatExtractor>,
     enabled: bool,
+    is_builtin: bool,
 }
 
 /// Extensible registry of [`FormatExtractor`] implementations with deterministic routing
@@ -305,33 +306,37 @@ impl ExtractorRegistry {
     /// `builtin.json`, `builtin.yaml`, `builtin.xml`, `builtin.html`, `builtin.zip`,
     /// `builtin.tar`, `builtin.gzip`, `builtin.zstd`, `builtin.bzip2`, ...).
     pub fn register_builtin_extractors(&mut self) {
-        self.register(Arc::new(crate::text::TextExtractor::new()));
-        self.register(Arc::new(crate::csv::CsvExtractor::new()));
-        self.register(Arc::new(crate::json::JsonExtractor::new()));
-        self.register(Arc::new(crate::yaml::YamlExtractor::new()));
-        self.register(Arc::new(crate::xml::XmlExtractor::new()));
-        self.register(Arc::new(crate::html::HtmlExtractor::new()));
-        self.register(Arc::new(crate::archive::ZipExtractor::new()));
-        self.register(Arc::new(crate::archive::TarExtractor::new()));
-        self.register(Arc::new(crate::archive::GzipExtractor::new()));
-        self.register(Arc::new(crate::archive::ZstdExtractor::new()));
-        self.register(Arc::new(crate::archive::Bzip2Extractor::new()));
-        self.register(Arc::new(crate::ole2::Ole2Extractor::new()));
-        self.register(Arc::new(crate::ooxml::XlsxExtractor::new()));
-        self.register(Arc::new(crate::ooxml::DocxExtractor::new()));
-        self.register(Arc::new(crate::ooxml::PptxExtractor::new()));
-        self.register(Arc::new(crate::odf::OdsExtractor::new()));
-        self.register(Arc::new(crate::odf::OdtExtractor::new()));
-        self.register(Arc::new(crate::odf::OdpExtractor::new()));
-        self.register(Arc::new(crate::pdf::PdfFastExtractor::new()));
-        self.register(Arc::new(crate::email::EmlExtractor::new()));
-        self.register(Arc::new(crate::email::MboxExtractor::new()));
-        self.register(Arc::new(crate::rtf::RtfExtractor::new()));
-        self.register(Arc::new(crate::sevenz::SevenzExtractor::new()));
+        self.register_entry(Arc::new(crate::text::TextExtractor::new()), true);
+        self.register_entry(Arc::new(crate::csv::CsvExtractor::new()), true);
+        self.register_entry(Arc::new(crate::json::JsonExtractor::new()), true);
+        self.register_entry(Arc::new(crate::yaml::YamlExtractor::new()), true);
+        self.register_entry(Arc::new(crate::xml::XmlExtractor::new()), true);
+        self.register_entry(Arc::new(crate::html::HtmlExtractor::new()), true);
+        self.register_entry(Arc::new(crate::archive::ZipExtractor::new()), true);
+        self.register_entry(Arc::new(crate::archive::TarExtractor::new()), true);
+        self.register_entry(Arc::new(crate::archive::GzipExtractor::new()), true);
+        self.register_entry(Arc::new(crate::archive::ZstdExtractor::new()), true);
+        self.register_entry(Arc::new(crate::archive::Bzip2Extractor::new()), true);
+        self.register_entry(Arc::new(crate::ole2::Ole2Extractor::new()), true);
+        self.register_entry(Arc::new(crate::ooxml::XlsxExtractor::new()), true);
+        self.register_entry(Arc::new(crate::ooxml::DocxExtractor::new()), true);
+        self.register_entry(Arc::new(crate::ooxml::PptxExtractor::new()), true);
+        self.register_entry(Arc::new(crate::odf::OdsExtractor::new()), true);
+        self.register_entry(Arc::new(crate::odf::OdtExtractor::new()), true);
+        self.register_entry(Arc::new(crate::odf::OdpExtractor::new()), true);
+        self.register_entry(Arc::new(crate::pdf::PdfFastExtractor::new()), true);
+        self.register_entry(Arc::new(crate::email::EmlExtractor::new()), true);
+        self.register_entry(Arc::new(crate::email::MboxExtractor::new()), true);
+        self.register_entry(Arc::new(crate::rtf::RtfExtractor::new()), true);
+        self.register_entry(Arc::new(crate::sevenz::SevenzExtractor::new()), true);
     }
 
     /// Registers (or replaces by `capabilities().id`) a [`FormatExtractor`].
     pub fn register(&mut self, extractor: Arc<dyn FormatExtractor>) {
+        self.register_entry(extractor, false);
+    }
+
+    fn register_entry(&mut self, extractor: Arc<dyn FormatExtractor>, is_builtin: bool) {
         let capabilities = extractor.capabilities();
         self.extractors.insert(
             capabilities.id.clone(),
@@ -339,6 +344,7 @@ impl ExtractorRegistry {
                 capabilities,
                 extractor,
                 enabled: true,
+                is_builtin,
             },
         );
     }
@@ -391,6 +397,15 @@ impl ExtractorRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.extractors.is_empty()
+    }
+
+    /// Returns `true` if at least one enabled external (non-built-in, e.g. OOP/WASM plugin)
+    /// extractor is registered, indicating `probe()` may cross an IPC or sandbox boundary.
+    #[must_use]
+    pub fn has_external_extractors(&self) -> bool {
+        self.extractors
+            .values()
+            .any(|entry| entry.enabled && !entry.is_builtin)
     }
 
     /// Returns `true` if at least one enabled, available OCR-capable extractor is registered.
@@ -519,6 +534,20 @@ impl ExtractorRegistry {
         crate::archive::extract_recursive_with_observer(self, info, input, ctx, sink, observer)
     }
 
+    /// Routes and executes extraction recursively across nested containers using a precomputed
+    /// top-level `chain` (`depth == 0`) while probing nested children normally (`depth > 0`).
+    pub fn extract_recursive_with_chain(
+        &self,
+        info: &ProbeInfo<'_>,
+        chain: &[CandidateMatch],
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+        observer: &dyn AttemptObserver,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        crate::archive::extract_recursive_with_chain(self, info, chain, input, ctx, sink, observer)
+    }
+
     /// Routes and executes extraction with zero-double-count tiered escalation.
     pub fn extract_with_escalation(
         &self,
@@ -584,8 +613,23 @@ impl ExtractorRegistry {
         observer: &dyn AttemptObserver,
     ) -> Result<ExtractRouteOutcome, ExtractError> {
         ctx.check_cancelled()?;
-
         let chain = self.escalation_chain(info);
+        self.extract_with_escalation_chain_observed(info, &chain, input, ctx, sink, observer)
+    }
+
+    /// Routes and executes extraction using a precomputed [`ExtractorRegistry::escalation_chain`]
+    /// for `info`, avoiding redundant format probing when the caller already computed `chain`.
+    pub fn extract_with_escalation_chain_observed(
+        &self,
+        info: &ProbeInfo<'_>,
+        chain: &[CandidateMatch],
+        input: &mut ExtractInput<'_>,
+        ctx: &ExtractContext<'_>,
+        sink: &mut dyn ExtractSink,
+        observer: &dyn AttemptObserver,
+    ) -> Result<ExtractRouteOutcome, ExtractError> {
+        ctx.check_cancelled()?;
+
         if chain.is_empty() {
             return Ok(ExtractRouteOutcome::Skipped(SkipReason::BinaryUnsupported));
         }
@@ -600,7 +644,7 @@ impl ExtractorRegistry {
             None
         };
 
-        let ocr_available = self.ocr_available_for_chain(&winning_format, &chain, observer);
+        let ocr_available = self.ocr_available_for_chain(&winning_format, chain, observer);
         let effective_ctx = enrich_context_from_probe(ctx, info, ocr_available);
 
         if !input.is_random_access()
@@ -613,7 +657,7 @@ impl ExtractorRegistry {
             input.promote_to_random_access(source);
         }
 
-        for candidate in &chain {
+        for candidate in chain {
             effective_ctx.check_cancelled()?;
 
             if !observer.before_attempt(&candidate.capabilities) {

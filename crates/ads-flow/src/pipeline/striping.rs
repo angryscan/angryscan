@@ -11,7 +11,7 @@ use ads_detect::{
     scan_window_candidates_with_analyzers,
 };
 use ads_extract::{
-    DetectedSample, ProbeInfo, RandomAccessSource, TextEncoding, detect_text_encoding,
+    CandidateMatch, DetectedSample, RandomAccessSource, TextEncoding, detect_text_encoding,
     sanitize_utf8_with_sub,
 };
 use ads_mem::{MemoryProfile, PoolError, PoolKind, SlabBuffer};
@@ -287,12 +287,12 @@ pub(crate) fn striping_slab_size_for_mode(
     (slab_size <= arena_cap).then_some(slab_size)
 }
 
-/// Checks whether a `RandomAccess` object qualifies for adaptive parallel striping and returns
-/// `Some(bom_len)` if activated.
+/// Checks whether a `RandomAccess` object qualifies for adaptive parallel striping using its
+/// precomputed `chain` and returns `Some(bom_len)` if activated.
 pub(crate) fn should_stripe_random_access(
     ra_len: u64,
     head: &[u8],
-    probe: &ProbeInfo<'_>,
+    chain: &[CandidateMatch],
     shared: &PipelineShared<'_>,
     allow_striping: bool,
     allow_single_thread: bool,
@@ -312,7 +312,6 @@ pub(crate) fn should_stripe_random_access(
         return None;
     }
 
-    let chain = shared.registry.escalation_chain(probe);
     let first = chain.first()?;
     if first.capabilities.id != "builtin.text" {
         return None;

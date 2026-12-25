@@ -6,7 +6,7 @@ use ads_detect::{
     ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, DetectionPlan, DetectionScratch,
     ScratchBudget,
 };
-use ads_extract::{PROBE_HEAD_MAX_BYTES, RandomAccessSource};
+use ads_extract::{CandidateMatch, PROBE_HEAD_MAX_BYTES, RandomAccessSource};
 use ads_mem::{
     BufferLease, MemoryGovernor, MemoryProfile, PoolError, PoolKind, SlabBuffer,
     apply_quiet_worker_thread_hint,
@@ -53,11 +53,13 @@ pub(crate) enum PreparedInput {
         buffer: SlabBuffer,
         len: usize,
         io_lease: IoSlabLease,
+        chain: Vec<CandidateMatch>,
     },
     RandomAccess {
         source: Arc<dyn RandomAccessSource>,
         head: Vec<u8>,
         tail: Option<Vec<u8>>,
+        chain: Vec<CandidateMatch>,
     },
     Sequential {
         reader: ReplaySequentialReader,
@@ -181,6 +183,7 @@ fn io_worker_inner(
     cpu_threads: usize,
 ) -> Result<(), PipelineError> {
     let allow_striping = cpu_threads > 1;
+    let mut io_scratch = Vec::new();
     loop {
         if shared.is_stopping() {
             break;
@@ -226,6 +229,7 @@ fn io_worker_inner(
                     shared,
                     allow_striping,
                     cpu_threads,
+                    &mut io_scratch,
                 )? {
                     Some(batch) => batch,
                     None => break,
@@ -473,6 +477,7 @@ pub(crate) fn prepare_object(
     shared: &PipelineShared<'_>,
     allow_striping: bool,
     cpu_threads: usize,
+    io_scratch: &mut Vec<u8>,
 ) -> Result<Option<PreparedTaskBatch>, PipelineError> {
     if shared.is_stopping() {
         return Ok(None);
@@ -539,6 +544,7 @@ pub(crate) fn prepare_object(
                 shared,
                 allow_striping,
                 cpu_threads,
+                io_scratch,
             )
         }
         OpenedObject::Sequential(seq_reader) => {
@@ -610,31 +616,15 @@ fn read_probe_head_and_tail(
     Ok((head, tail))
 }
 
-fn try_buffer_small_slab(
-    object_id: u64,
-    object: &DiscoveredObject,
-    ra: &dyn RandomAccessSource,
-    head: &[u8],
-    total_len: u64,
-    is_container: bool,
+fn try_acquire_small_slab(
+    len: usize,
+    arena_cap: u64,
+    small_cap: u64,
     shared: &PipelineShared<'_>,
-) -> Result<Option<CpuTask>, PipelineError> {
-    if is_container {
-        return Ok(None);
-    }
-    let Ok(len) = usize::try_from(total_len) else {
-        return Ok(None);
-    };
+) -> Result<Option<(SlabBuffer, IoSlabLease)>, PipelineError> {
     if len == 0 {
         return Ok(None);
     }
-    let arena_cap = shared
-        .slab_pool
-        .governor()
-        .pool_stats(PoolKind::ChunkSlabArena)
-        .capacity_bytes;
-    let small_cap =
-        arena_cap.min(u64::try_from(DEFAULT_SMALL_FILE_SLAB_MAX_BYTES).unwrap_or(u64::MAX));
     let Some(slab_size) = slab_class_for(len, small_cap) else {
         return Ok(None);
     };
@@ -645,35 +635,7 @@ fn try_buffer_small_slab(
     };
 
     match shared.slab_pool.try_acquire(slab_size, 8) {
-        Ok(mut buffer) => {
-            if len <= head.len() {
-                buffer.as_mut_slice()[..len].copy_from_slice(&head[..len]);
-            } else if let Err(err) = ra.read_exact_at(0, &mut buffer.as_mut_slice()[..len]) {
-                drop(buffer);
-                drop(io_lease);
-                return Ok(Some(CpuTask::Errored {
-                    object_id,
-                    uri: object.uri.clone(),
-                    source_id: object.source_id.clone(),
-                    total_bytes: object.total_bytes,
-                    source_fingerprint: object.source_fingerprint.clone(),
-                    error_kind: classify_io_error_kind(&err),
-                    message: err.to_string(),
-                }));
-            }
-            buffer.mark_written(len);
-            Ok(Some(CpuTask::Scan {
-                object_id,
-                object: object.clone(),
-                input: PreparedInput::Slab {
-                    buffer,
-                    len,
-                    io_lease,
-                },
-                resume_source: None,
-                cursor_invalid_retried: false,
-            }))
-        }
+        Ok(buffer) => Ok(Some((buffer, io_lease))),
         Err(PoolError::PoolExhausted { .. } | PoolError::ExceedsPoolCapacity { .. }) => {
             drop(io_lease);
             Ok(None)
@@ -711,6 +673,80 @@ fn validate_giant_resume_checkpoint(
     (stripe_idx >= 1 && stripe_idx < total_stripes && shift <= 3).then_some(cp)
 }
 
+#[inline]
+fn slice_head_and_tail(file_bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let len = file_bytes.len();
+    let head = &file_bytes[..len.min(PROBE_HEAD_MAX_BYTES)];
+    let tail = (len > PROBE_HEAD_MAX_BYTES).then(|| &file_bytes[len - PROBE_HEAD_MAX_BYTES..]);
+    (head, tail)
+}
+
+fn io_error_task_batch(
+    object_id: u64,
+    object: DiscoveredObject,
+    err: &std::io::Error,
+) -> PreparedTaskBatch {
+    PreparedTaskBatch::Single(Box::new(CpuTask::Errored {
+        object_id,
+        uri: object.uri,
+        source_id: object.source_id,
+        total_bytes: object.total_bytes,
+        source_fingerprint: object.source_fingerprint,
+        error_kind: classify_io_error_kind(err),
+        message: err.to_string(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_select_text_striping(
+    object_id: u64,
+    total_len: u64,
+    head: &[u8],
+    chain: &[CandidateMatch],
+    resume_giant: Option<GiantFileCheckpoint>,
+    had_resume_giant: bool,
+    shared: &PipelineShared<'_>,
+    allow_striping: bool,
+    cpu_threads: usize,
+) -> Option<(u64, u64, usize, Option<GiantFileCheckpoint>)> {
+    let allow_single_thread = had_resume_giant && cpu_threads >= 1;
+    let bom_len = should_stripe_random_access(
+        total_len,
+        head,
+        chain,
+        shared,
+        allow_striping || allow_single_thread,
+        allow_single_thread,
+    )?;
+    let content_len = total_len.saturating_sub(bom_len);
+    let stripe_step = shared.config.stripe_size_bytes.max(1);
+    let total_stripes = content_len.div_ceil(stripe_step).max(1);
+    let validated_resume = resume_giant.and_then(|cp| {
+        validate_giant_resume_checkpoint(cp, total_len, bom_len, stripe_step, total_stripes)
+    });
+    if validated_resume.is_none() && !allow_striping {
+        return None;
+    }
+    let effective_id = if had_resume_giant && validated_resume.is_none() {
+        shared.alloc_object_id()
+    } else {
+        object_id
+    };
+    let start_stripe = validated_resume
+        .as_ref()
+        .map_or(0, |cp| {
+            cp.watermark_byte.saturating_sub(bom_len) / stripe_step
+        })
+        .min(total_stripes.saturating_sub(1));
+    let stripes_remaining = total_stripes.saturating_sub(start_stripe).max(1);
+    let tokens = usize::try_from(
+        stripes_remaining.min(u64::try_from(cpu_threads.max(1)).unwrap_or(u64::MAX)),
+    )
+    .unwrap_or(cpu_threads.max(1));
+    Some((effective_id, bom_len, tokens, validated_resume))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn prepare_random_access(
     object_id: u64,
     object: DiscoveredObject,
@@ -719,6 +755,7 @@ fn prepare_random_access(
     shared: &PipelineShared<'_>,
     allow_striping: bool,
     cpu_threads: usize,
+    io_scratch: &mut Vec<u8>,
 ) -> Result<Option<PreparedTaskBatch>, PipelineError> {
     let total_len = ra.len();
     let had_resume_giant = resume_giant.is_some();
@@ -729,56 +766,143 @@ fn prepare_random_access(
             object_id
         }
     };
-    let (head, tail) = match read_probe_head_and_tail(ra.as_ref(), total_len) {
-        Ok(pair) => pair,
-        Err(err) => {
-            return Ok(Some(PreparedTaskBatch::Single(Box::new(
-                CpuTask::Errored {
-                    object_id: non_striped_id(),
-                    uri: object.uri,
-                    source_id: object.source_id,
-                    total_bytes: object.total_bytes,
-                    source_fingerprint: object.source_fingerprint,
-                    error_kind: classify_io_error_kind(&err),
-                    message: err.to_string(),
-                },
-            ))));
-        }
-    };
 
-    let probe = object.probe_info(&head, tail.as_deref());
-    let allow_single_thread = had_resume_giant && cpu_threads >= 1;
-    if let Some(bom_len) = should_stripe_random_access(
-        total_len,
-        &head,
-        &probe,
-        shared,
-        allow_striping || allow_single_thread,
-        allow_single_thread,
-    ) {
-        let content_len = total_len.saturating_sub(bom_len);
-        let stripe_step = shared.config.stripe_size_bytes.max(1);
-        let total_stripes = content_len.div_ceil(stripe_step).max(1);
-        let validated_resume = resume_giant.and_then(|cp| {
-            validate_giant_resume_checkpoint(cp, total_len, bom_len, stripe_step, total_stripes)
-        });
-        if validated_resume.is_some() || allow_striping {
-            let effective_id = if had_resume_giant && validated_resume.is_none() {
-                shared.alloc_object_id()
-            } else {
-                object_id
-            };
-            let start_stripe = validated_resume
-                .as_ref()
-                .map_or(0, |cp| {
-                    cp.watermark_byte.saturating_sub(bom_len) / stripe_step
-                })
-                .min(total_stripes.saturating_sub(1));
-            let stripes_remaining = total_stripes.saturating_sub(start_stripe).max(1);
-            let tokens = usize::try_from(
-                stripes_remaining.min(u64::try_from(cpu_threads.max(1)).unwrap_or(u64::MAX)),
-            )
-            .unwrap_or(cpu_threads.max(1));
+    if total_len == 0 {
+        let probe = object.probe_info(&[], None);
+        let chain = shared.registry.escalation_chain(&probe);
+        return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
+            object_id: non_striped_id(),
+            object,
+            input: PreparedInput::RandomAccess {
+                source: ra,
+                head: Vec::new(),
+                tail: None,
+                chain,
+            },
+            resume_source: None,
+            cursor_invalid_retried: false,
+        }))));
+    }
+
+    let arena_cap = shared
+        .slab_pool
+        .governor()
+        .pool_stats(PoolKind::ChunkSlabArena)
+        .capacity_bytes;
+    let small_cap =
+        arena_cap.min(u64::try_from(DEFAULT_SMALL_FILE_SLAB_MAX_BYTES).unwrap_or(u64::MAX));
+
+    // Single-read fast path for files `<= small_cap` (up to 256 KiB):
+    // 1. When no external OOP/WASM extractors are registered (`!shared.has_external_extractors`),
+    //    `escalation_chain` runs purely in-process with zero IPC or pool locks, so we can read
+    //    once directly into a Pool B `SlabBuffer` and immediately release it if `is_container`
+    //    or parallel striping is selected.
+    // 2. When external OOP/WASM extractors are active, we NEVER hold a Pool B `SlabBuffer` across
+    //    `probe()` IPC: we read once into the per-worker `io_scratch` buffer, compute `probe` +
+    //    `chain`, and copy into Pool B ONLY for non-container, non-striped files.
+    if total_len <= small_cap
+        && let Ok(len) = usize::try_from(total_len)
+    {
+        if !shared.has_external_extractors
+            && let Some((mut buffer, io_lease)) =
+                try_acquire_small_slab(len, arena_cap, small_cap, shared)?
+        {
+            if let Err(err) = ra.read_exact_at(0, &mut buffer.as_mut_slice()[..len]) {
+                drop(buffer);
+                drop(io_lease);
+                return Ok(Some(io_error_task_batch(non_striped_id(), object, &err)));
+            }
+            buffer.mark_written(len);
+            let file_bytes = &buffer.as_slice()[..len];
+            let (head_slice, tail_slice) = slice_head_and_tail(file_bytes);
+            let probe = object.probe_info(head_slice, tail_slice);
+            let chain = shared.registry.escalation_chain(&probe);
+
+            if let Some((effective_id, bom_len, tokens, validated_resume)) =
+                try_select_text_striping(
+                    object_id,
+                    total_len,
+                    head_slice,
+                    &chain,
+                    resume_giant,
+                    had_resume_giant,
+                    shared,
+                    allow_striping,
+                    cpu_threads,
+                )
+            {
+                drop(buffer);
+                drop(io_lease);
+                return Ok(Some(PreparedTaskBatch::Striped(Box::new(
+                    PendingStripedObject {
+                        object_id: effective_id,
+                        object,
+                        source: ra,
+                        total_len,
+                        bom_len,
+                        tokens,
+                        resume_checkpoint: validated_resume,
+                    },
+                ))));
+            }
+
+            let fallback_id = non_striped_id();
+            let is_container = chain.first().is_some_and(|c| c.capabilities.is_container);
+            if is_container {
+                let head = head_slice.to_vec();
+                let tail = tail_slice.map(<[u8]>::to_vec);
+                drop(buffer);
+                drop(io_lease);
+                return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
+                    object_id: fallback_id,
+                    object,
+                    input: PreparedInput::RandomAccess {
+                        source: ra,
+                        head,
+                        tail,
+                        chain,
+                    },
+                    resume_source: None,
+                    cursor_invalid_retried: false,
+                }))));
+            }
+
+            return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
+                object_id: fallback_id,
+                object,
+                input: PreparedInput::Slab {
+                    buffer,
+                    len,
+                    io_lease,
+                    chain,
+                },
+                resume_source: None,
+                cursor_invalid_retried: false,
+            }))));
+        }
+
+        if io_scratch.len() < len {
+            io_scratch.resize(len, 0);
+        }
+        if let Err(err) = ra.read_exact_at(0, &mut io_scratch[..len]) {
+            return Ok(Some(io_error_task_batch(non_striped_id(), object, &err)));
+        }
+        let file_bytes = &io_scratch[..len];
+        let (head_slice, tail_slice) = slice_head_and_tail(file_bytes);
+        let probe = object.probe_info(head_slice, tail_slice);
+        let chain = shared.registry.escalation_chain(&probe);
+
+        if let Some((effective_id, bom_len, tokens, validated_resume)) = try_select_text_striping(
+            object_id,
+            total_len,
+            head_slice,
+            &chain,
+            resume_giant,
+            had_resume_giant,
+            shared,
+            allow_striping,
+            cpu_threads,
+        ) {
             return Ok(Some(PreparedTaskBatch::Striped(Box::new(
                 PendingStripedObject {
                     object_id: effective_id,
@@ -791,36 +915,85 @@ fn prepare_random_access(
                 },
             ))));
         }
+
+        let fallback_id = non_striped_id();
+        let is_container = chain.first().is_some_and(|c| c.capabilities.is_container);
+        if shared.has_external_extractors
+            && !is_container
+            && let Some((mut buffer, io_lease)) =
+                try_acquire_small_slab(len, arena_cap, small_cap, shared)?
+        {
+            buffer.as_mut_slice()[..len].copy_from_slice(file_bytes);
+            buffer.mark_written(len);
+            return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
+                object_id: fallback_id,
+                object,
+                input: PreparedInput::Slab {
+                    buffer,
+                    len,
+                    io_lease,
+                    chain,
+                },
+                resume_source: None,
+                cursor_invalid_retried: false,
+            }))));
+        }
+
+        return Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
+            object_id: fallback_id,
+            object,
+            input: PreparedInput::RandomAccess {
+                source: ra,
+                head: head_slice.to_vec(),
+                tail: tail_slice.map(<[u8]>::to_vec),
+                chain,
+            },
+            resume_source: None,
+            cursor_invalid_retried: false,
+        }))));
     }
 
-    let fallback_id = non_striped_id();
-    let is_container = shared
-        .registry
-        .escalation_chain(&probe)
-        .first()
-        .is_some_and(|c| c.capabilities.is_container);
+    let (head, tail) = match read_probe_head_and_tail(ra.as_ref(), total_len) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return Ok(Some(io_error_task_batch(non_striped_id(), object, &err)));
+        }
+    };
 
-    // Only buffer small flat (non-container) files into Pool B when non-blocking quota and
-    // stripe-headroom reservation allow it, avoiding any Pool B cycle between I/O and CPU workers.
-    if let Some(task) = try_buffer_small_slab(
-        fallback_id,
-        &object,
-        ra.as_ref(),
-        &head,
+    let probe = object.probe_info(&head, tail.as_deref());
+    let chain = shared.registry.escalation_chain(&probe);
+    if let Some((effective_id, bom_len, tokens, validated_resume)) = try_select_text_striping(
+        object_id,
         total_len,
-        is_container,
+        &head,
+        &chain,
+        resume_giant,
+        had_resume_giant,
         shared,
-    )? {
-        return Ok(Some(PreparedTaskBatch::Single(Box::new(task))));
+        allow_striping,
+        cpu_threads,
+    ) {
+        return Ok(Some(PreparedTaskBatch::Striped(Box::new(
+            PendingStripedObject {
+                object_id: effective_id,
+                object,
+                source: ra,
+                total_len,
+                bom_len,
+                tokens,
+                resume_checkpoint: validated_resume,
+            },
+        ))));
     }
 
     Ok(Some(PreparedTaskBatch::Single(Box::new(CpuTask::Scan {
-        object_id: fallback_id,
+        object_id: non_striped_id(),
         object,
         input: PreparedInput::RandomAccess {
             source: ra,
             head,
             tail,
+            chain,
         },
         resume_source: None,
         cursor_invalid_retried: false,
@@ -898,5 +1071,207 @@ mod tests {
             .expect("must preserve ADS_SCRATCH_MIN_BYTES floor");
         assert_eq!(gov.pool_stats(PoolKind::ComputeScratch).used_bytes, min_u64);
         drop(lease_floor);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn small_random_access_file_reads_once_and_never_holds_pool_b_during_external_probe() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use ads_extract::{
+            AttemptEmitter, ExtractContext, ExtractError, ExtractInput, ExtractOutcome,
+            ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, ProbeInfo,
+            ProbeMatch, RandomAccessSource,
+        };
+        use ads_sink::{MemoryBackedResultSink, ResultSink, TelemetryTracker};
+
+        use crate::pipeline::{PipelineConfig, ScanPipeline};
+        use crate::source::{
+            DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject,
+        };
+
+        struct CountingRa {
+            bytes: Vec<u8>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl RandomAccessSource for CountingRa {
+            fn len(&self) -> u64 {
+                u64::try_from(self.bytes.len()).unwrap_or(u64::MAX)
+            }
+
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::AcqRel);
+                self.bytes.read_at(offset, buf)
+            }
+        }
+
+        struct SingleFileSource {
+            bytes: Vec<u8>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl DataSource for SingleFileSource {
+            fn source_id(&self) -> &'static str {
+                "mem"
+            }
+
+            fn discover(
+                &self,
+                _cancel: &dyn Fn() -> bool,
+                emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+            ) -> Result<(), DataSourceError> {
+                let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                    uri: String::from("mem://24k.txt"),
+                    source_id: String::from("mem"),
+                    file_name: Some(String::from("24k.txt")),
+                    extension: Some(String::from("txt")),
+                    mime_hint: Some(String::from("text/plain")),
+                    total_bytes: u64::try_from(self.bytes.len()).unwrap_or(0),
+                    source_fingerprint: None,
+                    opaque_key: String::from("24k"),
+                }));
+                Ok(())
+            }
+
+            fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+                Ok(OpenedObject::RandomAccess(Arc::new(CountingRa {
+                    bytes: self.bytes.clone(),
+                    reads: Arc::clone(&self.reads),
+                })))
+            }
+        }
+
+        struct ExternalProbeInspector {
+            gov: Arc<MemoryGovernor>,
+            probe_calls: Arc<AtomicUsize>,
+            saw_pool_b_during_probe: Arc<AtomicBool>,
+        }
+
+        impl FormatExtractor for ExternalProbeInspector {
+            fn capabilities(&self) -> ExtractorCapabilities {
+                ExtractorCapabilities::new("plugin.inspector", "custom", ExtractorTier::PluginWasm)
+            }
+
+            fn probe(&self, _info: &ProbeInfo<'_>) -> ProbeMatch {
+                self.probe_calls.fetch_add(1, Ordering::AcqRel);
+                if self.gov.pool_stats(PoolKind::ChunkSlabArena).used_bytes > 0 {
+                    self.saw_pool_b_during_probe.store(true, Ordering::Release);
+                }
+                ProbeMatch::None
+            }
+
+            fn extract(
+                &self,
+                _input: &mut ExtractInput<'_>,
+                _ctx: &ExtractContext<'_>,
+                _emitter: &mut AttemptEmitter<'_>,
+            ) -> Result<ExtractOutcome, ExtractError> {
+                unreachable!("ProbeMatch::None never runs extract")
+            }
+        }
+
+        let plan = Arc::new(
+            DetectionPlan::from_sources_with_options(
+                Vec::new(),
+                &BTreeSet::new(),
+                &PlanOptions::default(),
+            )
+            .expect("empty plan"),
+        );
+        let payload = vec![b'a'; 24 * 1024];
+
+        // 1. Built-in registry: 24 KiB file performs exactly 1 read_at call.
+        let reads_builtin = Arc::new(AtomicUsize::new(0));
+        let src_builtin = SingleFileSource {
+            bytes: payload.clone(),
+            reads: Arc::clone(&reads_builtin),
+        };
+        let gov1 = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            2,
+        ));
+        let tel1 = Arc::new(TelemetryTracker::new());
+        let sink1 = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov1),
+            Arc::clone(&tel1),
+        ));
+        let builtin_report = ScanPipeline::new(PipelineConfig {
+            io_threads: 1,
+            cpu_threads: 2,
+            ..PipelineConfig::default()
+        })
+        .run(
+            &src_builtin,
+            Arc::clone(&plan),
+            Arc::new(ExtractorRegistry::with_builtin_extractors()),
+            gov1,
+            sink1 as Arc<dyn ResultSink>,
+            tel1,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(builtin_report.objects_processed, 1);
+        assert_eq!(
+            reads_builtin.load(Ordering::Acquire),
+            1,
+            "24 KiB non-container file must be read exactly once"
+        );
+
+        // 2. External plugin registered: 24 KiB file still performs 1 read_at, probes exactly
+        //    once, and NEVER holds a Pool B SlabBuffer during external probe().
+        let reads_ext = Arc::new(AtomicUsize::new(0));
+        let src_ext = SingleFileSource {
+            bytes: payload,
+            reads: Arc::clone(&reads_ext),
+        };
+        let gov2 = Arc::new(MemoryGovernor::new(
+            MemoryProfile::Balanced,
+            64 * 1024 * 1024,
+            None,
+            2,
+        ));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let saw_pool_b = Arc::new(AtomicBool::new(false));
+        let mut plugin_registry = ExtractorRegistry::with_builtin_extractors();
+        plugin_registry.register(Arc::new(ExternalProbeInspector {
+            gov: Arc::clone(&gov2),
+            probe_calls: Arc::clone(&probe_calls),
+            saw_pool_b_during_probe: Arc::clone(&saw_pool_b),
+        }));
+        let tel2 = Arc::new(TelemetryTracker::new());
+        let sink2 = Arc::new(MemoryBackedResultSink::with_telemetry(
+            Arc::clone(&gov2),
+            Arc::clone(&tel2),
+        ));
+        let plugin_report = ScanPipeline::new(PipelineConfig {
+            io_threads: 1,
+            cpu_threads: 2,
+            ..PipelineConfig::default()
+        })
+        .run(
+            &src_ext,
+            plan,
+            Arc::new(plugin_registry),
+            gov2,
+            sink2 as Arc<dyn ResultSink>,
+            tel2,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(plugin_report.objects_processed, 1);
+        assert_eq!(reads_ext.load(Ordering::Acquire), 1);
+        assert_eq!(
+            probe_calls.load(Ordering::Acquire),
+            1,
+            "escalation_chain must run once per top-level file instead of 3-4x"
+        );
+        assert!(
+            !saw_pool_b.load(Ordering::Acquire),
+            "Pool B SlabBuffer must NEVER be held while invoking external plugin probe()"
+        );
     }
 }

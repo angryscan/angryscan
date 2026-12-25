@@ -8,8 +8,8 @@ use ads_detect::{
     scan_text_with_analyzers,
 };
 use ads_extract::{
-    ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome, ExtractSink,
-    NoopAttemptObserver, OffsetMap, OwnedRecordField, PROBE_HEAD_MAX_BYTES, ProbeInfo,
+    CandidateMatch, ExtractContext, ExtractError, ExtractEvent, ExtractInput, ExtractRouteOutcome,
+    ExtractSink, NoopAttemptObserver, OffsetMap, OwnedRecordField, PROBE_HEAD_MAX_BYTES, ProbeInfo,
 };
 use ads_sink::{
     ActiveObjectHandle, ErrorKind, FindingRecord, ObjectScanSummary, ObjectStatus, SinkError,
@@ -139,6 +139,7 @@ pub(super) fn run_and_finalize_extract(
     object: DiscoveredObject,
     head: &[u8],
     tail: Option<&[u8]>,
+    precomputed_chain: Option<Vec<CandidateMatch>>,
     extract_input: &mut ExtractInput<'_>,
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
@@ -148,13 +149,15 @@ pub(super) fn run_and_finalize_extract(
 ) -> Result<(u64, u64), PipelineError> {
     let guard = ActiveObjectFinishGuard::new(&shared.telemetry, object_id, object.total_bytes);
     let probe = object.probe_info(head, tail);
-    let active_handle = register_active_if_needed(&object, object_id, &probe, shared);
+    let chain = precomputed_chain.unwrap_or_else(|| shared.registry.escalation_chain(&probe));
+    let active_handle = register_active_if_needed(&object, object_id, &chain, shared);
     let watchdog = shared.make_object_watchdog();
 
     let (route_res, mut state) = run_extract_phase(
         object_id,
         &object,
         &probe,
+        &chain,
         extract_input,
         active_handle,
         watchdog.as_ref(),
@@ -196,6 +199,7 @@ fn process_scan_object(
             buffer,
             len,
             io_lease,
+            chain,
         } => {
             let bytes = &buffer.as_slice()[..len];
             let head = &bytes[..bytes.len().min(PROBE_HEAD_MAX_BYTES)];
@@ -204,7 +208,7 @@ fn process_scan_object(
                 &bytes[start..]
             });
             let probe = object.probe_info(head, tail);
-            let active_handle = register_active_if_needed(&object, object_id, &probe, shared);
+            let active_handle = register_active_if_needed(&object, object_id, &chain, shared);
             let watchdog = shared.make_object_watchdog();
             let mut extract_input = ExtractInput::from_slice(bytes);
             let guard =
@@ -214,6 +218,7 @@ fn process_scan_object(
                 object_id,
                 &object,
                 &probe,
+                &chain,
                 &mut extract_input,
                 active_handle,
                 watchdog.as_ref(),
@@ -240,13 +245,19 @@ fn process_scan_object(
                 guard,
             )
         }
-        PreparedInput::RandomAccess { source, head, tail } => {
+        PreparedInput::RandomAccess {
+            source,
+            head,
+            tail,
+            chain,
+        } => {
             let mut extract_input = ExtractInput::from_random_access(source);
             run_and_finalize_extract(
                 object_id,
                 object,
                 &head,
                 tail.as_deref(),
+                Some(chain),
                 &mut extract_input,
                 shared,
                 scratch,
@@ -263,6 +274,7 @@ fn process_scan_object(
                 object_id,
                 object,
                 &head,
+                None,
                 None,
                 &mut extract_input,
                 shared,
@@ -290,14 +302,10 @@ fn process_scan_object(
 fn register_active_if_needed(
     object: &DiscoveredObject,
     object_id: u64,
-    probe: &ProbeInfo<'_>,
+    chain: &[CandidateMatch],
     shared: &PipelineShared<'_>,
 ) -> Option<ActiveObjectHandle> {
-    let is_container = shared
-        .registry
-        .escalation_chain(probe)
-        .first()
-        .is_some_and(|c| c.capabilities.is_container);
+    let is_container = chain.first().is_some_and(|c| c.capabilities.is_container);
 
     if object.total_bytes == 0
         || object.total_bytes >= shared.config.active_telemetry_threshold_bytes
@@ -319,6 +327,7 @@ fn run_extract_phase(
     object_id: u64,
     object: &DiscoveredObject,
     probe: &ProbeInfo<'_>,
+    chain: &[CandidateMatch],
     extract_input: &mut ExtractInput<'_>,
     active_handle: Option<ActiveObjectHandle>,
     watchdog: Option<&ObjectStallWatchdog>,
@@ -371,8 +380,9 @@ fn run_extract_phase(
 
     let noop = NoopAttemptObserver;
     let observer = shared.config.attempt_observer_ref().unwrap_or(&noop);
-    let mut route_res = shared.registry.extract_recursive_with_observer(
+    let mut route_res = shared.registry.extract_recursive_with_chain(
         probe,
+        chain,
         extract_input,
         &ctx,
         &mut sink,

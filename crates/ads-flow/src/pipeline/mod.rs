@@ -381,6 +381,7 @@ fn handle_sync_discovery_event(
     shared: &PipelineShared<'_>,
     scratch: &mut DetectionScratch,
     writer: &mut dyn WorkerResultWriter,
+    io_scratch: &mut Vec<u8>,
     objects_processed: &mut u64,
     findings_emitted: &mut u64,
 ) -> bool {
@@ -440,6 +441,7 @@ fn handle_sync_discovery_event(
                 shared,
                 false,
                 0,
+                io_scratch,
             ) {
                 Ok(Some(PreparedTaskBatch::Single(task))) => *task,
                 Ok(Some(PreparedTaskBatch::Striped { .. })) => unreachable!(),
@@ -476,6 +478,7 @@ fn run_synchronous(
 
     let mut objects_processed = 0u64;
     let mut findings_emitted = 0u64;
+    let mut io_scratch = Vec::new();
 
     let cancel_cb = || shared.is_stopping();
     let discover_res = source.discover(&cancel_cb, &mut |event| {
@@ -485,6 +488,7 @@ fn run_synchronous(
             shared,
             &mut scratch,
             writer.as_mut(),
+            &mut io_scratch,
             &mut objects_processed,
             &mut findings_emitted,
         )
