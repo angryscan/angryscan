@@ -52,6 +52,7 @@ pub enum RpcOp {
     CbEscalate = 22,
     CbSkip = 23,
     CbCheckCancelled = 24,
+    CbEmitRecordBatchMulti = 25,
 
     // Reveal
     ResolveLocatorText = 30,
@@ -67,6 +68,7 @@ pub enum RpcOp {
     CbExportSinkWrite = 46,
     CbExportSinkFlush = 47,
     CbExportCheckCancelled = 48,
+    WriteExportBatch = 49,
 
     // Validator / Analyzer
     ValidateBatch = 50,
@@ -103,6 +105,7 @@ impl RpcOp {
             22 => Some(Self::CbEscalate),
             23 => Some(Self::CbSkip),
             24 => Some(Self::CbCheckCancelled),
+            25 => Some(Self::CbEmitRecordBatchMulti),
             30 => Some(Self::ResolveLocatorText),
             31 => Some(Self::ResolveArchiveEntry),
             40 => Some(Self::BeginExportV2),
@@ -114,6 +117,7 @@ impl RpcOp {
             46 => Some(Self::CbExportSinkWrite),
             47 => Some(Self::CbExportSinkFlush),
             48 => Some(Self::CbExportCheckCancelled),
+            49 => Some(Self::WriteExportBatch),
             50 => Some(Self::ValidateBatch),
             51 => Some(Self::AnalyzeBatch),
             100 => Some(Self::ResponseOk),
@@ -150,6 +154,8 @@ pub const fn rpc_initial_capacity_hint(op: RpcOp) -> usize {
         RpcOp::CbEmitChunkV2
         | RpcOp::CbChildWrite
         | RpcOp::CbExportSinkWrite
+        | RpcOp::CbEmitRecordBatchMulti
+        | RpcOp::WriteExportBatch
         | RpcOp::AnalyzeBatch
         | RpcOp::ValidateBatch
         | RpcOp::Probe => RPC_HEADER_LEN + 4096,
@@ -641,6 +647,30 @@ pub struct RpcCbEmitRecordBatchReqRef<'a> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct RpcCbEmitRecordBatchMultiReq {
+    pub rows: Vec<Vec<RuntimeRecordField>>,
+}
+
+impl Drop for RpcCbEmitRecordBatchMultiReq {
+    fn drop(&mut self) {
+        for row in &mut self.rows {
+            for field in row {
+                field.value.zeroize();
+                field.name.zeroize();
+            }
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcCbEmitRecordBatchMultiReq {}
+
+/// Borrowing serialization wrapper for [`RpcCbEmitRecordBatchMultiReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcCbEmitRecordBatchMultiReqRef<'a> {
+    pub rows: &'a [Vec<RuntimeRecordField>],
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RpcCbEmitProgressReq {
     pub progress: RuntimeProgressInfo,
 }
@@ -750,6 +780,69 @@ impl ZeroizeOnDrop for RpcWriteDistinctReq {}
 #[derive(Debug, Serialize)]
 pub struct RpcWriteDistinctReqRef<'a> {
     pub distinct: &'a RuntimeExportDistinct,
+}
+
+/// Single ordered export item inside [`RpcWriteExportBatchReq`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RpcExportBatchItem {
+    Object(RuntimeExportObject),
+    Finding(RuntimeExportFinding),
+    Distinct(RuntimeExportDistinct),
+}
+
+impl RpcExportBatchItem {
+    pub fn zeroize_sensitive(&mut self) {
+        match self {
+            Self::Object(obj) => {
+                obj.source_uri.zeroize();
+                if let Some(err) = &mut obj.error_message {
+                    err.zeroize();
+                }
+            }
+            Self::Finding(finding) => {
+                finding.masked_preview.zeroize();
+                if let Some(ctx) = &mut finding.sanitized_context {
+                    ctx.zeroize();
+                }
+                if let Some(raw) = &mut finding.raw_value {
+                    raw.zeroize();
+                }
+                if let Some(hmac) = &mut finding.value_hmac {
+                    hmac.zeroize();
+                }
+            }
+            Self::Distinct(distinct) => {
+                distinct.masked_preview.zeroize();
+                if let Some(raw) = &mut distinct.raw_value {
+                    raw.zeroize();
+                }
+                if let Some(hmac) = &mut distinct.value_hmac {
+                    hmac.zeroize();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RpcWriteExportBatchReq {
+    pub items: Vec<RpcExportBatchItem>,
+}
+
+impl Drop for RpcWriteExportBatchReq {
+    fn drop(&mut self) {
+        for item in &mut self.items {
+            item.zeroize_sensitive();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for RpcWriteExportBatchReq {}
+
+/// Borrowing serialization wrapper for [`RpcWriteExportBatchReq`].
+#[derive(Debug, Serialize)]
+pub struct RpcWriteExportBatchReqRef<'a> {
+    pub items: &'a [RpcExportBatchItem],
 }
 
 #[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]

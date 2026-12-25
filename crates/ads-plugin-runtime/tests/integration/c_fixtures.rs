@@ -500,6 +500,164 @@ static ads_status_t ext_extract_v2(
         seg.page_or_row = 5000000000ULL;
         return sink->push_locator_v2(sink->sink_ctx, &seg);
     }
+    if (name_eq(ctx, "perf14_barriers")) {
+        ads_record_field_v1_2_t f;
+        memset(&f, 0, sizeof(f));
+        f.struct_size = ADS_RECORD_FIELD_V1_2_STRUCT_SIZE;
+        f.name_utf8 = "col";
+        f.name_len = 3;
+
+        /* Row 0 before push_locator */
+        f.value_utf8 = "row0_root";
+        f.value_len = 9;
+        ads_status_t rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+        if (rc != ADS_OK) return rc;
+
+        ads_locator_segment_v1_2_t page_seg;
+        memset(&page_seg, 0, sizeof(page_seg));
+        page_seg.struct_size = ADS_LOCATOR_SEGMENT_V1_2_STRUCT_SIZE;
+        page_seg.kind = ADS_LOCATOR_DOCUMENT_PAGE;
+        page_seg.page_or_row = 7;
+        rc = sink->push_locator_v2(sink->sink_ctx, &page_seg);
+        if (rc != ADS_OK) return rc;
+
+        /* Rows 1..=2 inside page 7 before pop_locator */
+        f.value_utf8 = "row1_p7";
+        f.value_len = 7;
+        rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+        if (rc != ADS_OK) return rc;
+        f.value_utf8 = "row2_p7";
+        f.value_len = 7;
+        rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+        if (rc != ADS_OK) return rc;
+
+        sink->pop_locator(sink->sink_ctx);
+
+        /* Row 3 before emit_chunk */
+        f.value_utf8 = "row3_before_chunk";
+        f.value_len = 17;
+        rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+        if (rc != ADS_OK) return rc;
+
+        const char* mid = "MID_CHUNK";
+        rc = sink->emit_chunk_v2(sink->sink_ctx, (const uint8_t*)mid, strlen(mid), 0, 1, "utf-8", 5, NULL);
+        if (rc != ADS_OK) return rc;
+
+        /* Row 4 before open_child_stream + Row 5 before emit_progress + Row 6 before completion */
+        f.value_utf8 = "row4_before_child";
+        f.value_len = 17;
+        rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+        if (rc != ADS_OK) return rc;
+
+        ads_child_stream_v1_t child;
+        memset(&child, 0, sizeof(child));
+        rc = sink->open_child_stream_v2(sink->sink_ctx, "c.txt", 5, 2, 1, NULL, "text/plain", 10, &child);
+        if (rc != ADS_OK) return rc;
+        rc = child.write(child.child_ctx, (const uint8_t*)"hi", 2);
+        if (rc != ADS_OK) { child.abort(child.child_ctx); return rc; }
+        rc = child.finish(child.child_ctx);
+        if (rc != ADS_OK) return rc;
+
+        f.value_utf8 = "row5_before_prog";
+        f.value_len = 16;
+        rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+        if (rc != ADS_OK) return rc;
+
+        rc = sink->emit_progress(sink->sink_ctx, 16, "rows", 4, 5, 1, 6);
+        if (rc != ADS_OK) return rc;
+
+        f.value_utf8 = "row6_tail";
+        f.value_len = 9;
+        rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+        if (rc != ADS_OK) return rc;
+
+        out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
+        return ADS_OK;
+    }
+    if (name_eq(ctx, "perf14_escalate")) {
+        ads_record_field_v1_2_t f;
+        memset(&f, 0, sizeof(f));
+        f.struct_size = ADS_RECORD_FIELD_V1_2_STRUCT_SIZE;
+        f.name_utf8 = "col";
+        f.name_len = 3;
+        f.value_utf8 = "before_escalate";
+        f.value_len = 15;
+        for (int i = 0; i < 5; ++i) {
+            ads_status_t rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+            if (rc != ADS_OK) return rc;
+        }
+        if (sink->escalate) {
+            ads_status_t rc = sink->escalate(sink->sink_ctx, ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY, "need_ocr", 8);
+            if (rc != ADS_OK) return rc;
+        }
+        out_outcome->kind = ADS_EXTRACT_OUTCOME_ESCALATE;
+        out_outcome->escalate_reason_code = ADS_ESCALATE_REASON_SCANNED_IMAGE_ONLY;
+        out_outcome->detail_utf8 = "need_ocr";
+        out_outcome->detail_len = 8;
+        return ADS_OK;
+    }
+    if (name_eq(ctx, "perf14_skip")) {
+        ads_record_field_v1_2_t f;
+        memset(&f, 0, sizeof(f));
+        f.struct_size = ADS_RECORD_FIELD_V1_2_STRUCT_SIZE;
+        f.name_utf8 = "col";
+        f.name_len = 3;
+        f.value_utf8 = "before_skip";
+        f.value_len = 11;
+        for (int i = 0; i < 3; ++i) {
+            ads_status_t rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+            if (rc != ADS_OK) return rc;
+        }
+        if (sink->skip) {
+            ads_status_t rc = sink->skip(sink->sink_ctx, ADS_SKIP_REASON_ENCRYPTED);
+            if (rc != ADS_OK) return rc;
+        }
+        out_outcome->kind = ADS_EXTRACT_OUTCOME_SKIPPED;
+        out_outcome->skip_reason_code = ADS_SKIP_REASON_ENCRYPTED;
+        return ADS_OK;
+    }
+    if (name_eq(ctx, "perf14_many_rows")) {
+        char val_buf[256];
+        memset(val_buf, 'R', sizeof(val_buf));
+        ads_record_field_v1_2_t f;
+        memset(&f, 0, sizeof(f));
+        f.struct_size = ADS_RECORD_FIELD_V1_2_STRUCT_SIZE;
+        f.name_utf8 = "payload_col";
+        f.name_len = 11;
+        for (int row = 0; row < 200; ++row) {
+            int prefix = snprintf(val_buf, 32, "row=%03d:", row);
+            val_buf[prefix] = 'R';
+            f.value_utf8 = val_buf;
+            f.value_len = 200;
+            ads_status_t rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+            if (rc != ADS_OK) return rc;
+        }
+        out_outcome->kind = ADS_EXTRACT_OUTCOME_COMPLETED;
+        return ADS_OK;
+    }
+    if (name_eq(ctx, "perf14_cancel_buffered")) {
+        /* Emit 10 rows (< 128 batch threshold, so still buffered in RpcSinkProxy),
+           then wait until host triggers cancellation and exit cooperatively without flushing! */
+        ads_record_field_v1_2_t f;
+        memset(&f, 0, sizeof(f));
+        f.struct_size = ADS_RECORD_FIELD_V1_2_STRUCT_SIZE;
+        f.name_utf8 = "secret_col";
+        f.name_len = 10;
+        f.value_utf8 = "UNFLUSHED_SECRET_ROW";
+        f.value_len = 20;
+        for (int i = 0; i < 10; ++i) {
+            ads_status_t rc = sink->emit_record_batch_v2(sink->sink_ctx, &f, 1);
+            if (rc != ADS_OK) return rc;
+        }
+        for (int i = 0; i < 200; ++i) {
+            if (sink->check_cancelled && sink->check_cancelled(sink->sink_ctx)) {
+                out_outcome->kind = ADS_EXTRACT_OUTCOME_SKIPPED;
+                return ADS_OK;
+            }
+            sleep_ms(10);
+        }
+        return ADS_ERR_RESOURCE_LIMIT;
+    }
 
     uint8_t buf[128];
     size_t got = 0;

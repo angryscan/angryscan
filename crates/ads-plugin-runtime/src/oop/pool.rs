@@ -26,12 +26,13 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::oop::protocol::{
     MAX_OOP_BULK_CHUNK_BYTES, RpcAnalyzeBatchReqRef, RpcAnalyzeBatchResp, RpcBeginExportReq,
     RpcCapsResp, RpcCbCancelledResp, RpcCbChildIdReq, RpcCbChildWriteReq, RpcCbEmitChunkReq,
-    RpcCbEmitProgressReq, RpcCbEmitRecordBatchReq, RpcCbEscalateReq, RpcCbOpenChildReq,
-    RpcCbOpenChildResp, RpcCbPushLocatorReq, RpcCbReadAtReq, RpcCbReadReq, RpcCbReadRespRef,
-    RpcCbSkipReq, RpcErrorBody, RpcExportSinkWriteReq, RpcExtractReq, RpcExtractResp, RpcInitReq,
-    RpcInitResp, RpcOp, RpcPacketRef, RpcProbeReqRef, RpcProbeResp, RpcResolveArchiveEntryReq,
-    RpcResolveLocatorReq, RpcResolveLocatorResp, RpcValidateBatchReqRef, RpcValidateBatchResp,
-    RpcWriteDistinctReqRef, RpcWriteFindingReqRef, RpcWriteObjectReq, decode_rpc_body,
+    RpcCbEmitProgressReq, RpcCbEmitRecordBatchMultiReq, RpcCbEmitRecordBatchReq, RpcCbEscalateReq,
+    RpcCbOpenChildReq, RpcCbOpenChildResp, RpcCbPushLocatorReq, RpcCbReadAtReq, RpcCbReadReq,
+    RpcCbReadRespRef, RpcCbSkipReq, RpcErrorBody, RpcExportBatchItem, RpcExportSinkWriteReq,
+    RpcExtractReq, RpcExtractResp, RpcInitReq, RpcInitResp, RpcOp, RpcPacketRef, RpcProbeReqRef,
+    RpcProbeResp, RpcResolveArchiveEntryReq, RpcResolveLocatorReq, RpcResolveLocatorResp,
+    RpcValidateBatchReqRef, RpcValidateBatchResp, RpcWriteDistinctReqRef,
+    RpcWriteExportBatchReqRef, RpcWriteFindingReqRef, RpcWriteObjectReq, decode_rpc_body,
     decode_rpc_packet_borrowed,
 };
 use crate::oop::shm::{ShmChannel, scrub_and_reset_scratch};
@@ -835,13 +836,19 @@ impl OutOfProcessPool {
             )
         };
         match res {
-            Ok(()) => Ok(OutOfProcessExportSession {
-                pool: self,
-                guard: Some(guard),
-                sink,
-                cancel,
-                finished: false,
-            }),
+            Ok(()) => {
+                let half_max_frame = ((self.max_frame_payload_bytes as usize) / 2).max(1);
+                let max_batch_bytes = MAX_OOP_BULK_CHUNK_BYTES.min(half_max_frame);
+                Ok(OutOfProcessExportSession {
+                    pool: self,
+                    guard: Some(guard),
+                    sink,
+                    cancel,
+                    max_batch_bytes,
+                    pending: BufferedExportItems::new(),
+                    finished: false,
+                })
+            }
             Err(err) => {
                 let err =
                     self.handle_rpc_failure_with_cancel_state(guard, err, sig, host_cancelled);
@@ -1413,6 +1420,29 @@ impl OutOfProcessPool {
                 }
                 send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
             }
+            RpcOp::CbEmitRecordBatchMulti => {
+                let req: RpcCbEmitRecordBatchMultiReq =
+                    decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
+                let mut cb_res = Ok(());
+                for row in &req.rows {
+                    if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                        ch.set_call_cancelled();
+                        cb_res = Err(PluginError::PluginInvocationFailed {
+                            status: ADS_ERR_CANCELLED,
+                            message: String::from("extraction cancelled"),
+                        });
+                        break;
+                    }
+                    if let Err(err) = sink.emit_record_batch(row) {
+                        cb_res = Err(err);
+                        break;
+                    }
+                }
+                if sink.is_cancelled() || cancel.is_some_and(CancelSignal::is_cancelled) {
+                    ch.set_call_cancelled();
+                }
+                send_cb_unit_result(ch, pkt, cb_res, self.frame_deadline, cancel)
+            }
             RpcOp::CbEmitProgress => {
                 let req: RpcCbEmitProgressReq =
                     decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
@@ -1676,12 +1706,72 @@ impl OutOfProcessPool {
     }
 }
 
+struct BufferedExportItems {
+    items: Vec<RpcExportBatchItem>,
+    approx_bytes: usize,
+}
+
+impl BufferedExportItems {
+    const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            approx_bytes: 0,
+        }
+    }
+
+    fn clear_and_zeroize(&mut self) {
+        for item in &mut self.items {
+            item.zeroize_sensitive();
+        }
+        self.items.clear();
+        self.approx_bytes = 0;
+    }
+}
+
+impl Drop for BufferedExportItems {
+    fn drop(&mut self) {
+        self.clear_and_zeroize();
+    }
+}
+
+fn estimate_export_item_wire_bytes(item: &RpcExportBatchItem) -> usize {
+    let opt_len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+    match item {
+        RpcExportBatchItem::Object(obj) => 192usize
+            .saturating_add(obj.source_uri.len())
+            .saturating_add(opt_len(&obj.format))
+            .saturating_add(opt_len(&obj.skip_reason))
+            .saturating_add(opt_len(&obj.error_message)),
+        RpcExportBatchItem::Finding(f) => 288usize
+            .saturating_add(f.source_uri.len())
+            .saturating_add(opt_len(&f.format))
+            .saturating_add(f.detector_key.len())
+            .saturating_add(f.detector_name.len())
+            .saturating_add(f.category.len())
+            .saturating_add(opt_len(&f.jurisdiction))
+            .saturating_add(f.masked_preview.len())
+            .saturating_add(f.locator.len())
+            .saturating_add(opt_len(&f.sanitized_context))
+            .saturating_add(opt_len(&f.raw_value))
+            .saturating_add(opt_len(&f.value_hmac)),
+        RpcExportBatchItem::Distinct(d) => 208usize
+            .saturating_add(d.detector_key.len())
+            .saturating_add(d.detector_name.len())
+            .saturating_add(d.category.len())
+            .saturating_add(d.masked_preview.len())
+            .saturating_add(opt_len(&d.raw_value))
+            .saturating_add(opt_len(&d.value_hmac)),
+    }
+}
+
 /// Active out-of-process export session holding a checked-out worker slot until `finish()` or `abort()`.
 pub struct OutOfProcessExportSession<'a> {
     pool: &'a OutOfProcessPool,
     guard: Option<WorkerGuard<'a>>,
     sink: Box<dyn RuntimeExportSink + 'a>,
     cancel: Option<&'a AtomicBool>,
+    max_batch_bytes: usize,
+    pending: BufferedExportItems,
     finished: bool,
 }
 
@@ -1694,28 +1784,117 @@ impl fmt::Debug for OutOfProcessExportSession<'_> {
 }
 
 impl OutOfProcessExportSession<'_> {
-    /// Sends `WriteObjectV2` to the isolated worker.
+    /// Buffers or flushes `WriteObjectV2` to the isolated worker.
     pub fn write_object(&mut self, obj: &RuntimeExportObject) -> Result<(), PluginError> {
-        let req = RpcWriteObjectReq {
-            object: obj.clone(),
-        };
-        self.call_session_rpc(RpcOp::WriteObjectV2, &req)
+        self.write_object_owned(obj.clone())
     }
 
-    /// Sends `WriteFindingV2` to the isolated worker.
+    /// Buffers or flushes an owned [`RuntimeExportObject`] without cloning.
+    pub fn write_object_owned(&mut self, obj: RuntimeExportObject) -> Result<(), PluginError> {
+        self.enqueue_export_item(RpcExportBatchItem::Object(obj))
+    }
+
+    /// Buffers or flushes `WriteFindingV2` to the isolated worker.
     pub fn write_finding(&mut self, finding: &RuntimeExportFinding) -> Result<(), PluginError> {
-        let req = RpcWriteFindingReqRef { finding };
-        self.call_session_rpc(RpcOp::WriteFindingV2, &req)
+        self.write_finding_owned(finding.clone())
     }
 
-    /// Sends `WriteDistinctV2` to the isolated worker.
+    /// Buffers or flushes an owned [`RuntimeExportFinding`] without cloning.
+    pub fn write_finding_owned(
+        &mut self,
+        finding: RuntimeExportFinding,
+    ) -> Result<(), PluginError> {
+        self.enqueue_export_item(RpcExportBatchItem::Finding(finding))
+    }
+
+    /// Buffers or flushes `WriteDistinctV2` to the isolated worker.
     pub fn write_distinct(&mut self, distinct: &RuntimeExportDistinct) -> Result<(), PluginError> {
-        let req = RpcWriteDistinctReqRef { distinct };
-        self.call_session_rpc(RpcOp::WriteDistinctV2, &req)
+        self.write_distinct_owned(distinct.clone())
     }
 
-    /// Sends `FinishExport` and returns the worker to the pool.
+    /// Buffers or flushes an owned [`RuntimeExportDistinct`] without cloning.
+    pub fn write_distinct_owned(
+        &mut self,
+        distinct: RuntimeExportDistinct,
+    ) -> Result<(), PluginError> {
+        self.enqueue_export_item(RpcExportBatchItem::Distinct(distinct))
+    }
+
+    fn enqueue_export_item(&mut self, mut item: RpcExportBatchItem) -> Result<(), PluginError> {
+        if self.finished || self.guard.is_none() {
+            item.zeroize_sensitive();
+            return Err(PluginError::PluginInvocationFailed {
+                status: 1,
+                message: String::from("OOP export session already closed"),
+            });
+        }
+
+        let item_est = estimate_export_item_wire_bytes(&item);
+        if !self.pending.items.is_empty()
+            && self.pending.approx_bytes.saturating_add(item_est) > self.max_batch_bytes
+            && let Err(err) = self.flush_pending_batch()
+        {
+            item.zeroize_sensitive();
+            return Err(err);
+        }
+
+        if item_est > self.max_batch_bytes {
+            let res = match &item {
+                RpcExportBatchItem::Object(obj) => self.call_session_rpc(
+                    RpcOp::WriteObjectV2,
+                    &RpcWriteObjectReq {
+                        object: obj.clone(),
+                    },
+                ),
+                RpcExportBatchItem::Finding(finding) => {
+                    self.call_session_rpc(RpcOp::WriteFindingV2, &RpcWriteFindingReqRef { finding })
+                }
+                RpcExportBatchItem::Distinct(distinct) => self
+                    .call_session_rpc(RpcOp::WriteDistinctV2, &RpcWriteDistinctReqRef { distinct }),
+            };
+            item.zeroize_sensitive();
+            return res;
+        }
+
+        self.pending.items.push(item);
+        self.pending.approx_bytes = self.pending.approx_bytes.saturating_add(item_est);
+        if self.pending.approx_bytes >= self.max_batch_bytes {
+            self.flush_pending_batch()?;
+        }
+        Ok(())
+    }
+
+    fn send_export_items_slice(&mut self, items: &[RpcExportBatchItem]) -> Result<(), PluginError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        match self.call_session_rpc(
+            RpcOp::WriteExportBatch,
+            &RpcWriteExportBatchReqRef { items },
+        ) {
+            Ok(()) => Ok(()),
+            Err(PluginError::Ipc(IpcFault::OversizedFrame { .. })) if items.len() > 1 => {
+                let mid = items.len() / 2;
+                self.send_export_items_slice(&items[..mid])?;
+                self.send_export_items_slice(&items[mid..])
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn flush_pending_batch(&mut self) -> Result<(), PluginError> {
+        if self.pending.items.is_empty() {
+            return Ok(());
+        }
+        let mut drained = std::mem::replace(&mut self.pending, BufferedExportItems::new());
+        let res = self.send_export_items_slice(&drained.items);
+        drained.clear_and_zeroize();
+        res
+    }
+
+    /// Flushes any buffered export items, sends `FinishExport`, and returns the worker to the pool.
     pub fn finish(mut self) -> Result<(), PluginError> {
+        self.flush_pending_batch()?;
         self.finished = true;
         let Some(mut guard) = self.guard.take() else {
             return Err(PluginError::PluginInvocationFailed {
@@ -1765,6 +1944,8 @@ impl OutOfProcessExportSession<'_> {
     }
 
     fn abort_inner(&mut self) {
+        // Zeroize and drop any buffered export items WITHOUT flushing on `abort()` / `Drop`.
+        self.pending.clear_and_zeroize();
         if self.finished {
             return;
         }
@@ -1842,6 +2023,12 @@ impl OutOfProcessExportSession<'_> {
                 // and exits `handle_export_session` before the worker returns to the pool.
                 self.guard = Some(guard);
                 Err(plugin_err)
+            }
+            Err(RpcCallError::Ipc(fault @ IpcFault::OversizedFrame { .. })) => {
+                // Local pre-transmit payload cap rejection: no bytes were written to SHM, so
+                // `guard` remains usable for batch splitting or clean `AbortExport` cleanup.
+                self.guard = Some(guard);
+                Err(PluginError::Ipc(fault))
             }
             Err(err @ RpcCallError::Ipc(_)) => {
                 self.finished = true;

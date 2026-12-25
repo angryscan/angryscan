@@ -183,7 +183,7 @@ impl PostScanExporter for PluginExporterAdapter {
                     error_message: summary.and_then(|s| s.error_message.clone()),
                 };
                 session
-                    .write_object(&rt_obj)
+                    .write_object_owned(rt_obj)
                     .map_err(map_plugin_export_error)
             })?;
 
@@ -192,30 +192,31 @@ impl PostScanExporter for PluginExporterAdapter {
                 if is_export_cancelled(options) {
                     return Err(cancelled_export_error());
                 }
-                let dto = build_export_finding_dto(&meta, row, summary, finding, &table, options);
+                let mut dto =
+                    build_export_finding_dto(&meta, row, summary, finding, &table, options);
                 let rt_finding = RuntimeExportFinding {
                     severity: dto.severity.as_u16(),
                     confidence_bp: dto.confidence_bp,
                     object_id: dto.object_id,
-                    source_uri: dto.source_uri.clone(),
-                    format: dto.format.clone(),
-                    detector_key: dto.detector_key.clone(),
-                    detector_name: dto.detector_name.clone(),
-                    category: dto.category.clone(),
-                    jurisdiction: dto.jurisdiction.clone(),
-                    masked_preview: dto.masked_preview.clone(),
-                    locator: dto.locator.clone(),
-                    sanitized_context: dto.sanitized_context.clone(),
-                    raw_value: dto.raw_value.clone(),
+                    source_uri: std::mem::take(&mut dto.source_uri),
+                    format: dto.format.take(),
+                    detector_key: std::mem::take(&mut dto.detector_key),
+                    detector_name: std::mem::take(&mut dto.detector_name),
+                    category: std::mem::take(&mut dto.category),
+                    jurisdiction: dto.jurisdiction.take(),
+                    masked_preview: std::mem::take(&mut dto.masked_preview),
+                    locator: std::mem::take(&mut dto.locator),
+                    sanitized_context: dto.sanitized_context.take(),
+                    raw_value: dto.raw_value.take(),
                     reveal_status: encode_reveal_status(dto.reveal_status),
                     value_hmac: if options.include_value_hmac {
-                        dto.value_hmac.clone()
+                        dto.value_hmac.take()
                     } else {
                         None
                     },
                 };
                 session
-                    .write_finding(&rt_finding)
+                    .write_finding_owned(rt_finding)
                     .map_err(map_plugin_export_error)
             })?;
 
@@ -229,25 +230,26 @@ impl PostScanExporter for PluginExporterAdapter {
                         return Err(cancelled_export_error());
                     }
                     let distinct = item.map_err(ExportError::from)?;
-                    let dto = build_export_distinct_dto(store, &meta, &distinct, &table, options)?;
+                    let mut dto =
+                        build_export_distinct_dto(store, &meta, &distinct, &table, options)?;
                     let rt_distinct = RuntimeExportDistinct {
                         severity: dto.severity.as_u16(),
                         total_count: dto.total_count,
                         affected_object_count: dto.affected_object_count,
-                        detector_key: dto.detector_key.clone(),
-                        detector_name: dto.detector_name.clone(),
-                        category: dto.category.clone(),
-                        masked_preview: dto.masked_preview.clone(),
-                        raw_value: dto.raw_value.clone(),
+                        detector_key: std::mem::take(&mut dto.detector_key),
+                        detector_name: std::mem::take(&mut dto.detector_name),
+                        category: std::mem::take(&mut dto.category),
+                        masked_preview: std::mem::take(&mut dto.masked_preview),
+                        raw_value: dto.raw_value.take(),
                         reveal_status: encode_reveal_status(dto.reveal_status),
                         value_hmac: if options.include_value_hmac {
-                            dto.value_hmac.clone()
+                            dto.value_hmac.take()
                         } else {
                             None
                         },
                     };
                     session
-                        .write_distinct(&rt_distinct)
+                        .write_distinct_owned(rt_distinct)
                         .map_err(map_plugin_export_error)?;
                 }
             }

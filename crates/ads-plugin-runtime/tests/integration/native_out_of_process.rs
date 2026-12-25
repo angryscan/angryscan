@@ -1087,3 +1087,451 @@ fn oop_cooperative_shm_cancel_via_sink_and_cancel_signal_preserves_live_worker()
     assert_eq!(ok_sink.chunks[0].0, "TESTFMT:reused");
     assert_eq!(pool.spawned_worker_count(), 1);
 }
+
+#[derive(Default)]
+struct BarrierOrderSink {
+    events: Arc<Mutex<Vec<String>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct BarrierOrderChild {
+    entry_path: String,
+    buf: Vec<u8>,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl RuntimeChildStream for BarrierOrderChild {
+    fn write(&mut self, data: &[u8]) -> Result<(), PluginError> {
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), PluginError> {
+        let payload = String::from_utf8_lossy(&self.buf);
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("child:{}:{payload}", self.entry_path));
+        Ok(())
+    }
+
+    fn abort(self: Box<Self>) {}
+}
+
+impl RuntimeExtractorSink<'static> for BarrierOrderSink {
+    fn emit_chunk(
+        &mut self,
+        text: &str,
+        _base_offset: Option<u64>,
+        _encoding: Option<&str>,
+        _offset_map: Option<&RuntimeOffsetMap>,
+    ) -> Result<(), PluginError> {
+        self.events.lock().unwrap().push(format!("chunk:{text}"));
+        Ok(())
+    }
+
+    fn push_locator(&mut self, segment: LocatorSegment) -> Result<(), PluginError> {
+        let tag = match segment {
+            LocatorSegment::DocumentPage { page } => format!("push_page:{page}"),
+            other => format!("push:{other:?}"),
+        };
+        self.events.lock().unwrap().push(tag);
+        Ok(())
+    }
+
+    fn pop_locator(&mut self) {
+        self.events.lock().unwrap().push(String::from("pop"));
+    }
+
+    fn open_child_stream(
+        &mut self,
+        entry_path: &str,
+        _known_len: Option<u64>,
+        _locator: Option<LocatorSegment>,
+        _mime_hint: Option<&str>,
+    ) -> Result<Box<dyn RuntimeChildStream>, PluginError> {
+        Ok(Box::new(BarrierOrderChild {
+            entry_path: entry_path.to_owned(),
+            buf: Vec::new(),
+            events: Arc::clone(&self.events),
+        }))
+    }
+
+    fn emit_record_batch(&mut self, fields: &[RuntimeRecordField]) -> Result<(), PluginError> {
+        let joined = fields
+            .iter()
+            .map(|f| format!("{}={}", f.name, f.value))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.events.lock().unwrap().push(format!("rec:{joined}"));
+        Ok(())
+    }
+
+    fn emit_progress(&mut self, progress: &RuntimeProgressInfo) -> Result<(), PluginError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("prog:{:?}", progress.current));
+        Ok(())
+    }
+
+    fn escalate(&mut self, reason_code: u32, detail: &str) -> Result<(), PluginError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("escalate:{reason_code}:{detail}"));
+        Ok(())
+    }
+
+    fn skip(&mut self, reason_code: u32) -> Result<(), PluginError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("skip:{reason_code}"));
+        Ok(())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn oop_record_batching_respects_flush_barriers_max_frame_boundary_escalate_skip_and_cancel() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        max_frame_payload_bytes: 4096,
+        frame_deadline: Duration::from_millis(1500),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+
+    let pool = OutOfProcessPool::new(
+        "test.extractor.perf14",
+        PluginKind::Extractor,
+        c_fixtures::extractor_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create extractor pool");
+
+    // 1. Mandatory flush barriers: push_locator, pop_locator, emit_chunk, open_child_stream, emit_progress, completion.
+    let mut src = MemSource::new(b"TESTFMT".to_vec());
+    let mut sink = BarrierOrderSink::default();
+    let out = pool
+        .extract_stream(
+            &mut src,
+            &RuntimeExtractContext {
+                file_name: Some(String::from("perf14_barriers")),
+                ..RuntimeExtractContext::default()
+            },
+            &mut sink,
+            None,
+        )
+        .expect("perf14_barriers");
+    assert!(matches!(out, RuntimeExtractOutcome::Completed { .. }));
+    assert_eq!(
+        *sink.events.lock().unwrap(),
+        vec![
+            "rec:col=row0_root",
+            "push_page:7",
+            "rec:col=row1_p7",
+            "rec:col=row2_p7",
+            "pop",
+            "rec:col=row3_before_chunk",
+            "chunk:MID_CHUNK",
+            "rec:col=row4_before_child",
+            "child:c.txt:hi",
+            "rec:col=row5_before_prog",
+            "prog:5",
+            "rec:col=row6_tail",
+        ]
+    );
+
+    // 2. Flush barrier before escalate.
+    let mut esc_sink = BarrierOrderSink::default();
+    let esc_out = pool
+        .extract_stream(
+            &mut src,
+            &RuntimeExtractContext {
+                file_name: Some(String::from("perf14_escalate")),
+                ..RuntimeExtractContext::default()
+            },
+            &mut esc_sink,
+            None,
+        )
+        .expect("perf14_escalate");
+    assert!(matches!(esc_out, RuntimeExtractOutcome::Escalate { .. }));
+    let esc_events = esc_sink.events.lock().unwrap().clone();
+    assert_eq!(esc_events.len(), 6);
+    for ev in &esc_events[..5] {
+        assert_eq!(ev, "rec:col=before_escalate");
+    }
+    assert!(esc_events[5].starts_with("escalate:"));
+
+    // 3. Flush barrier before skip.
+    let mut skip_sink = BarrierOrderSink::default();
+    let skip_out = pool
+        .extract_stream(
+            &mut src,
+            &RuntimeExtractContext {
+                file_name: Some(String::from("perf14_skip")),
+                ..RuntimeExtractContext::default()
+            },
+            &mut skip_sink,
+            None,
+        )
+        .expect("perf14_skip");
+    assert!(matches!(skip_out, RuntimeExtractOutcome::Skipped { .. }));
+    let skip_events = skip_sink.events.lock().unwrap().clone();
+    assert_eq!(skip_events.len(), 4);
+    for ev in &skip_events[..3] {
+        assert_eq!(ev, "rec:col=before_skip");
+    }
+    assert!(skip_events[3].starts_with("skip:"));
+
+    // 4. Tight `max_frame_payload_bytes = 4096` boundary across 200 rows (~43 KiB total).
+    let mut many_sink = RecordingSink::default();
+    let many_out = pool
+        .extract_stream(
+            &mut src,
+            &RuntimeExtractContext {
+                file_name: Some(String::from("perf14_many_rows")),
+                ..RuntimeExtractContext::default()
+            },
+            &mut many_sink,
+            None,
+        )
+        .expect("perf14_many_rows within 4096B max_frame_payload_bytes");
+    assert!(matches!(many_out, RuntimeExtractOutcome::Completed { .. }));
+    assert_eq!(many_sink.records.len(), 200);
+    for (idx, rec) in many_sink.records.iter().enumerate() {
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].name, "payload_col");
+        assert!(
+            rec[0].value.starts_with(&format!("row={idx:03}:")),
+            "unexpected row {idx}: {}",
+            rec[0].value
+        );
+    }
+
+    // 5. On cancellation, buffered rows in RpcSinkProxy must be dropped + zeroized WITHOUT flushing!
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_flag);
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        cancel_trigger.store(true, Ordering::Release);
+    });
+    let mut cancel_sink = BarrierOrderSink {
+        events: Arc::new(Mutex::new(Vec::new())),
+        cancelled: cancel_flag,
+    };
+    let cancel_out = pool
+        .extract_stream(
+            &mut src,
+            &RuntimeExtractContext {
+                file_name: Some(String::from("perf14_cancel_buffered")),
+                ..RuntimeExtractContext::default()
+            },
+            &mut cancel_sink,
+            None,
+        )
+        .expect("perf14_cancel_buffered cooperative exit");
+    canceller.join().expect("join canceller");
+    assert!(matches!(cancel_out, RuntimeExtractOutcome::Skipped { .. }));
+    assert!(
+        cancel_sink.events.lock().unwrap().is_empty(),
+        "buffered rows must never be flushed after cancellation"
+    );
+    assert_eq!(pool.spawned_worker_count(), 1);
+    assert_eq!(pool.fault_summary().fault_count, 0);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn oop_export_batching_respects_max_frame_boundary_and_drops_without_flush_on_abort_and_drop() {
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let governor = Arc::new(MemoryGovernor::from_system(MemoryProfile::Balanced));
+    let cfg = OutOfProcessPoolConfig {
+        effective_cpu_threads: 1,
+        max_oop_workers: 1,
+        max_frame_payload_bytes: 4096,
+        frame_deadline: Duration::from_millis(1500),
+        host_binary_override: Some(plugin_host_bin_path()),
+        ..OutOfProcessPoolConfig::default()
+    };
+
+    let pool = OutOfProcessPool::new(
+        "test.exporter.perf17",
+        PluginKind::Exporter,
+        c_fixtures::exporter_cdylib_path().to_path_buf(),
+        tmp.path().to_path_buf(),
+        b"{}".to_vec(),
+        governor,
+        cfg,
+    )
+    .expect("create exporter pool");
+
+    // 1. Interleaved Object / Finding / Distinct batching under tight 4096B max_frame_payload_bytes,
+    // including an item larger than `max_frame_payload_bytes / 2` (2048B) to exercise pre-item flush.
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let mut sess = pool
+        .begin_export(
+            b"{}",
+            Box::new(VecExportSink {
+                out: Arc::clone(&out_buf),
+            }),
+            None,
+        )
+        .expect("begin export batching test");
+
+    let mut expected = String::new();
+    for i in 0_u64..90 {
+        match i % 3 {
+            0 => {
+                let padding = if i == 30 {
+                    "x".repeat(2300)
+                } else {
+                    String::from("small")
+                };
+                sess.write_object(&RuntimeExportObject {
+                    status: RuntimeExportObjectStatus::Clean,
+                    object_id: i,
+                    source_uri: format!("file:///doc_{i}_{padding}.txt"),
+                    format: Some(String::from("text")),
+                    total_bytes: 128,
+                    finding_count: 1,
+                    scanned_bytes: 128,
+                    distinct_value_count: 1,
+                    skip_reason: None,
+                    error_message: None,
+                })
+                .expect("write_object");
+                let _ = writeln!(expected, "OBJ:{i}:2");
+            }
+            1 => {
+                let hmac = format!("hmac_{i:03}");
+                sess.write_finding(&RuntimeExportFinding {
+                    severity: 2,
+                    confidence_bp: 9000,
+                    object_id: i,
+                    source_uri: format!("file:///doc_{i}.txt"),
+                    format: Some(String::from("text")),
+                    detector_key: String::from("ru.inn"),
+                    detector_name: String::from("INN"),
+                    category: String::from("pii"),
+                    jurisdiction: Some(String::from("RU")),
+                    masked_preview: String::from("***"),
+                    locator: String::from("0..10"),
+                    sanitized_context: Some(String::from("ctx")),
+                    raw_value: Some(format!("secret-raw-{i}")),
+                    reveal_status: 1,
+                    value_hmac: Some(hmac.clone()),
+                })
+                .expect("write_finding");
+                let _ = writeln!(expected, "FIND:ru.inn:{hmac}");
+            }
+            _ => {
+                let hmac = format!("dhmac_{i:03}");
+                sess.write_distinct(&RuntimeExportDistinct {
+                    severity: 2,
+                    total_count: i,
+                    affected_object_count: 1,
+                    detector_key: String::from("ru.inn"),
+                    detector_name: String::from("INN"),
+                    category: String::from("pii"),
+                    masked_preview: String::from("***"),
+                    raw_value: Some(format!("secret-distinct-{i}")),
+                    reveal_status: 1,
+                    value_hmac: Some(hmac.clone()),
+                })
+                .expect("write_distinct");
+                let _ = writeln!(expected, "DIST:{i}:{hmac}");
+            }
+        }
+    }
+    sess.finish().expect("finish batched export");
+    expected.push_str("DONE\n");
+    assert_eq!(
+        String::from_utf8(out_buf.lock().unwrap().clone()).unwrap(),
+        expected
+    );
+
+    // 2. `abort()` must drop and zeroize buffered items WITHOUT flushing them to the plugin!
+    let abort_buf = Arc::new(Mutex::new(Vec::new()));
+    let mut abort_sess = pool
+        .begin_export(
+            b"{}",
+            Box::new(VecExportSink {
+                out: Arc::clone(&abort_buf),
+            }),
+            None,
+        )
+        .expect("begin export for abort");
+    abort_sess
+        .write_finding(&RuntimeExportFinding {
+            severity: 3,
+            confidence_bp: 9500,
+            object_id: 42,
+            source_uri: String::from("file:///secret.txt"),
+            format: None,
+            detector_key: String::from("ru.snils"),
+            detector_name: String::from("SNILS"),
+            category: String::from("pii"),
+            jurisdiction: None,
+            masked_preview: String::from("***"),
+            locator: String::from("0..11"),
+            sanitized_context: None,
+            raw_value: Some(String::from("TOP_SECRET_ABORT")),
+            reveal_status: 1,
+            value_hmac: Some(String::from("unflushed_abort")),
+        })
+        .expect("buffer finding before abort");
+    abort_sess.abort();
+    assert_eq!(
+        String::from_utf8(abort_buf.lock().unwrap().clone()).unwrap(),
+        "ABORTED\n"
+    );
+
+    // 3. Implicit `Drop` without `finish()` must also drop and zeroize buffered items WITHOUT flushing!
+    let drop_buf = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut drop_sess = pool
+            .begin_export(
+                b"{}",
+                Box::new(VecExportSink {
+                    out: Arc::clone(&drop_buf),
+                }),
+                None,
+            )
+            .expect("begin export for drop");
+        drop_sess
+            .write_distinct(&RuntimeExportDistinct {
+                severity: 3,
+                total_count: 7,
+                affected_object_count: 2,
+                detector_key: String::from("ru.snils"),
+                detector_name: String::from("SNILS"),
+                category: String::from("pii"),
+                masked_preview: String::from("***"),
+                raw_value: Some(String::from("TOP_SECRET_DROP")),
+                reveal_status: 1,
+                value_hmac: Some(String::from("unflushed_drop")),
+            })
+            .expect("buffer distinct before drop");
+    }
+    assert_eq!(
+        String::from_utf8(drop_buf.lock().unwrap().clone()).unwrap(),
+        "ABORTED\n"
+    );
+    assert_eq!(pool.spawned_worker_count(), 1);
+    assert_eq!(pool.fault_summary().fault_count, 0);
+}

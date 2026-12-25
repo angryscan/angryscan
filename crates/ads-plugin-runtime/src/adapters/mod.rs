@@ -604,10 +604,22 @@ impl ExtractorRuntimeBackend for PluginExtractorBackend {
 pub trait ExporterRuntimeSession {
     /// Writes a scanned object summary (`Affected`/`Clean`/`Skipped`/`Errored`).
     fn write_object(&mut self, obj: &RuntimeExportObject) -> Result<(), PluginError>;
+    /// Writes an owned scanned object summary without extra cloning when buffered.
+    fn write_object_owned(&mut self, obj: RuntimeExportObject) -> Result<(), PluginError> {
+        self.write_object(&obj)
+    }
     /// Writes an occurrence finding record (`value_hmac` strictly opt-in).
     fn write_finding(&mut self, finding: &RuntimeExportFinding) -> Result<(), PluginError>;
+    /// Writes an owned occurrence finding record without extra cloning when buffered.
+    fn write_finding_owned(&mut self, finding: RuntimeExportFinding) -> Result<(), PluginError> {
+        self.write_finding(&finding)
+    }
     /// Writes a distinct-value record (`value_hmac` strictly opt-in).
     fn write_distinct(&mut self, distinct: &RuntimeExportDistinct) -> Result<(), PluginError>;
+    /// Writes an owned distinct-value record without extra cloning when buffered.
+    fn write_distinct_owned(&mut self, distinct: RuntimeExportDistinct) -> Result<(), PluginError> {
+        self.write_distinct(&distinct)
+    }
     /// Finalizes and flushes the export stream.
     fn finish(self: Box<Self>) -> Result<(), PluginError>;
     /// Aborts and cleans up an interrupted/cancelled export session.
@@ -641,12 +653,24 @@ impl ExporterRuntimeSession for OutOfProcessExportSession<'_> {
         Self::write_object(self, obj)
     }
 
+    fn write_object_owned(&mut self, obj: RuntimeExportObject) -> Result<(), PluginError> {
+        Self::write_object_owned(self, obj)
+    }
+
     fn write_finding(&mut self, finding: &RuntimeExportFinding) -> Result<(), PluginError> {
         Self::write_finding(self, finding)
     }
 
+    fn write_finding_owned(&mut self, finding: RuntimeExportFinding) -> Result<(), PluginError> {
+        Self::write_finding_owned(self, finding)
+    }
+
     fn write_distinct(&mut self, distinct: &RuntimeExportDistinct) -> Result<(), PluginError> {
         Self::write_distinct(self, distinct)
+    }
+
+    fn write_distinct_owned(&mut self, distinct: RuntimeExportDistinct) -> Result<(), PluginError> {
+        Self::write_distinct_owned(self, distinct)
     }
 
     fn finish(self: Box<Self>) -> Result<(), PluginError> {
