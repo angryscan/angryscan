@@ -251,6 +251,33 @@ impl EngineScratch {
         self.charge_bytes(0)
     }
 
+    /// Emits a candidate span whose pattern match was already verified by an exact 1:1 DFA
+    /// built via [`crate::hir::expr_to_hir`], checking only window ownership and boundaries.
+    pub(crate) fn push_dfa_verified_detector_span(
+        &mut self,
+        rule: &CompiledRuleMeta,
+        ctx: &ScanWindowContext<'_>,
+        val_start: usize,
+        val_end: usize,
+    ) -> Result<bool, EngineError> {
+        if !passes_span_and_boundary(rule, ctx, val_start, val_end) {
+            return Ok(false);
+        }
+
+        debug_assert!(
+            rule.linear.is_anchored_match(&ctx.text[val_start..val_end]),
+            "DFA-verified span [{val_start}..{val_end}] failed LinearPattern::is_anchored_match for rule {}",
+            rule.rule_index
+        );
+
+        self.push_candidate(CandidateSpan {
+            rule_index: rule.rule_index,
+            start: val_start,
+            end: val_end,
+        })?;
+        Ok(true)
+    }
+
     pub(crate) fn push_validated_detector_span(
         &mut self,
         rule: &CompiledRuleMeta,

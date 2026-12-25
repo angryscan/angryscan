@@ -330,7 +330,7 @@ impl RegexLane {
             if end < len {
                 return Ok(());
             }
-            let _ = scratch.push_validated_detector_span(rule, ctx, end - len, end)?;
+            let _ = scratch.push_dfa_verified_detector_span(rule, ctx, end - len, end)?;
             return Ok(());
         }
 
@@ -368,7 +368,7 @@ impl RegexLane {
                     let Some(rhm) = rev_state.get_match() else {
                         break;
                     };
-                    let _ = scratch.push_validated_detector_span(
+                    let _ = scratch.push_dfa_verified_detector_span(
                         rule,
                         ctx,
                         rev_win_start + rhm.offset(),
@@ -438,7 +438,7 @@ impl RegexLane {
                     let Some(rhm) = rev_state.get_match() else {
                         break;
                     };
-                    let _ = scratch.push_validated_detector_span(
+                    let _ = scratch.push_dfa_verified_detector_span(
                         rule,
                         ctx,
                         rev_win_start + rhm.offset(),

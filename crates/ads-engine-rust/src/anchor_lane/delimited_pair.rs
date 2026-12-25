@@ -135,9 +135,14 @@ fn check_delimited_left(
                 break;
             };
             let left_start = win_start + hm.offset();
-            if check_left_boundary(&dp.left_boundary, ctx.text, left_start, ctx.is_bof)
-                && verify_left_linear(dp, scratch, &ctx.text[left_start..left_end])?
+            if ctx.text.is_char_boundary(left_start)
+                && check_left_boundary(&dp.left_boundary, ctx.text, left_start, ctx.is_bof)
             {
+                debug_assert!(
+                    dp.left_linear
+                        .is_anchored_match(&ctx.text[left_start..left_end]),
+                    "left_rev_dfa span [{left_start}..{left_end}] failed LinearPattern::is_anchored_match"
+                );
                 return Ok(true);
             }
         }

@@ -826,3 +826,102 @@ pub(crate) const NUMBER_RANGES: &[(u32, u32)] = &[
     (0x1F100, 0x1F10C),
     (0x1FBF0, 0x1FBF9),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::expr_to_hir;
+    use ads_pattern::{LinearPattern, PatternScratch};
+    use regex_automata::dfa::{Automaton, dense};
+    use regex_automata::nfa::thompson::NFA;
+    use regex_automata::{Anchored, Input, MatchKind};
+
+    fn assert_strictly_sorted_disjoint_ranges(name: &str, ranges: &[(u32, u32)]) {
+        assert!(!ranges.is_empty(), "{name} must not be empty");
+        let mut prev_end: Option<u32> = None;
+        for &(lo, hi) in ranges {
+            assert!(lo <= hi, "{name}: invalid range {lo:#X}..={hi:#X}");
+            assert!(
+                char::from_u32(lo).is_some() && char::from_u32(hi).is_some(),
+                "{name}: range endpoint not a Unicode scalar: {lo:#X}..={hi:#X}"
+            );
+            assert!(
+                !(lo <= 0xDFFF && hi >= 0xD800),
+                "{name}: surrogate overlap in {lo:#X}..={hi:#X}"
+            );
+            if let Some(pe) = prev_end {
+                assert!(
+                    lo > pe + 1,
+                    "{name}: overlapping or unmerged adjacent ranges {pe:#X} and {lo:#X}"
+                );
+            }
+            prev_end = Some(hi);
+        }
+    }
+
+    #[test]
+    fn exhaustive_unicode_0_to_10ffff_hir_dfa_matches_ads_pattern() {
+        assert_strictly_sorted_disjoint_ranges("LETTER_RANGES", LETTER_RANGES);
+        assert_strictly_sorted_disjoint_ranges("NUMBER_RANGES", NUMBER_RANGES);
+
+        let raw_patterns = [
+            r"\p{L}",
+            r"\P{L}",
+            r"\p{N}",
+            r"\P{N}",
+            r"\p{Cyrillic}",
+            r"\P{Cyrillic}",
+            r"\d",
+            r"\D",
+            r"\w",
+            r"\W",
+            r"\s",
+            r"\S",
+            r".",
+            r"(?i:[a-z])",
+            r"(?i:[^a-z])",
+        ];
+
+        let compiled: Vec<(&str, LinearPattern, dense::DFA<Vec<u32>>)> = raw_patterns
+            .into_iter()
+            .map(|raw| {
+                let pat = LinearPattern::parse(raw).expect("parse LinearPattern");
+                let hir = expr_to_hir(pat.expr());
+                let nfa = NFA::compiler()
+                    .configure(NFA::config().utf8(true))
+                    .build_from_hir(&hir)
+                    .expect("build NFA");
+                let dfa = dense::DFA::builder()
+                    .configure(dense::DFA::config().match_kind(MatchKind::All))
+                    .build_from_nfa(&nfa)
+                    .expect("build dense DFA");
+                (raw, pat, dfa)
+            })
+            .collect();
+
+        let mut ps = PatternScratch::new();
+        let mut utf8_buf = [0u8; 4];
+
+        for cp in 0u32..=0x10_FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let s = ch.encode_utf8(&mut utf8_buf);
+            let input = Input::new(s).anchored(Anchored::Yes);
+
+            for (raw, pat, dfa) in &compiled {
+                let expected = pat
+                    .is_anchored_match_with_scratch(s, &mut ps)
+                    .expect("inline scratch");
+                let actual = dfa
+                    .try_search_fwd(&input)
+                    .expect("dfa search")
+                    .is_some_and(|hm| hm.offset() == s.len());
+                assert_eq!(
+                    actual, expected,
+                    "DFA vs LinearPattern mismatch for {raw} at U+{cp:04X} ({ch:?})"
+                );
+            }
+        }
+    }
+}
