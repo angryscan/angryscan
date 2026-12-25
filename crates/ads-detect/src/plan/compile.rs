@@ -11,6 +11,7 @@ use ads_engine_rust::{
 };
 use ads_pack::{OverlayDiagnostic, Pack, PackSourceKind, ResolvedCatalog, ResolvedDetector};
 use ads_types::DetectorId;
+use ads_validate::ValidatorSpec;
 
 use crate::contracts::{
     BackendDiagnostics, BackendEngineMeta, CandidateBackend, CandidateCompileWarning,
@@ -19,7 +20,10 @@ use crate::contracts::{
     UserRuleDiagnostic, UserSignature,
 };
 use crate::error::{ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES, DetectError, ScratchBudget};
-use crate::plan_common::{ResolvedPlanInputs, build_plan_inputs, build_plan_inputs_from_catalog};
+use crate::plan_common::{
+    ResolvedPlanInputs, build_plan_inputs, build_plan_inputs_from_catalog,
+    spec_has_custom_validator,
+};
 use crate::rust_backend::compile_engine_program;
 use crate::scorer::ContextScorer;
 
@@ -68,10 +72,79 @@ fn external_backend_diagnostics(
         })
 }
 
+pub(super) fn spec_is_fast_l0_validator(spec: &ValidatorSpec) -> bool {
+    match spec {
+        ValidatorSpec::NotDegenerate
+        | ValidatorSpec::Luhn
+        | ValidatorSpec::LuhnMod10 { .. }
+        | ValidatorSpec::WeightedMod { .. }
+        | ValidatorSpec::Mod97
+        | ValidatorSpec::Iso7064Mod97 { .. }
+        | ValidatorSpec::Verhoeff
+        | ValidatorSpec::Damm
+        | ValidatorSpec::Bech32
+        | ValidatorSpec::CashAddrChecksum { .. }
+        | ValidatorSpec::Crc16Checksum { .. }
+        | ValidatorSpec::CalendarDate
+        | ValidatorSpec::BinTableLookup { .. }
+        | ValidatorSpec::FstSetMember { .. }
+        | ValidatorSpec::NumericRange { .. }
+        | ValidatorSpec::CalendarDateRange { .. }
+        | ValidatorSpec::TokenStats { .. }
+        | ValidatorSpec::SequenceQuality { .. }
+        | ValidatorSpec::SecretQuality { .. }
+        | ValidatorSpec::ShannonEntropy { .. } => true,
+        ValidatorSpec::AnyOf { validators } | ValidatorSpec::AllOf { validators } => {
+            validators.iter().all(spec_is_fast_l0_validator)
+        }
+        ValidatorSpec::Bip39Checksum { .. }
+        | ValidatorSpec::Base58Check { .. }
+        | ValidatorSpec::DerAsn1Key
+        | ValidatorSpec::PemBlock
+        | ValidatorSpec::JwtHeader
+        | ValidatorSpec::TokenSetCheck { .. }
+        | ValidatorSpec::CustomValidator { .. } => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DetectorValidationMeta {
+    pub(super) standalone_has_custom: bool,
+    pub(super) fast_prevalidate_recognizer: bool,
+    pub(super) fast_prevalidate_standalone: bool,
+}
+
+impl DetectorValidationMeta {
+    fn from_detector(det: &ads_pack::Detector, recognizer_has_custom: bool) -> Self {
+        let has_context = !det.scoring.context_weights.is_empty();
+        let fast_prevalidate_recognizer = has_context
+            && !recognizer_has_custom
+            && !det.validators.is_empty()
+            && det.validators.iter().all(spec_is_fast_l0_validator);
+
+        let standalone_validators = det
+            .external
+            .as_ref()
+            .map_or(&[][..], |e| e.standalone_validators.as_slice());
+        let standalone_has_custom = standalone_validators.iter().any(spec_has_custom_validator);
+        let fast_prevalidate_standalone = has_context
+            && !standalone_has_custom
+            && !standalone_validators.is_empty()
+            && standalone_validators.iter().all(spec_is_fast_l0_validator);
+
+        Self {
+            standalone_has_custom,
+            fast_prevalidate_recognizer,
+            fast_prevalidate_standalone,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct DetectionPlanInner {
     pub(super) plan_id: u64,
     pub(super) inputs: ResolvedPlanInputs,
+    pub(super) detector_validation_meta: Vec<DetectorValidationMeta>,
     pub(super) engine_program: EngineProgram,
     pub(super) rust_rule_to_plan: Vec<usize>,
     pub(super) external_backends: Vec<CompiledExternalBackend>,
@@ -282,12 +355,24 @@ impl DetectionPlan {
         let engine_program = compile_engine_program(&rust_rules, &user_sigs, &user_dicts)?;
         let context_scorer =
             ContextScorer::build(&inputs.detectors).map_err(DetectError::InvalidArgument)?;
+        let detector_validation_meta = inputs
+            .detectors
+            .iter()
+            .enumerate()
+            .map(|(idx, resolved)| {
+                DetectorValidationMeta::from_detector(
+                    &resolved.detector,
+                    inputs.has_custom_validator[idx],
+                )
+            })
+            .collect();
         let plan_id = NEXT_PLAN_ID.fetch_add(1, Ordering::Relaxed);
 
         Ok(Self {
             inner: Arc::new(DetectionPlanInner {
                 plan_id,
                 inputs,
+                detector_validation_meta,
                 engine_program,
                 rust_rule_to_plan,
                 external_backends,

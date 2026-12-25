@@ -247,6 +247,7 @@ impl FieldNameCache {
 #[derive(Default)]
 pub(super) struct ScratchCaches {
     pub(super) ctx_lower_buf: Vec<u8>,
+    pub(super) norm_buf: String,
     pub(super) field_cache: FieldNameCache,
 }
 
@@ -255,6 +256,7 @@ impl ScratchCaches {
     pub(super) fn byte_usage(&self) -> usize {
         self.ctx_lower_buf
             .capacity()
+            .saturating_add(self.norm_buf.capacity())
             .saturating_add(self.field_cache.byte_usage())
     }
 }
@@ -422,11 +424,17 @@ impl DetectionScratch {
         self.ext_raw_buf.clear();
         self.merged_candidates.clear();
         self.caches.ctx_lower_buf.clear();
+        self.caches.norm_buf.clear();
         let base_used = self
             .engine_scratch
             .current_used_bytes()
             .saturating_add(sum_external_scratch_bytes(&self.external_scratches));
         release_ctx_buf_if_over_budget(&mut self.caches.ctx_lower_buf, base_used, self.budget);
+        release_norm_buf_if_over_budget(
+            &mut self.caches.norm_buf,
+            base_used.saturating_add(self.caches.ctx_lower_buf.capacity()),
+            self.budget,
+        );
         self.candidates.clear();
         self.accepted_spans.clear();
         self.phase_bufs.clear();
@@ -445,10 +453,11 @@ impl DetectionScratch {
 
     pub(super) fn reset_for_record(&mut self, fields: &[RecordField<'_>]) {
         let base_used = self.reset_transient_buffers();
-        let remaining_for_field_cache = self
-            .budget
-            .max_bytes
-            .saturating_sub(base_used.saturating_add(self.caches.ctx_lower_buf.capacity()));
+        let remaining_for_field_cache = self.budget.max_bytes.saturating_sub(
+            base_used
+                .saturating_add(self.caches.ctx_lower_buf.capacity())
+                .saturating_add(self.caches.norm_buf.capacity()),
+        );
         self.caches
             .field_cache
             .prepare_for_record(fields, remaining_for_field_cache);
@@ -518,6 +527,18 @@ pub(super) fn release_ctx_buf_if_over_budget(
     }
 }
 
+pub(super) fn release_norm_buf_if_over_budget(
+    norm_buf: &mut String,
+    used_without_norm: usize,
+    budget: ScratchBudget,
+) {
+    if norm_buf.capacity() > 0
+        && used_without_norm.saturating_add(norm_buf.capacity()) > budget.max_bytes
+    {
+        *norm_buf = String::new();
+    }
+}
+
 pub(super) fn release_idle_caches_if_over_budget(
     caches: &mut ScratchCaches,
     used_without_caches: usize,
@@ -526,7 +547,16 @@ pub(super) fn release_idle_caches_if_over_budget(
     if used_without_caches.saturating_add(caches.byte_usage()) > budget.max_bytes {
         release_ctx_buf_if_over_budget(
             &mut caches.ctx_lower_buf,
-            used_without_caches.saturating_add(caches.field_cache.byte_usage()),
+            used_without_caches
+                .saturating_add(caches.norm_buf.capacity())
+                .saturating_add(caches.field_cache.byte_usage()),
+            budget,
+        );
+        release_norm_buf_if_over_budget(
+            &mut caches.norm_buf,
+            used_without_caches
+                .saturating_add(caches.ctx_lower_buf.capacity())
+                .saturating_add(caches.field_cache.byte_usage()),
             budget,
         );
         if used_without_caches.saturating_add(caches.byte_usage()) > budget.max_bytes {
