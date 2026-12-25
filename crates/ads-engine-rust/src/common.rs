@@ -69,6 +69,7 @@ pub struct EngineScratch {
     pub(crate) pattern_scratch: PatternScratch,
     pub(crate) folded_buf: Vec<u8>,
     pub(crate) borrowed_folded_bytes: usize,
+    pub(crate) token_fold_buf: Vec<u8>,
     pub(crate) aw_regions: Vec<(usize, usize, usize)>,
     pub(crate) candidates: Vec<CandidateSpan>,
     pub(crate) _not_sync: PhantomData<Cell<()>>,
@@ -98,6 +99,7 @@ impl EngineScratch {
             pattern_scratch: PatternScratch::with_max_bytes(budget_max_bytes),
             folded_buf: Vec::new(),
             borrowed_folded_bytes: 0,
+            token_fold_buf: Vec::new(),
             aw_regions: Vec::new(),
             candidates: Vec::new(),
             _not_sync: PhantomData,
@@ -142,13 +144,34 @@ impl EngineScratch {
         self.tier
     }
 
-    /// Clears transient candidate buffers while retaining allocated capacity.
+    /// Clears transient candidate buffers while retaining allocated capacity within budget.
     pub fn reset(&mut self) {
         self.candidates.clear();
         self.aw_regions.clear();
         self.folded_buf.clear();
         self.borrowed_folded_bytes = 0;
+        self.token_fold_buf.clear();
+        self.release_if_over_budget();
         self.window_peak_bytes = self.current_used_bytes();
+    }
+
+    pub(crate) fn release_if_over_budget(&mut self) {
+        let cap_limit = if self.budget_max_bytes <= 16_384 {
+            0
+        } else {
+            self.budget_max_bytes / 4
+        };
+        if self.token_fold_buf.capacity() > cap_limit
+            || self.current_used_bytes() > self.budget_max_bytes
+        {
+            self.token_fold_buf = Vec::new();
+        }
+        if self.borrowed_folded_bytes == 0
+            && (self.folded_buf.capacity() > cap_limit
+                || self.current_used_bytes() > self.budget_max_bytes)
+        {
+            self.folded_buf = Vec::new();
+        }
     }
 
     /// Returns the candidate spans produced by the last scan call.
@@ -170,6 +193,7 @@ impl EngineScratch {
             .map_or(0, |c| size_of::<hybrid::dfa::Cache>() + c.memory_usage());
         let ps_bytes = self.pattern_scratch.total_bytes();
         let folded_bytes = self.folded_buf.capacity().max(self.borrowed_folded_bytes);
+        let token_fold_bytes = self.token_fold_buf.capacity();
         let aw_bytes = self
             .aw_regions
             .len()
@@ -183,6 +207,7 @@ impl EngineScratch {
             .saturating_add(rev_bytes)
             .saturating_add(ps_bytes)
             .saturating_add(folded_bytes)
+            .saturating_add(token_fold_bytes)
             .saturating_add(aw_bytes)
             .saturating_add(cand_bytes)
     }

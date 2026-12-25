@@ -705,3 +705,88 @@ fn token_lane_unicode_spaces_allow_hyphenated_and_positional_sequences() {
         );
     }
 }
+
+#[test]
+fn token_lane_oversized_tokens_over_128b_and_more_than_64_token_rules_respect_4096_budget() {
+    use ads_engine_rust::DEFAULT_SCRATCH_MAX_BYTES;
+    use ads_pack::TokenSequenceTemplate;
+
+    // 100 Cyrillic chars = 200 UTF-8 bytes (> 128 B stack fold buffer)
+    let long_surname_upper = format!("И{}", "в".repeat(99));
+    let long_surname_lower = format!("и{}", "в".repeat(99));
+    let long_given_upper = format!("А{}", "л".repeat(99));
+    let long_given_lower = format!("а{}", "л".repeat(99));
+
+    let mut dicts = InMemoryDictionaryProvider::new();
+    dicts.insert_fst_set("long_surnames", FstSet::from_entries([&long_surname_lower]));
+    dicts.insert_fst_set("long_given", FstSet::from_entries([&long_given_lower]));
+
+    // Build > 64 token_rules (70 rules), referencing rules 68 and 69 in template.
+    let mut many_rules = vec![
+        TokenRule::Dict {
+            dict_ref: String::from("missing_dict"),
+        };
+        68
+    ];
+    many_rules.push(TokenRule::Dict {
+        dict_ref: String::from("long_surnames"),
+    }); // idx 68
+    many_rules.push(TokenRule::Dict {
+        dict_ref: String::from("long_given"),
+    }); // idx 69
+
+    let det = make_token_detector(
+        0,
+        "ru.oversized_and_64plus",
+        r"[\p{Cyrillic}]{50,120}[ ][\p{Cyrillic}]{50,120}",
+        RecognizerSpec::TokenSequence {
+            alphabet: TokenAlphabet::CyrillicTitle,
+            word_counts: vec![2],
+            min_word_len: 50,
+            max_word_len: 120,
+            token_rules: many_rules,
+            stop_dict_ref: None,
+            allow_all_caps: true,
+            allow_initials: false,
+            allow_hyphenated: false,
+            max_hyphen_parts: 1,
+            sequences: vec![TokenSequenceTemplate {
+                rules: vec![68, 69],
+                allow_initials_mask: 0,
+                comma_after_index: None,
+            }],
+        },
+    );
+
+    let rules = [RuleInput {
+        detector: &det,
+        dictionaries: &dicts,
+    }];
+    let program = EngineProgram::compile(&rules, &[]).expect("compile >64 token_rules");
+
+    let text = format!("{long_surname_upper} {long_given_upper}");
+
+    // Verify at 4096 B minimum budget and at default 4 MiB budget.
+    for budget in [ADS_SCRATCH_MIN_BYTES, DEFAULT_SCRATCH_MAX_BYTES] {
+        let mut scratch = EngineScratch::new(&program, budget).expect("scratch");
+        let spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text: &text,
+                    core_range: 0..text.len(),
+                    is_bof: true,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan oversized token");
+        assert_eq!(spans.len(), 1, "budget={budget}");
+        assert_eq!(&text[spans[0].start..spans[0].end], text, "budget={budget}");
+        assert!(scratch.peak_bytes() <= budget, "budget={budget}");
+        scratch.reset();
+        if budget == ADS_SCRATCH_MIN_BYTES {
+            assert!(scratch.current_used_bytes() < ADS_SCRATCH_MIN_BYTES / 2);
+        }
+    }
+}
