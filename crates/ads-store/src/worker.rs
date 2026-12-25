@@ -20,7 +20,7 @@ use crate::occ::{
 };
 use crate::state::{RuntimeState, StoreInner, map_pool_error, merge_plugin_fault};
 use crate::store::sanitize_uri_in_place;
-use crate::wal::{WalRecord, WalWriter};
+use crate::wal::{WalRecordRef, WalWriter};
 
 /// Estimated in-memory bytes per `Hmac256` entry inside `HashSet<Hmac256>` (32B key + table overhead).
 const RECOUNT_HMAC_ENTRY_BYTES: usize = 64;
@@ -234,17 +234,21 @@ impl StoreWorkerWriter {
             (filtered, seen_ids.into_iter().collect())
         } else {
             let mut filtered = Vec::with_capacity(staged.len());
-            let mut ids = Vec::with_capacity(staged.len());
+            let mut ids: Vec<(u64, u64)> = Vec::new();
             for (rec, seen_gen) in staged {
-                ids.push((rec.object_id, seen_gen));
+                if ids.last().map(|pair| pair.0) != Some(rec.object_id) {
+                    ids.push((rec.object_id, seen_gen));
+                }
                 filtered.push(rec);
             }
-            ids.sort_unstable_by_key(|&(id, _)| id);
-            ids.dedup_by_key(|pair| pair.0);
+            if ids.len() > 1 {
+                ids.sort_unstable_by_key(|&(id, _)| id);
+                ids.dedup_by_key(|pair| pair.0);
+            }
             (filtered, ids)
         };
 
-        if let Some((frame_ref, _)) = self.segment.write_frame(&filtered)? {
+        if let Some(frame_ref) = self.segment.write_frame_ref_only(&filtered)? {
             let mut runtime = self
                 .inner
                 .runtime
@@ -261,46 +265,59 @@ impl StoreWorkerWriter {
     }
 
     fn commit_batch_locked(
-        &self,
         runtime: &mut RuntimeState,
-        wal: &mut WalWriter,
+        wal_mutex: &Mutex<WalWriter>,
         object_summaries: Vec<ObjectScanSummary>,
         mut snap_refs_by_idx: HashMap<usize, Vec<OccFrameRef>>,
         plugin_faults: Vec<PluginFaultSummary>,
     ) -> Result<Option<Arc<IndexSnapshot>>, SinkError> {
-        runtime.validate_commit_batch(&object_summaries)?;
-        let mut should_publish = false;
-        for (idx, summary) in object_summaries.into_iter().enumerate() {
-            let staged_refs = snap_refs_by_idx.remove(&idx).unwrap_or_else(|| {
-                runtime
-                    .staged_occ_refs
-                    .get(&summary.object_id)
-                    .cloned()
-                    .unwrap_or_default()
-            });
-            wal.append(&WalRecord::ObjectCheckpoint {
-                summary: summary.clone(),
-                occ_refs: staged_refs.clone(),
-            })?;
-            let wal_offset = wal.last_frame_offset();
-            should_publish |= runtime.commit_object_with_refs(summary, staged_refs, wal_offset)?;
-        }
-        for fault in plugin_faults {
-            wal.append(&WalRecord::PluginFault {
-                fault: fault.clone(),
-            })?;
-            merge_plugin_fault(&mut runtime.plugin_faults, &fault);
-        }
-        let prev = if should_publish {
-            runtime.live_index.as_mut().map(|builder| {
-                self.inner
-                    .live_index
-                    .swap(Arc::new(builder.build_snapshot()))
-            })
+        let should_publish = {
+            let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.validate_commit_batch(&object_summaries)?;
+            let mut publish = false;
+            for (idx, summary) in object_summaries.into_iter().enumerate() {
+                let recounted_refs = snap_refs_by_idx.remove(&idx);
+                let occ_refs_slice: &[OccFrameRef] = match recounted_refs.as_deref() {
+                    Some(refs) => refs,
+                    None => runtime
+                        .staged_occ_refs
+                        .get(&summary.object_id)
+                        .map_or(&[], Vec::as_slice),
+                };
+                wal.append_ref(&WalRecordRef::ObjectCheckpoint {
+                    summary: &summary,
+                    occ_refs: occ_refs_slice,
+                })?;
+                let wal_offset = wal.last_frame_offset();
+                let staged_refs = match recounted_refs {
+                    Some(refs) => {
+                        runtime.staged_occ_refs.remove(&summary.object_id);
+                        refs
+                    }
+                    None => runtime
+                        .staged_occ_refs
+                        .remove(&summary.object_id)
+                        .unwrap_or_default(),
+                };
+                publish |=
+                    runtime.commit_object_with_refs_validated(summary, staged_refs, wal_offset)?;
+            }
+            for fault in plugin_faults {
+                wal.append_ref(&WalRecordRef::PluginFault { fault: &fault })?;
+                merge_plugin_fault(&mut runtime.plugin_faults, &fault);
+            }
+            publish
+        };
+        // `wal` lock is already released before `build_snapshot()`.
+        let snapshot_to_publish = if should_publish {
+            runtime
+                .live_index
+                .as_mut()
+                .map(|builder| Arc::new(builder.build_snapshot()))
         } else {
             None
         };
-        Ok(prev)
+        Ok(snapshot_to_publish)
     }
 
     fn commit_summaries_and_faults(
@@ -312,7 +329,7 @@ impl StoreWorkerWriter {
             sanitize_uri_in_place(&mut summary.uri);
         }
 
-        let prev_snapshot = 'retry: {
+        let snapshot_to_publish = 'retry: {
             let mut attempts = 0usize;
             loop {
                 // Phase 1: Snapshot resumed summaries that need cross-epoch exact distinct recount.
@@ -341,10 +358,9 @@ impl StoreWorkerWriter {
                     if resumed.is_empty() {
                         // Fast path: no cross-epoch recount needed; validate all summaries
                         // cumulatively and commit atomically under one critical section.
-                        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-                        break 'retry self.commit_batch_locked(
+                        break 'retry Self::commit_batch_locked(
                             &mut runtime,
-                            &mut wal,
+                            wal_mutex,
                             object_summaries,
                             HashMap::new(),
                             plugin_faults,
@@ -410,10 +426,9 @@ impl StoreWorkerWriter {
                     snap_refs_by_idx.insert(idx, snap_refs);
                 }
 
-                let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-                break 'retry self.commit_batch_locked(
+                break 'retry Self::commit_batch_locked(
                     &mut runtime,
-                    &mut wal,
+                    wal_mutex,
                     object_summaries,
                     snap_refs_by_idx,
                     plugin_faults,
@@ -421,7 +436,9 @@ impl StoreWorkerWriter {
             }
         };
 
-        drop(prev_snapshot);
+        if let Some(snap) = snapshot_to_publish {
+            self.inner.install_snapshot_monotonic(snap);
+        }
         Ok(())
     }
 

@@ -196,12 +196,47 @@ impl LiveIndexBuilder {
         Ok(())
     }
 
-    /// Validates that `summary` can be pushed without exceeding dictionary or segment limits.
+    /// Validates that `summary` can be pushed without exceeding dictionary or segment limits,
+    /// without allocating any temporary `HashSet`s.
     pub(crate) fn validate_push_object(
         &self,
         summary: &ObjectScanSummary,
     ) -> Result<(), SinkError> {
-        self.validate_push_batch(std::iter::once(summary))
+        if !summary.status.is_indexed() {
+            return Ok(());
+        }
+        if let Some(fmt) = summary.format.as_deref() {
+            self.format_dict.ensure_can_intern(fmt)?;
+        }
+        if let Some(src) = summary.source_id.as_deref() {
+            self.source_dict.ensure_can_intern(src)?;
+        }
+        let cur_len = self.tail.len();
+        if cur_len >= SEGMENT_CAPACITY {
+            return Err(SinkError::Io(String::from(
+                "SegmentBuilder is already full",
+            )));
+        }
+        self.tail
+            .uri_bytes_len()
+            .checked_add(summary.uri.len())
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or_else(|| SinkError::Io(String::from("segment uri_bytes exceeded u32::MAX")))?;
+        self.tail
+            .detector_ids_len()
+            .checked_add(summary.detector_ids.len())
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or_else(|| SinkError::Io(String::from("segment detector_ids exceeded u32::MAX")))?;
+        if cur_len + 1 >= SEGMENT_CAPACITY {
+            let frozen_count = self
+                .frozen_segments
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| SinkError::Io(String::from("segment count exceeds u32")))?;
+            u32::try_from(frozen_count)
+                .map_err(|_| SinkError::Io(String::from("segment count exceeds u32")))?;
+        }
+        Ok(())
     }
 
     /// Cumulatively validates that all newly indexed summaries in a batch can be pushed
@@ -286,7 +321,14 @@ impl LiveIndexBuilder {
     /// a `65 536`-row segment just froze or because [`LIVE_PUBLISH_INTERVAL`] elapsed).
     pub(crate) fn push_object(&mut self, summary: &ObjectScanSummary) -> Result<bool, SinkError> {
         self.validate_push_object(summary)?;
+        self.push_object_validated(summary)
+    }
 
+    /// Records a [`ObjectScanSummary`] whose batch has already passed cumulative pre-validation.
+    pub(crate) fn push_object_validated(
+        &mut self,
+        summary: &ObjectScanSummary,
+    ) -> Result<bool, SinkError> {
         let dir_id = self.dir_registry.record_object(
             &summary.uri,
             summary.status,
@@ -327,6 +369,11 @@ impl LiveIndexBuilder {
     #[must_use]
     pub(crate) const fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    #[must_use]
+    pub(crate) const fn current_generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn build_snapshot(&mut self) -> IndexSnapshot {

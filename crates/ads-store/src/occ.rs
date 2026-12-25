@@ -133,26 +133,20 @@ impl OccSegmentWriter {
         Ok(self.file.as_mut().expect("file initialized above"))
     }
 
-    /// Serializes and compresses `findings` into a single `zstd` frame and appends it to disk.
-    ///
-    /// Returns `Ok(None)` if `findings` is empty; otherwise returns the resulting [`OccFrameRef`]
-    /// and the distinct `object_id`s contained in the frame.
-    pub fn write_frame(
+    /// Serializes and compresses `findings` into a single `zstd` frame and appends it to disk
+    /// without allocating a deduplicated `object_ids` vector.
+    pub(crate) fn write_frame_ref_only(
         &mut self,
         findings: &[FindingRecord],
-    ) -> Result<Option<(OccFrameRef, Vec<u64>)>, SinkError> {
+    ) -> Result<Option<OccFrameRef>, SinkError> {
         if findings.is_empty() {
             return Ok(None);
         }
 
         self.raw_scratch.clear();
-        let mut object_ids = Vec::with_capacity(findings.len());
         for record in findings {
             encode_record_framed(&mut self.raw_scratch, record)?;
-            object_ids.push(record.object_id);
         }
-        object_ids.sort_unstable();
-        object_ids.dedup();
 
         let compressed = self
             .compressor
@@ -176,12 +170,31 @@ impl OccSegmentWriter {
             .checked_add(u64::from(compressed_len))
             .ok_or_else(|| SinkError::Io(String::from("occ segment offset overflow")))?;
 
-        let frame_ref = OccFrameRef {
+        Ok(Some(OccFrameRef {
             epoch: self.epoch,
             worker_id: self.worker_id,
             offset,
             compressed_len,
+        }))
+    }
+
+    /// Serializes and compresses `findings` into a single `zstd` frame and appends it to disk.
+    ///
+    /// Returns `Ok(None)` if `findings` is empty; otherwise returns the resulting [`OccFrameRef`]
+    /// and the distinct `object_id`s contained in the frame.
+    pub fn write_frame(
+        &mut self,
+        findings: &[FindingRecord],
+    ) -> Result<Option<(OccFrameRef, Vec<u64>)>, SinkError> {
+        let Some(frame_ref) = self.write_frame_ref_only(findings)? else {
+            return Ok(None);
         };
+        let mut object_ids = Vec::with_capacity(findings.len());
+        for record in findings {
+            object_ids.push(record.object_id);
+        }
+        object_ids.sort_unstable();
+        object_ids.dedup();
         Ok(Some((frame_ref, object_ids)))
     }
 

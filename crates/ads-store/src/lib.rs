@@ -39,7 +39,7 @@ pub use occ::{
 };
 pub use store::{ScanStore, StoreWorkerWriter};
 pub use wal::{
-    MAX_WAL_FRAME_BYTES, RemediationEvent, WAL_MAGIC, WalReader, WalRecord, WalReplay,
-    WalStreamSummary, WalWriter, read_wal_record_at, replay_wal_and_truncate, replay_wal_readonly,
-    stream_wal_readonly,
+    MAX_WAL_FRAME_BYTES, RemediationEvent, WAL_MAGIC, WalReader, WalRecord, WalRecordRef,
+    WalReplay, WalStreamSummary, WalWriter, read_wal_record_at, replay_wal_and_truncate,
+    replay_wal_readonly, stream_wal_readonly,
 };

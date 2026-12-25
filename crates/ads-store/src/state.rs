@@ -313,9 +313,21 @@ impl RuntimeState {
         &self,
         summaries: &[ObjectScanSummary],
     ) -> Result<(), SinkError> {
+        if summaries.is_empty() {
+            return Ok(());
+        }
         let Some(builder) = self.live_index.as_ref() else {
             return Ok(());
         };
+        if summaries.len() == 1 {
+            let summary = &summaries[0];
+            if !summary.status.is_indexed()
+                || self.completed_objects.contains_key(&summary.object_id)
+            {
+                return Ok(());
+            }
+            return builder.validate_push_object(summary);
+        }
         let mut seen_ids = std::collections::HashSet::with_capacity(summaries.len());
         let new_indexed = summaries.iter().filter(|summary| {
             summary.status.is_indexed()
@@ -325,11 +337,31 @@ impl RuntimeState {
         builder.validate_push_batch(new_indexed)
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_object_with_refs(
         &mut self,
         summary: ObjectScanSummary,
         occ_refs: Vec<OccFrameRef>,
         wal_offset: u64,
+    ) -> Result<bool, SinkError> {
+        self.commit_object_inner(summary, occ_refs, wal_offset, false)
+    }
+
+    pub(crate) fn commit_object_with_refs_validated(
+        &mut self,
+        summary: ObjectScanSummary,
+        occ_refs: Vec<OccFrameRef>,
+        wal_offset: u64,
+    ) -> Result<bool, SinkError> {
+        self.commit_object_inner(summary, occ_refs, wal_offset, true)
+    }
+
+    fn commit_object_inner(
+        &mut self,
+        summary: ObjectScanSummary,
+        occ_refs: Vec<OccFrameRef>,
+        wal_offset: u64,
+        already_validated: bool,
     ) -> Result<bool, SinkError> {
         self.staged_occ_refs.remove(&summary.object_id);
         self.committed_giant.remove(&summary.uri);
@@ -342,6 +374,9 @@ impl RuntimeState {
             let is_new_object = !self.completed_objects.contains_key(&summary.object_id);
             let should_publish = is_new_object
                 && match self.live_index.as_mut() {
+                    Some(builder) if already_validated => {
+                        builder.push_object_validated(&summary)?
+                    }
                     Some(builder) => builder.push_object(&summary)?,
                     None => false,
                 };
@@ -361,10 +396,10 @@ impl RuntimeState {
         } else if !self.completed_objects.contains_key(&summary.object_id) {
             self.completed_uri_to_id.remove(&summary.uri);
             self.clean_counts.add(summary.total_bytes);
-            if let Some(builder) = self.live_index.as_mut() {
-                builder.push_object(&summary)
-            } else {
-                Ok(false)
+            match self.live_index.as_mut() {
+                Some(builder) if already_validated => builder.push_object_validated(&summary),
+                Some(builder) => builder.push_object(&summary),
+                None => Ok(false),
             }
         } else {
             Ok(false)
@@ -649,6 +684,7 @@ pub(crate) struct StoreInner {
     pub(crate) runtime: Mutex<RuntimeState>,
     pub(crate) wal: Option<Mutex<WalWriter>>,
     pub(crate) scan_lock: Mutex<Option<ScanLockGuard>>,
+    pub(crate) publish_lock: Mutex<()>,
     pub(crate) index_io_lock: Mutex<()>,
     pub(crate) active_distinct_buffers: Mutex<Vec<Arc<Mutex<WorkerDistinctState>>>>,
     pub(crate) blocking_acquire_waiters: AtomicUsize,
@@ -771,8 +807,23 @@ impl StoreInner {
         Ok(())
     }
 
-    pub(crate) fn publish_live_snapshot(&self, force: bool) {
+    pub(crate) fn install_snapshot_monotonic(&self, snap: Arc<IndexSnapshot>) {
         let prev = {
+            let _pub_guard = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.live_index.load().generation < snap.generation {
+                Some(self.live_index.swap(snap))
+            } else {
+                None
+            }
+        };
+        drop(prev);
+    }
+
+    pub(crate) fn publish_live_snapshot(&self, force: bool) {
+        let maybe_snap = {
             let mut runtime = self
                 .runtime
                 .lock()
@@ -780,13 +831,14 @@ impl StoreInner {
             if let Some(builder) = runtime.live_index.as_mut()
                 && (force || builder.is_dirty())
             {
-                let snap = Arc::new(builder.build_snapshot());
-                Some(self.live_index.swap(snap))
+                Some(Arc::new(builder.build_snapshot()))
             } else {
                 None
             }
         };
-        drop(prev);
+        if let Some(snap) = maybe_snap {
+            self.install_snapshot_monotonic(snap);
+        }
     }
 
     pub(crate) fn publish_and_persist_index(&self) -> Result<(), SinkError> {
@@ -810,29 +862,36 @@ impl StoreInner {
 
         let (
             snap,
+            newly_built,
             wal_valid_len,
             last_frame_offset,
             last_frame_crc32c,
             object_wal_offsets,
             persisted_summary,
-            prev,
         ) = {
             let mut runtime = self
                 .runtime
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let wal = wal_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let wal_valid_len = wal.valid_len();
-            let last_frame_offset = wal.last_frame_offset();
-            let last_frame_crc32c = wal.last_frame_crc32c();
+            let (wal_valid_len, last_frame_offset, last_frame_crc32c) = {
+                let wal = wal_mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    wal.valid_len(),
+                    wal.last_frame_offset(),
+                    wal.last_frame_crc32c(),
+                )
+            };
 
-            let (snap, prev) = if let Some(builder) = runtime.live_index.as_mut() {
-                if builder.is_dirty() || self.live_index.load().generation == 0 {
+            let (snap, newly_built) = if let Some(builder) = runtime.live_index.as_mut() {
+                let published_gen = self.live_index.load().generation;
+                if builder.is_dirty()
+                    || builder.current_generation() == 0
+                    || published_gen < builder.current_generation()
+                {
                     let s = Arc::new(builder.build_snapshot());
-                    let old = self.live_index.swap(Arc::clone(&s));
-                    (s, Some(old))
+                    (Arc::clone(&s), Some(s))
                 } else {
                     (self.live_index.load_full(), None)
                 }
@@ -865,15 +924,17 @@ impl StoreInner {
             let object_wal_offsets = runtime.object_wal_offsets.clone();
             (
                 snap,
+                newly_built,
                 wal_valid_len,
                 last_frame_offset,
                 last_frame_crc32c,
                 object_wal_offsets,
                 persisted_summary,
-                prev,
             )
         };
-        drop(prev);
+        if let Some(new_snap) = newly_built {
+            self.install_snapshot_monotonic(new_snap);
+        }
 
         save_index_to_dir(
             &self.index_dir,

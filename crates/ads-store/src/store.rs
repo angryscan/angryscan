@@ -43,9 +43,9 @@ use crate::state::{
     build_scan_summary_from_runtime, collect_object_counts, merge_plugin_fault,
 };
 use crate::wal::{
-    RemediationEvent, WalRecord, WalWriter, for_each_deduped_object_checkpoint_in_wal,
-    replay_wal_readonly, stream_wal_and_truncate, stream_wal_readonly, stream_wal_until,
-    verify_wal_tail_at,
+    RemediationEvent, WalRecord, WalRecordRef, WalWriter,
+    for_each_deduped_object_checkpoint_in_wal, replay_wal_readonly, stream_wal_and_truncate,
+    stream_wal_readonly, stream_wal_until, verify_wal_tail_at,
 };
 
 pub use crate::worker::StoreWorkerWriter;
@@ -292,6 +292,26 @@ fn acquire_and_validate_resume_lock(
     Ok((scan_lock, meta, new_epoch, resumed_state))
 }
 
+fn load_or_rebuild_resume_index(
+    index_dir: &Path,
+    wal_valid_len: u64,
+    expected_rows: usize,
+    wal_records: &[WalRecord],
+    detector_manifest: &[crate::meta::DetectorManifestEntry],
+) -> Result<(IndexSnapshot, LiveIndexBuilder, bool), SinkError> {
+    match try_load_index_from_dir(index_dir, wal_valid_len) {
+        Some(snap) if snap.total_rows as usize == expected_rows => {
+            let b = LiveIndexBuilder::from_snapshot(&snap, detector_manifest)?;
+            Ok((snap, b, true))
+        }
+        _ => {
+            let mut b = LiveIndexBuilder::rebuild_from_wal_records(wal_records, detector_manifest)?;
+            let snap = b.build_snapshot();
+            Ok((snap, b, false))
+        }
+    }
+}
+
 impl ScanStore {
     /// Creates a new scan store under `<root_dir>/scans/<scan_ulid>/` at `epoch = 0`.
     pub fn create(
@@ -411,6 +431,7 @@ impl ScanStore {
                 runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
                 scan_lock: Mutex::new(Some(scan_lock)),
+                publish_lock: Mutex::new(()),
                 index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
@@ -516,6 +537,7 @@ impl ScanStore {
                 runtime: Mutex::new(runtime),
                 wal: None,
                 scan_lock: Mutex::new(None),
+                publish_lock: Mutex::new(()),
                 index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
@@ -566,21 +588,13 @@ impl ScanStore {
         let decoder_dict = build_decoder_dictionary();
         let occ_reader = OccSegmentReader::with_dictionary(&occ_dir, decoder_dict);
 
-        let preloaded = try_load_index_from_dir(&index_dir, stream_summary.valid_len);
-        let (live_index_snap, builder, loaded_index_from_disk) = match preloaded {
-            Some(snap) if snap.total_rows as usize == runtime.row_id_to_object_id.len() => {
-                let b = LiveIndexBuilder::from_snapshot(&snap, &meta.detector_manifest)?;
-                (snap, b, true)
-            }
-            _ => {
-                let mut b = LiveIndexBuilder::rebuild_from_wal_records(
-                    &wal_records,
-                    &meta.detector_manifest,
-                )?;
-                let snap = b.build_snapshot();
-                (snap, b, false)
-            }
-        };
+        let (live_index_snap, builder, loaded_index_from_disk) = load_or_rebuild_resume_index(
+            &index_dir,
+            stream_summary.valid_len,
+            runtime.row_id_to_object_id.len(),
+            &wal_records,
+            &meta.detector_manifest,
+        )?;
         runtime.live_index = Some(builder);
 
         reconcile_distinct_and_runs_on_resume(
@@ -643,6 +657,7 @@ impl ScanStore {
                 runtime: Mutex::new(runtime),
                 wal: Some(Mutex::new(wal)),
                 scan_lock: Mutex::new(Some(scan_lock)),
+                publish_lock: Mutex::new(()),
                 index_io_lock: Mutex::new(()),
                 active_distinct_buffers: Mutex::new(Vec::new()),
                 blocking_acquire_waiters: AtomicUsize::new(0),
@@ -713,13 +728,6 @@ impl ScanStore {
         sanitize_uri_in_place(&mut source_uri);
         let event = RemediationEvent {
             object_id,
-            source_uri: source_uri.clone(),
-            new_fingerprint: new_fingerprint.clone(),
-            replaced_count,
-            timestamp_ns,
-        };
-        let wal_record = WalRecord::RemediationEvent {
-            object_id,
             source_uri,
             new_fingerprint,
             replaced_count,
@@ -732,7 +740,13 @@ impl ScanStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        wal.append(&wal_record)?;
+        wal.append_ref(&WalRecordRef::RemediationEvent {
+            object_id: event.object_id,
+            source_uri: &event.source_uri,
+            new_fingerprint: &event.new_fingerprint,
+            replaced_count: event.replaced_count,
+            timestamp_ns: event.timestamp_ns,
+        })?;
         wal.sync()?;
         runtime.remediation_events.push(event);
         Ok(())
@@ -784,10 +798,10 @@ impl ScanStore {
                     stream_summary.last_frame_offset,
                     stream_summary.last_frame_crc32c,
                 )?;
-                wal.append(&WalRecord::RemediationEvent {
+                wal.append_ref(&WalRecordRef::RemediationEvent {
                     object_id: event.object_id,
-                    source_uri: event.source_uri,
-                    new_fingerprint: event.new_fingerprint,
+                    source_uri: &event.source_uri,
+                    new_fingerprint: &event.new_fingerprint,
                     replaced_count: event.replaced_count,
                     timestamp_ns: event.timestamp_ns,
                 })?;
@@ -1482,9 +1496,7 @@ impl ResultSink for ScanStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        wal.append(&WalRecord::PluginFault {
-            fault: fault.clone(),
-        })?;
+        wal.append_ref(&WalRecordRef::PluginFault { fault: &fault })?;
         merge_plugin_fault(&mut runtime.plugin_faults, &fault);
         Ok(())
     }
@@ -1617,9 +1629,9 @@ impl ResultSink for ScanStore {
             .cloned()
             .unwrap_or_default();
         let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        wal.append(&WalRecord::GiantFileCheckpoint {
-            checkpoint: checkpoint.clone(),
-            occ_refs: occ_refs.clone(),
+        wal.append_ref(&WalRecordRef::GiantFileCheckpoint {
+            checkpoint: &checkpoint,
+            occ_refs: &occ_refs,
         })?;
         wal.sync()?;
         let wal_offset = wal.last_frame_offset();
@@ -1652,17 +1664,17 @@ impl ResultSink for ScanStore {
             .cloned()
             .unwrap_or_default();
         let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        wal.append(&WalRecord::SourceCheckpoint {
+        wal.append_ref(&WalRecordRef::SourceCheckpoint {
             object_id: checkpoint.object_id,
-            source_uri: checkpoint.source_uri.clone(),
+            source_uri: &checkpoint.source_uri,
             epoch: checkpoint.epoch,
-            cursor: checkpoint.cursor.clone(),
+            cursor: &checkpoint.cursor,
             scanned_bytes: checkpoint.scanned_bytes,
             row_count: checkpoint.row_count,
             occurrence_count: checkpoint.occurrence_count,
-            detector_ids: checkpoint.detector_ids.clone(),
+            detector_ids: &checkpoint.detector_ids,
             max_severity: checkpoint.max_severity,
-            occ_refs: occ_refs.clone(),
+            occ_refs: &occ_refs,
         })?;
         wal.sync()?;
         runtime.next_object_id = runtime
@@ -1976,5 +1988,32 @@ mod tests {
             .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].value_hmac, Hmac256([0x30; 32]));
+    }
+
+    #[test]
+    fn install_snapshot_monotonic_rejects_stale_generation() {
+        let dir = TempDir::new().unwrap();
+        let store = make_unit_test_store(dir.path(), "01JTESTMONOSNAP0000000001");
+
+        let mut newer = IndexSnapshot::empty();
+        newer.generation = 5;
+        newer.total_rows = 10;
+        store.inner.install_snapshot_monotonic(Arc::new(newer));
+        assert_eq!(store.live_index_snapshot().generation, 5);
+        assert_eq!(store.live_index_snapshot().total_rows, 10);
+
+        let mut stale = IndexSnapshot::empty();
+        stale.generation = 3;
+        stale.total_rows = 2;
+        store.inner.install_snapshot_monotonic(Arc::new(stale));
+        assert_eq!(store.live_index_snapshot().generation, 5);
+        assert_eq!(store.live_index_snapshot().total_rows, 10);
+
+        let mut next = IndexSnapshot::empty();
+        next.generation = 6;
+        next.total_rows = 12;
+        store.inner.install_snapshot_monotonic(Arc::new(next));
+        assert_eq!(store.live_index_snapshot().generation, 6);
+        assert_eq!(store.live_index_snapshot().total_rows, 12);
     }
 }

@@ -127,6 +127,166 @@ pub enum WalRecord {
     },
 }
 
+/// Borrowing view of [`WalRecord`] that serializes to identical CBOR bytes without cloning
+/// `ObjectScanSummary`, `OccFrameRef` vectors, or strings on WAL append.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub enum WalRecordRef<'a> {
+    /// Terminal checkpoint for a scanned/skipped/errored object and its `occ` frame references.
+    ObjectCheckpoint {
+        /// Terminal object summary.
+        summary: &'a ObjectScanSummary,
+        /// References to all `occ` frames holding findings for this object.
+        occ_refs: &'a [OccFrameRef],
+    },
+    /// Intermediate checkpoint for a giant file up to `watermark_byte`.
+    GiantFileCheckpoint {
+        /// Giant-file checkpoint metadata.
+        checkpoint: &'a GiantFileCheckpoint,
+        /// Cumulative `occ` frame references accumulated for stripes `< watermark_byte`.
+        occ_refs: &'a [OccFrameRef],
+    },
+    /// Snapshot of discovery counters.
+    DiscoveryCheckpoint {
+        /// Discovery statistics snapshot.
+        stats: &'a DiscoveryStats,
+    },
+    /// Plugin fault diagnostic emitted during the scan.
+    PluginFault {
+        /// Plugin fault summary.
+        fault: &'a PluginFaultSummary,
+    },
+    /// Scan lifecycle state transition.
+    StateTransition {
+        /// Target lifecycle state.
+        state: ScanLifecycleState,
+        /// Transition timestamp in nanoseconds since Unix epoch.
+        timestamp_ns: u64,
+    },
+    /// Remediation/masking event recorded after scan.
+    RemediationEvent {
+        /// Runtime `object_id` of the remediated object.
+        object_id: u64,
+        /// Canonical URI of the remediated object.
+        source_uri: &'a str,
+        /// Updated source fingerprint observed after remediation.
+        new_fingerprint: &'a SourceFingerprint,
+        /// Number of replaced occurrences.
+        replaced_count: u64,
+        /// Event timestamp in nanoseconds since Unix epoch.
+        timestamp_ns: u64,
+    },
+    /// Staged object findings discarded prior to commit (e.g. mid-stream tier escalation).
+    ObjectDiscarded {
+        /// Runtime `object_id` whose staged data was discarded.
+        object_id: u64,
+        /// New discard generation for `object_id`.
+        generation: u64,
+    },
+    /// Data-source cursor checkpoint persisted for crash-safe connector or stream resume.
+    SourceCheckpoint {
+        /// Dense runtime identifier of the source object or stream.
+        object_id: u64,
+        /// Canonical URI of the source or stream.
+        source_uri: &'a str,
+        /// Store epoch in which this checkpoint was recorded.
+        epoch: u32,
+        /// Opaque UTF-8 resume cursor supplied by the data source or connector.
+        cursor: &'a str,
+        /// Cumulative scanned bytes recorded up to `cursor`.
+        scanned_bytes: u64,
+        /// Cumulative rows processed up to `cursor`.
+        row_count: u64,
+        /// Cumulative findings count recorded up to `cursor`.
+        occurrence_count: u64,
+        /// Distinct detector identifiers observed up to `cursor`.
+        detector_ids: &'a [DetectorId],
+        /// Highest finding severity observed up to `cursor`.
+        max_severity: Option<Severity>,
+        /// Cumulative `occ` frame references accumulated up to `cursor`.
+        occ_refs: &'a [OccFrameRef],
+    },
+    /// Incremental engine-level telemetry counters (e.g. `HybridDfa` `GaveUp` fallbacks).
+    EngineMetrics {
+        /// Incremental count of pure-Rust `HybridDfa` `GaveUp` fallbacks observed.
+        hybrid_gave_up_delta: u64,
+    },
+}
+
+impl<'a> From<&'a WalRecord> for WalRecordRef<'a> {
+    fn from(record: &'a WalRecord) -> Self {
+        match record {
+            WalRecord::ObjectCheckpoint { summary, occ_refs } => Self::ObjectCheckpoint {
+                summary,
+                occ_refs: occ_refs.as_slice(),
+            },
+            WalRecord::GiantFileCheckpoint {
+                checkpoint,
+                occ_refs,
+            } => Self::GiantFileCheckpoint {
+                checkpoint,
+                occ_refs: occ_refs.as_slice(),
+            },
+            WalRecord::DiscoveryCheckpoint { stats } => Self::DiscoveryCheckpoint { stats },
+            WalRecord::PluginFault { fault } => Self::PluginFault { fault },
+            WalRecord::StateTransition {
+                state,
+                timestamp_ns,
+            } => Self::StateTransition {
+                state: *state,
+                timestamp_ns: *timestamp_ns,
+            },
+            WalRecord::RemediationEvent {
+                object_id,
+                source_uri,
+                new_fingerprint,
+                replaced_count,
+                timestamp_ns,
+            } => Self::RemediationEvent {
+                object_id: *object_id,
+                source_uri: source_uri.as_str(),
+                new_fingerprint,
+                replaced_count: *replaced_count,
+                timestamp_ns: *timestamp_ns,
+            },
+            WalRecord::ObjectDiscarded {
+                object_id,
+                generation,
+            } => Self::ObjectDiscarded {
+                object_id: *object_id,
+                generation: *generation,
+            },
+            WalRecord::SourceCheckpoint {
+                object_id,
+                source_uri,
+                epoch,
+                cursor,
+                scanned_bytes,
+                row_count,
+                occurrence_count,
+                detector_ids,
+                max_severity,
+                occ_refs,
+            } => Self::SourceCheckpoint {
+                object_id: *object_id,
+                source_uri: source_uri.as_str(),
+                epoch: *epoch,
+                cursor: cursor.as_str(),
+                scanned_bytes: *scanned_bytes,
+                row_count: *row_count,
+                occurrence_count: *occurrence_count,
+                detector_ids: detector_ids.as_slice(),
+                max_severity: *max_severity,
+                occ_refs: occ_refs.as_slice(),
+            },
+            WalRecord::EngineMetrics {
+                hybrid_gave_up_delta,
+            } => Self::EngineMetrics {
+                hybrid_gave_up_delta: *hybrid_gave_up_delta,
+            },
+        }
+    }
+}
+
 /// Result of replaying `ledger/wal.seg`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalReplay {
@@ -263,6 +423,15 @@ impl WalWriter {
 
     /// Appends a single framed record `[payload_len: u32 LE][crc32c: u32 LE][payload_bytes]`.
     pub fn append(&mut self, record: &WalRecord) -> Result<(), SinkError> {
+        self.append_serializable(record)
+    }
+
+    /// Appends a borrowed [`WalRecordRef`] without cloning owned payloads.
+    pub fn append_ref(&mut self, record: &WalRecordRef<'_>) -> Result<(), SinkError> {
+        self.append_serializable(record)
+    }
+
+    fn append_serializable<T: Serialize>(&mut self, record: &T) -> Result<(), SinkError> {
         self.frame_buf.clear();
         self.frame_buf.extend_from_slice(&[0u8; 8]);
         ciborium::into_writer(record, &mut self.frame_buf)
@@ -1047,5 +1216,105 @@ mod tests {
                 occ_refs: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn wal_record_ref_encodes_byte_for_byte_identically_across_all_variants() {
+        use ads_sink::ObjectStatus;
+
+        let occ_ref = OccFrameRef {
+            epoch: 1,
+            worker_id: 2,
+            offset: 128,
+            compressed_len: 512,
+        };
+        let mut summary = ObjectScanSummary::new(7, "file:///doc.txt", ObjectStatus::Affected);
+        summary.total_bytes = 1024;
+        summary.scanned_bytes = 1024;
+        summary.detector_ids = vec![DetectorId(0)];
+        summary.max_severity = Some(Severity::High);
+
+        let variants = vec![
+            WalRecord::ObjectCheckpoint {
+                summary,
+                occ_refs: vec![occ_ref],
+            },
+            WalRecord::GiantFileCheckpoint {
+                checkpoint: GiantFileCheckpoint {
+                    object_id: 9,
+                    source_uri: String::from("file:///giant.bin"),
+                    source_fingerprint: None,
+                    watermark_byte: 4096,
+                    total_bytes: 8192,
+                    findings_count: 3,
+                    epoch: 1,
+                },
+                occ_refs: vec![occ_ref],
+            },
+            WalRecord::DiscoveryCheckpoint {
+                stats: DiscoveryStats::default(),
+            },
+            WalRecord::PluginFault {
+                fault: PluginFaultSummary {
+                    plugin_id: String::from("test.plugin"),
+                    fault_count: 2,
+                    disabled_faulted: false,
+                    last_error: Some(String::from("timeout")),
+                },
+            },
+            WalRecord::StateTransition {
+                state: ScanLifecycleState::Paused { epoch: 1 },
+                timestamp_ns: 99,
+            },
+            WalRecord::RemediationEvent {
+                object_id: 7,
+                source_uri: String::from("file:///doc.txt"),
+                new_fingerprint: SourceFingerprint {
+                    size_bytes: 1020,
+                    mtime_ns: Some(123),
+                    etag_or_inode: None,
+                    content_sha256: None,
+                },
+                replaced_count: 1,
+                timestamp_ns: 100,
+            },
+            WalRecord::ObjectDiscarded {
+                object_id: 11,
+                generation: 2,
+            },
+            WalRecord::SourceCheckpoint {
+                object_id: 12,
+                source_uri: String::from("pg://db/t"),
+                epoch: 1,
+                cursor: String::from("c:10"),
+                scanned_bytes: 500,
+                row_count: 10,
+                occurrence_count: 1,
+                detector_ids: vec![DetectorId(1)],
+                max_severity: Some(Severity::Critical),
+                occ_refs: vec![occ_ref],
+            },
+            WalRecord::EngineMetrics {
+                hybrid_gave_up_delta: 4,
+            },
+        ];
+
+        let tmp = TempDir::new().expect("tempdir");
+        let wal_path = tmp.path().join("wal.seg");
+        let mut writer = WalWriter::create(&wal_path).expect("create wal");
+
+        for record in &variants {
+            let mut owned_bytes = Vec::new();
+            let mut ref_bytes = Vec::new();
+            let borrowed = WalRecordRef::from(record);
+            ciborium::into_writer(record, &mut owned_bytes).expect("encode owned");
+            ciborium::into_writer(&borrowed, &mut ref_bytes).expect("encode ref");
+            assert_eq!(owned_bytes, ref_bytes, "mismatch for {record:?}");
+            writer.append_ref(&borrowed).expect("append_ref");
+        }
+        writer.sync().expect("sync");
+
+        let replayed = WalReader::replay_readonly(&wal_path).expect("replay");
+        assert_eq!(replayed.records, variants);
     }
 }
