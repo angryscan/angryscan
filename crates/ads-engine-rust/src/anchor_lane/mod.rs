@@ -19,7 +19,9 @@ use delimited_pair::{DelimitedPairRule, build_left_reverse_dfa, handle_delimited
 use key_value::{KeyValueRule, handle_key_value};
 use searcher::{AnchorSearcher, AnchorTrigger, FoldedAnchorSearcher, LiteralSetAutomaton};
 
-use crate::case_fold::{fold_ascii_cyrillic_char, fold_ascii_cyrillic_str};
+use crate::case_fold::{
+    align_utf8_left, fold_ascii_cyrillic_char, fold_ascii_cyrillic_str, fold_ascii_cyrillic_to_buf,
+};
 use crate::common::{CompiledRuleMeta, EngineScratch, contains_match_start};
 use crate::{
     CandidateSpan, EngineError, ScanWindowContext, UserDictionaryInput, UserSigBoundary,
@@ -497,6 +499,12 @@ impl AnchorLane {
         if !case_insensitive && !has_collapsible_literal_set_ws(ctx.text) {
             return self.scan_literal_set_zero_copy(ls, scratch, ctx);
         }
+        if case_insensitive
+            && ls.max_phrase_len <= 2048
+            && !has_length_changing_literal_set_ws(ctx.text)
+        {
+            return self.scan_ci_literal_set_1to1(ls, scratch, ctx);
+        }
         let mut own_start = 0usize;
         while own_start < len {
             let (_, max_fold_cap) = compute_fold_chunk_bounds(scratch, ls.max_phrase_len)?;
@@ -539,6 +547,95 @@ impl AnchorLane {
         for mat in ls.ac.find_overlapping_iter(ctx.text.as_bytes()) {
             let abs_start = mat.start();
             let abs_end = mat.end();
+            if abs_start < ctx.core_range.start
+                || abs_start >= ctx.core_range.end
+                || abs_start >= abs_end
+            {
+                continue;
+            }
+            for &rule_slot in &ls.pattern_to_rules[mat.pattern().as_usize()] {
+                let rule = &self.literal_set_rules[rule_slot];
+                let _ = scratch.push_validated_detector_span(rule, ctx, abs_start, abs_end)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_ci_literal_set_1to1(
+        &self,
+        ls: &LiteralSetAutomaton,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+    ) -> Result<(), EngineError> {
+        let text = ctx.text;
+        let len = text.len();
+        if len <= 64 {
+            let mut buf = [0u8; 64];
+            let n = fold_ci_literal_set_1to1_to_buf(text, &mut buf);
+            return self.emit_ci_literal_set_1to1_slice(ls, scratch, ctx, &buf[..n], 0, 0);
+        }
+        if len <= 256 {
+            let mut buf = [0u8; 256];
+            let n = fold_ci_literal_set_1to1_to_buf(text, &mut buf);
+            return self.emit_ci_literal_set_1to1_slice(ls, scratch, ctx, &buf[..n], 0, 0);
+        }
+        self.scan_ci_literal_set_1to1_chunked_4k(ls, scratch, ctx)
+    }
+
+    #[inline(never)]
+    fn scan_ci_literal_set_1to1_chunked_4k(
+        &self,
+        ls: &LiteralSetAutomaton,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+    ) -> Result<(), EngineError> {
+        const WINDOW: usize = 4096;
+        let text = ctx.text;
+        let len = text.len();
+        let overlap = ls.max_phrase_len.saturating_sub(1);
+        let mut buf = [0u8; WINDOW];
+        let mut chunk_start = 0usize;
+        let mut prev_end = 0usize;
+
+        while chunk_start < len {
+            let chunk_end = if len - chunk_start <= WINDOW {
+                len
+            } else {
+                align_utf8_left(text, chunk_start + WINDOW)
+            };
+            let n = fold_ci_literal_set_1to1_to_buf(&text[chunk_start..chunk_end], &mut buf);
+            self.emit_ci_literal_set_1to1_slice(
+                ls,
+                scratch,
+                ctx,
+                &buf[..n],
+                chunk_start,
+                prev_end,
+            )?;
+            if chunk_end >= len {
+                break;
+            }
+            prev_end = chunk_end;
+            chunk_start = align_utf8_left(text, chunk_end.saturating_sub(overlap));
+        }
+        Ok(())
+    }
+
+    fn emit_ci_literal_set_1to1_slice(
+        &self,
+        ls: &LiteralSetAutomaton,
+        scratch: &mut EngineScratch,
+        ctx: &ScanWindowContext<'_>,
+        folded_chunk: &[u8],
+        chunk_start: usize,
+        prev_end: usize,
+    ) -> Result<(), EngineError> {
+        for mat in ls.ac.find_overlapping_iter(folded_chunk) {
+            let abs_end = chunk_start + mat.end();
+            if abs_end <= prev_end {
+                continue;
+            }
+            let abs_start = chunk_start + mat.start();
             if abs_start < ctx.core_range.start
                 || abs_start >= ctx.core_range.end
                 || abs_start >= abs_end
@@ -777,6 +874,28 @@ fn has_collapsible_literal_set_ws(text: &str) -> bool {
     {
         return true;
     }
+    has_unicode_literal_set_ws(bytes)
+}
+
+fn has_length_changing_literal_set_ws(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if memchr::memmem::find(bytes, b"  ").is_some() || has_unicode_literal_set_ws(bytes) {
+        return true;
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = memchr::memchr2(b'\t', b'\n', &bytes[pos..]) {
+        let idx = pos + rel;
+        let prev_ws = idx > 0 && matches!(bytes[idx - 1], b' ' | b'\t' | b'\n');
+        let next_ws = idx + 1 < bytes.len() && matches!(bytes[idx + 1], b' ' | b'\t' | b'\n');
+        if prev_ws || next_ws {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+fn has_unicode_literal_set_ws(bytes: &[u8]) -> bool {
     let mut pos = 0usize;
     while let Some(offset) = memchr::memchr2(0xC2, 0xE2, &bytes[pos..]) {
         let idx = pos + offset;
@@ -787,6 +906,18 @@ fn has_collapsible_literal_set_ws(text: &str) -> bool {
         pos = idx + 1;
     }
     false
+}
+
+fn fold_ci_literal_set_1to1_to_buf(src: &str, dst: &mut [u8]) -> usize {
+    let n = fold_ascii_cyrillic_to_buf(src, dst);
+    let out = &mut dst[..n];
+    let mut pos = 0usize;
+    while let Some(rel) = memchr::memchr2(b'\t', b'\n', &out[pos..]) {
+        let idx = pos + rel;
+        out[idx] = b' ';
+        pos = idx + 1;
+    }
+    n
 }
 
 fn prepare_literal_set_chunk_buf(
@@ -1067,5 +1198,51 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(scratch.folded_buf.capacity(), 0);
         assert_eq!(scratch.folded_buf.len(), 0);
+    }
+
+    #[test]
+    fn ci_literal_set_1to1_fast_path_handles_newlines_tabs_and_cyrillic_boundaries_in_zero_scratch()
+    {
+        let mut dicts = InMemoryDictionaryProvider::new();
+        dicts.insert_bin_table(
+            "phrases",
+            BinTable::from_entries(["коммерческая тайна", "строго конфиденциально"]),
+        );
+        let det = make_ls_detector(
+            0,
+            "sec.ci",
+            "[\\p{Cyrillic} \t\u{00A0}\u{202F}\n]{3,96}",
+            true,
+        );
+        let rules = [RuleInput {
+            detector: &det,
+            dictionaries: &dicts,
+        }];
+        let program = EngineProgram::compile(&rules, &[]).expect("compile");
+        let mut scratch = EngineScratch::new(&program, ADS_SCRATCH_MIN_BYTES).expect("scratch");
+
+        // Isolated `\n` and `\t` preserve 1:1 byte lengths and must not allocate `scratch.folded_buf`,
+        // even when a 2-byte Cyrillic phrase crosses the 4096 B chunk boundary.
+        let mut text = String::from("x");
+        text.push_str(&"Ж".repeat(2044)); // 4088 + 1 = 4089 B -> phrase crosses 4096 B
+        text.push_str(" КоМмЕрЧеСкАя\nТаЙнА и СтРоГо\tКоНфИдЕнЦиАлЬнО.");
+        let spans = program
+            .scan_window(
+                &mut scratch,
+                &ScanWindowContext {
+                    text: &text,
+                    core_range: 0..text.len(),
+                    is_bof: true,
+                    is_eof: true,
+                    is_cell: false,
+                },
+            )
+            .expect("scan 1:1 ci literal_set");
+        let matched: Vec<&str> = spans.iter().map(|s| &text[s.start..s.end]).collect();
+        assert_eq!(
+            matched,
+            vec!["КоМмЕрЧеСкАя\nТаЙнА", "СтРоГо\tКоНфИдЕнЦиАлЬнО"]
+        );
+        assert_eq!(scratch.folded_buf.capacity(), 0);
     }
 }

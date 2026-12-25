@@ -1,5 +1,7 @@
 //! Zero-allocation ASCII + Cyrillic case-folding and `WordUnicode` boundary helpers.
 
+use memchr::memchr;
+
 /// Folds a single character using strict ASCII (`A-Z -> a-z`) and Cyrillic (`А-Я/Ё -> а-я/ё`,
 /// `U+0400..=U+040F -> U+0450..=U+045F`) lowercase mapping.
 ///
@@ -59,24 +61,36 @@ pub fn fold_ascii_cyrillic_into(src: &str, dst: &mut Vec<u8>) {
 /// Preserves UTF-8 byte offsets 1-to-1 and returns `src.len()`.
 pub(crate) fn fold_ascii_cyrillic_to_buf(src: &str, dst: &mut [u8]) -> usize {
     let bytes = src.as_bytes();
-    debug_assert!(dst.len() >= bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        if b0.is_ascii_uppercase() {
-            dst[i] = b0 + 32;
-            i += 1;
-        } else if b0 == 0xD0 && i + 1 < bytes.len() {
-            let (f0, f1) = fold_cyrillic_0xd0_pair(bytes[i + 1]);
-            dst[i] = f0;
-            dst[i + 1] = f1;
-            i += 2;
-        } else {
-            dst[i] = b0;
-            i += 1;
+    let len = bytes.len();
+    debug_assert!(dst.len() >= len);
+    let out = &mut dst[..len];
+
+    // Step 1: fixed-stride branchless ASCII lowercase copy (auto-vectorized to SIMD;
+    // leaves all multi-byte UTF-8 bytes >= 0x80 untouched).
+    for (d, &b) in out.iter_mut().zip(bytes.iter()) {
+        *d = b.to_ascii_lowercase();
+    }
+
+    // Step 2: fold 2-byte uppercase Cyrillic pairs `[0xD0, 0x80..=0xAF]` in-place.
+    // Fast-exit via SIMD `memchr` when no `0xD0` lead byte is present.
+    if let Some(first_d0) = memchr(0xD0, out) {
+        let mut i = first_d0;
+        while i + 1 < len {
+            if out[i] == 0xD0 {
+                let b1 = out[i + 1];
+                if (0x80..=0xAF).contains(&b1) {
+                    let (f0, f1) = fold_cyrillic_0xd0_pair(b1);
+                    out[i] = f0;
+                    out[i + 1] = f1;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
         }
     }
-    bytes.len()
+
+    len
 }
 
 /// Returns `src` folded with strict ASCII + Cyrillic lowercase mapping.
@@ -195,4 +209,28 @@ pub fn align_utf8_right(text: &str, raw_pos: usize) -> usize {
         pos += 1;
     }
     pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_ascii_cyrillic_to_buf_matches_char_wise_folding_across_mixed_utf8() {
+        let mut sample = String::new();
+        for cp in 0u32..=0x0550 {
+            if let Some(ch) = char::from_u32(cp) {
+                sample.push(ch);
+            }
+        }
+        sample.push_str(" — Привет, МИР! ЁЖ/ёж 12345 \u{00A0}\u{202F} 漢字 🚀 ABCxyz");
+
+        let expected: String = sample.chars().map(fold_ascii_cyrillic_char).collect();
+        assert_eq!(expected.len(), sample.len());
+
+        let mut buf = vec![0u8; sample.len()];
+        let written = fold_ascii_cyrillic_to_buf(&sample, &mut buf);
+        assert_eq!(written, sample.len());
+        assert_eq!(&buf[..written], expected.as_bytes());
+    }
 }
