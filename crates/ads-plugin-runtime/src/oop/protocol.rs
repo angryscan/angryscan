@@ -134,6 +134,30 @@ pub struct RpcPacket {
     pub body: Zeroizing<Vec<u8>>,
 }
 
+/// Zero-copy borrowed RPC packet header (`17` bytes) + body slice.
+#[derive(Debug, Clone, Copy)]
+pub struct RpcPacketRef<'a> {
+    pub call_id: u64,
+    pub stream_id: u64,
+    pub op: RpcOp,
+    pub body: &'a [u8],
+}
+
+/// Returns a right-sized initial capacity hint for encoding an [`RpcOp`] payload.
+#[must_use]
+pub const fn rpc_initial_capacity_hint(op: RpcOp) -> usize {
+    match op {
+        RpcOp::CbEmitChunkV2
+        | RpcOp::CbChildWrite
+        | RpcOp::CbExportSinkWrite
+        | RpcOp::AnalyzeBatch
+        | RpcOp::ValidateBatch
+        | RpcOp::Probe => RPC_HEADER_LEN + 4096,
+        RpcOp::ResponseOk | RpcOp::CbResponseOk => RPC_HEADER_LEN + 1024,
+        _ => RPC_HEADER_LEN + 512,
+    }
+}
+
 /// Encodes `(call_id, stream_id, op, body)` into a zeroizing payload buffer for `ShmFrameCodec`.
 pub fn encode_rpc<T: Serialize>(
     call_id: u64,
@@ -141,17 +165,39 @@ pub fn encode_rpc<T: Serialize>(
     op: RpcOp,
     value: &T,
 ) -> Result<Zeroizing<Vec<u8>>, IpcFault> {
-    let mut out = Zeroizing::new(Vec::with_capacity(RPC_HEADER_LEN + 64));
-    out.extend_from_slice(&call_id.to_le_bytes());
-    out.extend_from_slice(&stream_id.to_le_bytes());
-    out.push(op as u8);
-    ciborium::into_writer(value, &mut *out)
-        .map_err(|err| IpcFault::CorruptFrame(format!("CBOR encode failed: {err}")))?;
+    let mut out = Zeroizing::new(Vec::with_capacity(rpc_initial_capacity_hint(op)));
+    encode_rpc_into(&mut out, call_id, stream_id, op, value)?;
     Ok(out)
 }
 
-/// Decodes a 17-byte RPC header from a validated `ShmFrameCodec` payload.
-pub fn decode_rpc_packet(payload: &[u8]) -> Result<RpcPacket, IpcFault> {
+/// Encodes `(call_id, stream_id, op, body)` into an existing `Zeroizing<Vec<u8>>` buffer,
+/// clearing any previous contents before encoding.
+pub fn encode_rpc_into<T: Serialize>(
+    out: &mut Zeroizing<Vec<u8>>,
+    call_id: u64,
+    stream_id: u64,
+    op: RpcOp,
+    value: &T,
+) -> Result<(), IpcFault> {
+    if !out.is_empty() {
+        out.as_mut_slice().zeroize();
+        out.clear();
+    }
+    let hint = rpc_initial_capacity_hint(op);
+    let cur_cap = out.capacity();
+    if cur_cap < hint {
+        out.reserve(hint - cur_cap);
+    }
+    out.extend_from_slice(&call_id.to_le_bytes());
+    out.extend_from_slice(&stream_id.to_le_bytes());
+    out.push(op as u8);
+    ciborium::into_writer(value, &mut **out)
+        .map_err(|err| IpcFault::CorruptFrame(format!("CBOR encode failed: {err}")))?;
+    Ok(())
+}
+
+/// Decodes a 17-byte RPC header from a validated `ShmFrameCodec` payload without copying the body.
+pub fn decode_rpc_packet_borrowed(payload: &[u8]) -> Result<RpcPacketRef<'_>, IpcFault> {
     if payload.len() < RPC_HEADER_LEN {
         return Err(IpcFault::TruncatedOrTimedOutFrame(format!(
             "RPC payload too short: {} bytes",
@@ -162,12 +208,239 @@ pub fn decode_rpc_packet(payload: &[u8]) -> Result<RpcPacket, IpcFault> {
     let stream_id = u64::from_le_bytes(payload[8..16].try_into().unwrap_or([0; 8]));
     let op = RpcOp::from_u8(payload[16])
         .ok_or_else(|| IpcFault::CorruptFrame(format!("unknown RPC op {}", payload[16])))?;
-    Ok(RpcPacket {
+    Ok(RpcPacketRef {
         call_id,
         stream_id,
         op,
-        body: Zeroizing::new(payload[RPC_HEADER_LEN..].to_vec()),
+        body: &payload[RPC_HEADER_LEN..],
     })
+}
+
+/// Decodes a 17-byte RPC header from a validated `ShmFrameCodec` payload.
+pub fn decode_rpc_packet(payload: &[u8]) -> Result<RpcPacket, IpcFault> {
+    let borrowed = decode_rpc_packet_borrowed(payload)?;
+    Ok(RpcPacket {
+        call_id: borrowed.call_id,
+        stream_id: borrowed.stream_id,
+        op: borrowed.op,
+        body: Zeroizing::new(borrowed.body.to_vec()),
+    })
+}
+
+/// Internal `serde` helpers encoding raw byte buffers as compact CBOR byte strings (Major Type 2)
+/// while accepting both CBOR byte strings and legacy CBOR/JSON integer sequences on decode.
+pub(crate) mod cbor_bytes {
+    use std::fmt;
+
+    use serde::de::{Deserializer, Error as DeError, SeqAccess, Visitor};
+    use serde::ser::{Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    /// Maximum initial byte capacity reserved from an untrusted `SeqAccess::size_hint()`
+    /// in fallback sequence decoding (`CWE-789` protection).
+    const MAX_UNTRUSTED_SEQ_INITIAL_RESERVE: usize = 4096;
+
+    pub fn serialize<T: AsRef<[u8]> + ?Sized, S: Serializer>(
+        bytes: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes.as_ref())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        deserializer.deserialize_any(BytesVisitor)
+    }
+
+    struct BytesVisitor;
+
+    impl<'de> Visitor<'de> for BytesVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a CBOR byte string or sequence of u8")
+        }
+
+        fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<Self::Value, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E: DeError>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            // CWE-789 guard: NEVER trust `seq.size_hint()` directly for `Vec::with_capacity`.
+            let init_cap = seq
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_UNTRUSTED_SEQ_INITIAL_RESERVE);
+            let mut out = Zeroizing::new(Vec::with_capacity(init_cap));
+            while let Some(byte) = seq.next_element::<u8>()? {
+                out.push(byte);
+            }
+            Ok(std::mem::take(&mut *out))
+        }
+    }
+
+    pub(crate) struct ByteSliceRef<'a>(pub &'a [u8]);
+
+    impl Serialize for ByteSliceRef<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    pub(crate) struct ByteBufEntry(pub Vec<u8>);
+
+    impl<'de> serde::Deserialize<'de> for ByteBufEntry {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            super::cbor_bytes::deserialize(deserializer).map(Self)
+        }
+    }
+
+    pub mod option {
+        use std::fmt;
+
+        use serde::de::{Deserializer, Error as DeError, SeqAccess, Visitor};
+        use serde::ser::Serializer;
+
+        use super::{ByteSliceRef, BytesVisitor};
+
+        #[allow(clippy::ref_option)]
+        pub fn serialize<T: AsRef<[u8]>, S: Serializer>(
+            opt: &Option<T>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match opt {
+                Some(bytes) => serializer.serialize_some(&ByteSliceRef(bytes.as_ref())),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Vec<u8>>, D::Error> {
+            deserializer.deserialize_option(OptionBytesVisitor)
+        }
+
+        struct OptionBytesVisitor;
+
+        impl<'de> Visitor<'de> for OptionBytesVisitor {
+            type Value = Option<Vec<u8>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an optional CBOR byte string or sequence of u8")
+            }
+
+            fn visit_none<E: DeError>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                deserializer.deserialize_any(BytesVisitor).map(Some)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                BytesVisitor.visit_seq(seq).map(Some)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub mod zeroizing {
+        use serde::de::Deserializer;
+        use serde::ser::Serializer;
+        use zeroize::Zeroizing;
+
+        pub fn serialize<S: Serializer>(
+            bytes: &Zeroizing<Vec<u8>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            super::serialize(bytes.as_slice(), serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+            super::deserialize(deserializer).map(Zeroizing::new)
+        }
+    }
+
+    pub mod vec_of_bytes {
+        use std::fmt;
+
+        use serde::de::{Deserializer, SeqAccess, Visitor};
+        use serde::ser::{SerializeSeq, Serializer};
+        use zeroize::Zeroize;
+
+        use super::{ByteBufEntry, ByteSliceRef, MAX_UNTRUSTED_SEQ_INITIAL_RESERVE};
+
+        pub fn serialize<S: Serializer>(
+            items: &[Vec<u8>],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(items.len()))?;
+            for item in items {
+                seq.serialize_element(&ByteSliceRef(item.as_slice()))?;
+            }
+            seq.end()
+        }
+
+        pub fn serialize_slices<S: Serializer>(
+            items: &[&[u8]],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(Some(items.len()))?;
+            for item in items {
+                seq.serialize_element(&ByteSliceRef(item))?;
+            }
+            seq.end()
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Vec<Vec<u8>>, D::Error> {
+            deserializer.deserialize_seq(VecOfBytesVisitor)
+        }
+
+        struct VecOfBytesVisitor;
+
+        impl<'de> Visitor<'de> for VecOfBytesVisitor {
+            type Value = Vec<Vec<u8>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a sequence of byte buffers")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let max_elems =
+                    (MAX_UNTRUSTED_SEQ_INITIAL_RESERVE / std::mem::size_of::<Vec<u8>>()).max(1);
+                let init_cap = seq.size_hint().unwrap_or(0).min(max_elems);
+                let mut guard = PartialVecGuard(Vec::with_capacity(init_cap));
+                while let Some(entry) = seq.next_element::<ByteBufEntry>()? {
+                    guard.0.push(entry.0);
+                }
+                Ok(std::mem::take(&mut guard.0))
+            }
+        }
+
+        struct PartialVecGuard(Vec<Vec<u8>>);
+
+        impl Drop for PartialVecGuard {
+            fn drop(&mut self) {
+                for buf in &mut self.0 {
+                    buf.zeroize();
+                }
+            }
+        }
+    }
 }
 
 /// Deserializes a CBOR body from an [`RpcPacket`].
@@ -185,6 +458,7 @@ pub struct RpcInitReq {
     pub library_path: String,
     pub module_dir: String,
     pub kind: PluginKind,
+    #[serde(with = "cbor_bytes")]
     pub cfg_json: Vec<u8>,
 }
 
@@ -263,12 +537,14 @@ pub struct RpcCbReadAtReq {
 
 #[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RpcCbReadResp {
+    #[serde(with = "cbor_bytes")]
     pub data: Vec<u8>,
 }
 
 /// Borrowing serialization wrapper for [`RpcCbReadResp`].
 #[derive(Debug, Serialize)]
 pub struct RpcCbReadRespRef<'a> {
+    #[serde(serialize_with = "cbor_bytes::serialize")]
     pub data: &'a [u8],
 }
 
@@ -318,6 +594,7 @@ pub struct RpcCbOpenChildResp {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcCbChildWriteReq {
     pub child_id: u64,
+    #[serde(with = "cbor_bytes")]
     pub data: Vec<u8>,
 }
 
@@ -333,6 +610,7 @@ impl ZeroizeOnDrop for RpcCbChildWriteReq {}
 #[derive(Debug, Serialize)]
 pub struct RpcCbChildWriteReqRef<'a> {
     pub child_id: u64,
+    #[serde(serialize_with = "cbor_bytes::serialize")]
     pub data: &'a [u8],
 }
 
@@ -418,6 +696,7 @@ pub struct RpcResolveArchiveEntryReq {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcBeginExportReq {
+    #[serde(with = "cbor_bytes")]
     pub meta_json: Vec<u8>,
 }
 
@@ -475,18 +754,21 @@ pub struct RpcWriteDistinctReqRef<'a> {
 
 #[derive(Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct RpcExportSinkWriteReq {
+    #[serde(with = "cbor_bytes")]
     pub data: Vec<u8>,
 }
 
 /// Borrowing serialization wrapper for [`RpcExportSinkWriteReq`].
 #[derive(Debug, Serialize)]
 pub struct RpcExportSinkWriteReqRef<'a> {
+    #[serde(serialize_with = "cbor_bytes::serialize")]
     pub data: &'a [u8],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcValidateBatchReq {
     pub detector_key: String,
+    #[serde(with = "cbor_bytes::vec_of_bytes")]
     pub candidates: Vec<Vec<u8>>,
 }
 
@@ -504,11 +786,13 @@ impl ZeroizeOnDrop for RpcValidateBatchReq {}
 #[derive(Debug, Serialize)]
 pub struct RpcValidateBatchReqRef<'a> {
     pub detector_key: &'a str,
+    #[serde(serialize_with = "cbor_bytes::vec_of_bytes::serialize_slices")]
     pub candidates: &'a [&'a [u8]],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcValidateBatchResp {
+    #[serde(with = "cbor_bytes")]
     pub verdicts: Vec<u8>,
 }
 
@@ -655,5 +939,73 @@ mod tests {
         let legacy_caps_decoded: RpcCapsResp =
             decode_rpc_body(&legacy_caps_pkt.body).expect("decode legacy RpcCapsResp");
         assert!(!legacy_caps_decoded.capabilities.expect("caps").supports_ocr);
+    }
+
+    #[derive(Serialize)]
+    struct LegacySeqBytesDto {
+        data: Vec<u8>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct ZeroizingBytesDto {
+        #[serde(with = "cbor_bytes::zeroizing")]
+        secret: Zeroizing<Vec<u8>>,
+    }
+
+    #[test]
+    fn cbor_bytes_encodes_compact_byte_strings_and_supports_legacy_seq_with_capped_size_hint() {
+        // 1. 4096 bytes >= 128 must encode as a compact CBOR byte string (Major Type 2), NOT ~2x int array.
+        let raw_payload = vec![0xEEu8; 4096];
+        let encoded = encode_rpc(
+            7,
+            0,
+            RpcOp::CbResponseOk,
+            &RpcCbReadRespRef { data: &raw_payload },
+        )
+        .expect("encode RpcCbReadRespRef");
+        assert!(
+            encoded.len() < RPC_HEADER_LEN + raw_payload.len() + 32,
+            "expected compact CBOR byte string, got {} bytes",
+            encoded.len()
+        );
+        let pkt = decode_rpc_packet_borrowed(&encoded).expect("decode borrowed packet");
+        let decoded: RpcCbReadResp = decode_rpc_body(pkt.body).expect("decode RpcCbReadResp");
+        assert_eq!(decoded.data, raw_payload);
+
+        // 2. Zeroizing<Vec<u8>> roundtrip via `cbor_bytes::zeroizing`.
+        let z_dto = ZeroizingBytesDto {
+            secret: Zeroizing::new(vec![1, 2, 250, 255]),
+        };
+        let z_enc = encode_rpc(8, 0, RpcOp::ResponseOk, &z_dto).expect("encode zeroizing dto");
+        let z_pkt = decode_rpc_packet_borrowed(&z_enc).expect("decode zeroizing packet");
+        let z_dec: ZeroizingBytesDto = decode_rpc_body(z_pkt.body).expect("decode zeroizing dto");
+        assert_eq!(&*z_dec.secret, &[1, 2, 250, 255]);
+
+        // 3. Backward-compatible fallback `visit_seq` from legacy CBOR integer-array payload.
+        let legacy_bytes: Vec<u8> = (0u8..=255).collect();
+        let legacy_enc = encode_rpc(
+            9,
+            0,
+            RpcOp::CbResponseOk,
+            &LegacySeqBytesDto {
+                data: legacy_bytes.clone(),
+            },
+        )
+        .expect("encode legacy seq dto");
+        let legacy_pkt = decode_rpc_packet_borrowed(&legacy_enc).expect("decode legacy seq pkt");
+        let legacy_dec: RpcCbReadResp =
+            decode_rpc_body(legacy_pkt.body).expect("decode legacy seq into cbor_bytes");
+        assert_eq!(legacy_dec.data, legacy_bytes);
+
+        // 4. CWE-789 guard: truncated CBOR map `{"data": <array claiming 0xFFFF_FFFF items>}`
+        //    must fail cleanly with EOF without attempting a multi-GiB `Vec::with_capacity`.
+        let malicious_cbor: &[u8] = &[
+            0xa1, // map(1)
+            0x64, b'd', b'a', b't', b'a', // text(4) "data"
+            0x9a, 0xff, 0xff, 0xff, 0xff, // array(4_294_967_295) + immediate EOF
+        ];
+        let err = decode_rpc_body::<RpcCbReadResp>(malicious_cbor)
+            .expect_err("truncated huge array must fail cleanly without OOM");
+        assert!(matches!(err, IpcFault::CorruptFrame(_)));
     }
 }

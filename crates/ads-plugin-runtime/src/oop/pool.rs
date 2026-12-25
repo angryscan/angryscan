@@ -21,7 +21,7 @@ use ads_plugin::{
 use ads_types::{LocatorSegment, PluginFaultSummary};
 use ads_validate::Verdict;
 use serde::{Serialize, de::DeserializeOwned};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::oop::protocol::{
     MAX_OOP_BULK_CHUNK_BYTES, RpcAnalyzeBatchReqRef, RpcAnalyzeBatchResp, RpcBeginExportReq,
@@ -29,12 +29,12 @@ use crate::oop::protocol::{
     RpcCbEmitProgressReq, RpcCbEmitRecordBatchReq, RpcCbEscalateReq, RpcCbOpenChildReq,
     RpcCbOpenChildResp, RpcCbPushLocatorReq, RpcCbReadAtReq, RpcCbReadReq, RpcCbReadRespRef,
     RpcCbSkipReq, RpcErrorBody, RpcExportSinkWriteReq, RpcExtractReq, RpcExtractResp, RpcInitReq,
-    RpcInitResp, RpcOp, RpcPacket, RpcProbeReqRef, RpcProbeResp, RpcResolveArchiveEntryReq,
+    RpcInitResp, RpcOp, RpcPacketRef, RpcProbeReqRef, RpcProbeResp, RpcResolveArchiveEntryReq,
     RpcResolveLocatorReq, RpcResolveLocatorResp, RpcValidateBatchReqRef, RpcValidateBatchResp,
     RpcWriteDistinctReqRef, RpcWriteFindingReqRef, RpcWriteObjectReq, decode_rpc_body,
-    decode_rpc_packet, encode_rpc,
+    decode_rpc_packet_borrowed,
 };
-use crate::oop::shm::ShmChannel;
+use crate::oop::shm::{ShmChannel, scrub_and_reset_scratch};
 use crate::types::{
     CancelSignal, RuntimeChildStream, RuntimeChunkInput, RuntimeExportDistinct,
     RuntimeExportFinding, RuntimeExportObject, RuntimeExportSink, RuntimeExtractContext,
@@ -203,23 +203,40 @@ pub type NativeOutOfProcessRuntime = OutOfProcessPool;
 struct OopWorker {
     child: Child,
     channel: ShmChannel,
+    rx_buf: Zeroizing<Vec<u8>>,
+    cb_read_buf: Zeroizing<Vec<u8>>,
     #[cfg(windows)]
     _job: crate::oop::containment::WindowsJobGuard,
 }
 
 impl OopWorker {
     fn terminate(mut self) {
+        scrub_and_reset_scratch(&mut self.rx_buf);
+        scrub_and_reset_scratch(&mut self.cb_read_buf);
         self.channel.close();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 
     fn shutdown_gracefully(mut self, timeout: Duration) {
-        if let Ok(payload) = encode_rpc(0, 0, RpcOp::Shutdown, &()) {
+        scrub_and_reset_scratch(&mut self.rx_buf);
+        scrub_and_reset_scratch(&mut self.cb_read_buf);
+        if self
+            .channel
+            .send_rpc_with_cancel(
+                FrameStatus::Ok,
+                0,
+                0,
+                RpcOp::Shutdown,
+                &(),
+                Some(timeout),
+                None,
+            )
+            .is_ok()
+        {
             let _ = self
                 .channel
-                .send_frame(FrameStatus::Ok, &payload, Some(timeout), None);
-            let _ = self.channel.recv_frame(Some(timeout), None);
+                .with_recv_frame(Some(timeout), None, |_| Ok(()));
         }
         self.channel.close();
         let start = Instant::now();
@@ -591,10 +608,11 @@ impl OutOfProcessPool {
             RpcOp::ExtractStreamV2,
             &req,
             cancel,
-            |pkt, ch| {
+            |pkt, ch, cb_read_buf| {
                 self.dispatch_extract_callback(
                     pkt,
                     ch,
+                    cb_read_buf,
                     source,
                     &mut cache,
                     sink,
@@ -645,7 +663,9 @@ impl OutOfProcessPool {
             RpcOp::ResolveLocatorText,
             &req,
             cancel,
-            |pkt, ch| self.dispatch_source_only_callback(pkt, ch, source, &mut cache, cancel),
+            |pkt, ch, cb_read_buf| {
+                self.dispatch_source_only_callback(pkt, ch, cb_read_buf, source, &mut cache, cancel)
+            },
         );
         drop(cache);
         self.finish_worker_call(guard, res, cancel)
@@ -694,10 +714,11 @@ impl OutOfProcessPool {
             RpcOp::ResolveArchiveEntry,
             &req,
             cancel,
-            |pkt, ch| {
+            |pkt, ch, cb_read_buf| {
                 self.dispatch_archive_resolve_callback(
                     pkt,
                     ch,
+                    cb_read_buf,
                     source,
                     &mut cache,
                     &mut children,
@@ -802,7 +823,7 @@ impl OutOfProcessPool {
             RpcOp::BeginExportV2,
             &req,
             sig,
-            |pkt, ch| self.dispatch_export_callback(pkt, ch, &mut *sink, sig),
+            |pkt, ch, _| self.dispatch_export_callback(pkt, ch, &mut *sink, sig),
         );
         match res {
             Ok(()) => Ok(OutOfProcessExportSession {
@@ -1002,42 +1023,54 @@ impl OutOfProcessPool {
         };
         let call_id = self.next_call_id();
         let init_outcome: Result<RpcInitResp, RpcCallError> = (|| {
-            let payload =
-                encode_rpc(call_id, 0, RpcOp::Init, &init_req).map_err(RpcCallError::Ipc)?;
             channel
-                .send_frame_with_cancel(FrameStatus::Ok, &payload, Some(self.init_deadline), cancel)
+                .send_rpc_with_cancel(
+                    FrameStatus::Ok,
+                    call_id,
+                    0,
+                    RpcOp::Init,
+                    &init_req,
+                    Some(self.init_deadline),
+                    cancel,
+                )
                 .map_err(RpcCallError::Ipc)?;
+            let mut rx_buf = Zeroizing::new(Vec::new());
             let frame = channel
-                .recv_frame_with_cancel(Some(self.init_deadline), cancel)
+                .recv_frame_into(&mut rx_buf, Some(self.init_deadline), cancel)
                 .map_err(RpcCallError::Ipc)?;
-            let raw = Zeroizing::new(frame.payload);
-            let pkt = decode_rpc_packet(&raw).map_err(RpcCallError::Ipc)?;
-            if pkt.call_id != call_id {
-                return Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
-                    "RPC call_id mismatch: expected {call_id}, got {}",
-                    pkt.call_id
-                ))));
-            }
-            match pkt.op {
-                RpcOp::ResponseOk => decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc),
-                RpcOp::ResponseErr => {
-                    let err: RpcErrorBody =
-                        decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
-                    Err(RpcCallError::Plugin(PluginError::PluginInitFailed {
-                        status: err.status,
-                        message: err.message,
-                    }))
+            let res = (|| {
+                let pkt = decode_rpc_packet_borrowed(frame.payload).map_err(RpcCallError::Ipc)?;
+                if pkt.call_id != call_id {
+                    return Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
+                        "RPC call_id mismatch: expected {call_id}, got {}",
+                        pkt.call_id
+                    ))));
                 }
-                other => Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
-                    "unexpected Init response op {other:?}"
-                )))),
-            }
+                match pkt.op {
+                    RpcOp::ResponseOk => decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc),
+                    RpcOp::ResponseErr => {
+                        let err: RpcErrorBody =
+                            decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
+                        Err(RpcCallError::Plugin(PluginError::PluginInitFailed {
+                            status: err.status,
+                            message: err.message,
+                        }))
+                    }
+                    other => Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
+                        "unexpected Init response op {other:?}"
+                    )))),
+                }
+            })();
+            scrub_and_reset_scratch(&mut rx_buf);
+            res
         })();
 
         match init_outcome {
             Ok(_resp) => Ok(OopWorker {
                 child,
                 channel,
+                rx_buf: Zeroizing::new(Vec::new()),
+                cb_read_buf: Zeroizing::new(Vec::new()),
                 #[cfg(windows)]
                 _job: job,
             }),
@@ -1061,7 +1094,7 @@ impl OutOfProcessPool {
         req: &Req,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<Resp, RpcCallError> {
-        self.run_callback_rpc(guard, call_id, op, req, cancel, |pkt, _| {
+        self.run_callback_rpc(guard, call_id, op, req, cancel, |pkt, _, _| {
             Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
                 "unexpected callback {:?} during simple RPC",
                 pkt.op
@@ -1081,7 +1114,11 @@ impl OutOfProcessPool {
     where
         Req: Serialize,
         Resp: DeserializeOwned,
-        F: FnMut(&RpcPacket, &mut ShmChannel) -> Result<(), RpcCallError>,
+        F: FnMut(
+            &RpcPacketRef<'_>,
+            &mut ShmChannel,
+            &mut Zeroizing<Vec<u8>>,
+        ) -> Result<(), RpcCallError>,
     {
         let worker = guard.worker.as_mut().ok_or_else(|| {
             RpcCallError::Ipc(IpcFault::TruncatedOrTimedOutFrame(String::from(
@@ -1089,10 +1126,17 @@ impl OutOfProcessPool {
             )))
         })?;
 
-        let payload = encode_rpc(call_id, 0, op, req).map_err(RpcCallError::Ipc)?;
         worker
             .channel
-            .send_frame_with_cancel(FrameStatus::Ok, &payload, Some(self.frame_deadline), cancel)
+            .send_rpc_with_cancel(
+                FrameStatus::Ok,
+                call_id,
+                0,
+                op,
+                req,
+                Some(self.frame_deadline),
+                cancel,
+            )
             .map_err(RpcCallError::Ipc)?;
 
         // Active heartbeat clock starts strictly now (on active execution, never on queue wait!).
@@ -1110,35 +1154,44 @@ impl OutOfProcessPool {
             let remaining = self.frame_deadline.saturating_sub(elapsed);
             let frame = worker
                 .channel
-                .recv_frame_with_cancel(Some(remaining), cancel)
+                .recv_frame_into(&mut worker.rx_buf, Some(remaining), cancel)
                 .map_err(RpcCallError::Ipc)?;
 
-            let raw = Zeroizing::new(frame.payload);
-            let pkt = decode_rpc_packet(&raw).map_err(RpcCallError::Ipc)?;
-            if pkt.call_id != call_id {
-                return Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
-                    "RPC call_id mismatch: expected {call_id}, got {}",
-                    pkt.call_id
-                ))));
+            let step = (|| -> Result<Option<Result<Resp, RpcCallError>>, RpcCallError> {
+                let pkt = decode_rpc_packet_borrowed(frame.payload).map_err(RpcCallError::Ipc)?;
+                if pkt.call_id != call_id {
+                    return Err(RpcCallError::Ipc(IpcFault::CorruptFrame(format!(
+                        "RPC call_id mismatch: expected {call_id}, got {}",
+                        pkt.call_id
+                    ))));
+                }
+                match pkt.op {
+                    RpcOp::ResponseOk => {
+                        Ok(Some(decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)))
+                    }
+                    RpcOp::ResponseErr => {
+                        let err: RpcErrorBody =
+                            decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
+                        Ok(Some(Err(RpcCallError::Plugin(
+                            PluginError::PluginInvocationFailed {
+                                status: err.status,
+                                message: err.message,
+                            },
+                        ))))
+                    }
+                    _ => {
+                        on_callback(&pkt, &mut worker.channel, &mut worker.cb_read_buf)?;
+                        Ok(None)
+                    }
+                }
+            })();
+            scrub_and_reset_scratch(&mut worker.rx_buf);
+
+            if let Some(done) = step? {
+                return done;
             }
-            match pkt.op {
-                RpcOp::ResponseOk => {
-                    return decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc);
-                }
-                RpcOp::ResponseErr => {
-                    let err: RpcErrorBody =
-                        decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
-                    return Err(RpcCallError::Plugin(PluginError::PluginInvocationFailed {
-                        status: err.status,
-                        message: err.message,
-                    }));
-                }
-                _ => {
-                    on_callback(&pkt, &mut worker.channel)?;
-                    // Reset heartbeat on every valid callback exchange!
-                    last_activity = Instant::now();
-                }
-            }
+            // Reset heartbeat on every valid callback exchange!
+            last_activity = Instant::now();
         }
     }
 
@@ -1211,8 +1264,9 @@ impl OutOfProcessPool {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn dispatch_extract_callback<'a>(
         &self,
-        pkt: &RpcPacket,
+        pkt: &RpcPacketRef<'_>,
         ch: &mut ShmChannel,
+        cb_read_buf: &mut Zeroizing<Vec<u8>>,
         source: &mut dyn RuntimeExtractorSource,
         cache: &mut ReadAheadCache,
         sink: &mut dyn RuntimeExtractorSink<'a>,
@@ -1222,11 +1276,11 @@ impl OutOfProcessPool {
     ) -> Result<(), RpcCallError> {
         match pkt.op {
             RpcOp::CbRead | RpcOp::CbReadAt => {
-                self.dispatch_source_only_callback(pkt, ch, source, cache, cancel)
+                self.dispatch_source_only_callback(pkt, ch, cb_read_buf, source, cache, cancel)
             }
             RpcOp::CbEmitChunkV2 => {
                 let req: RpcCbEmitChunkReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                    decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 let lease_res = self
                     .governor
                     .try_acquire_lease(self.pool_kind, req.text.len() as u64)
@@ -1245,7 +1299,7 @@ impl OutOfProcessPool {
             }
             RpcOp::CbPushLocatorV2 => {
                 let req: RpcCbPushLocatorReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                    decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 send_cb_unit_result(
                     ch,
                     pkt,
@@ -1260,7 +1314,7 @@ impl OutOfProcessPool {
             }
             RpcOp::CbOpenChildStreamV2 => {
                 let req: RpcCbOpenChildReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                    decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 match sink.open_child_stream(
                     &req.entry_path,
                     req.known_len,
@@ -1287,7 +1341,7 @@ impl OutOfProcessPool {
             }
             RpcOp::CbEmitRecordBatchV2 => {
                 let req: RpcCbEmitRecordBatchReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                    decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 send_cb_unit_result(
                     ch,
                     pkt,
@@ -1298,7 +1352,7 @@ impl OutOfProcessPool {
             }
             RpcOp::CbEmitProgress => {
                 let req: RpcCbEmitProgressReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                    decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 send_cb_unit_result(
                     ch,
                     pkt,
@@ -1308,8 +1362,7 @@ impl OutOfProcessPool {
                 )
             }
             RpcOp::CbEscalate => {
-                let req: RpcCbEscalateReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbEscalateReq = decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 send_cb_unit_result(
                     ch,
                     pkt,
@@ -1319,7 +1372,7 @@ impl OutOfProcessPool {
                 )
             }
             RpcOp::CbSkip => {
-                let req: RpcCbSkipReq = decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbSkipReq = decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 send_cb_unit_result(
                     ch,
                     pkt,
@@ -1347,15 +1400,16 @@ impl OutOfProcessPool {
 
     fn dispatch_source_only_callback(
         &self,
-        pkt: &RpcPacket,
+        pkt: &RpcPacketRef<'_>,
         ch: &mut ShmChannel,
+        cb_read_buf: &mut Zeroizing<Vec<u8>>,
         source: &mut dyn RuntimeExtractorSource,
         cache: &mut ReadAheadCache,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<(), RpcCallError> {
         match pkt.op {
             RpcOp::CbRead => {
-                let req: RpcCbReadReq = decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbReadReq = decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 let cap = usize::try_from(req.max_bytes)
                     .unwrap_or(MAX_OOP_BULK_CHUNK_BYTES)
                     .min(MAX_OOP_BULK_CHUNK_BYTES);
@@ -1371,23 +1425,31 @@ impl OutOfProcessPool {
                         );
                     }
                 };
-                let mut buf = Zeroizing::new(vec![0u8; cap]);
-                match source.read(&mut buf) {
+                scrub_and_reset_scratch(cb_read_buf);
+                cb_read_buf.resize(cap, 0);
+                let read_res = source.read(&mut cb_read_buf[..cap]);
+                let send_res = match read_res {
                     Ok(n) => {
-                        buf.truncate(n);
+                        let n = n.min(cap);
                         send_cb_ok(
                             ch,
                             pkt,
-                            &RpcCbReadRespRef { data: &buf },
+                            &RpcCbReadRespRef {
+                                data: &cb_read_buf[..n],
+                            },
                             self.frame_deadline,
                             cancel,
                         )
                     }
                     Err(err) => send_cb_err(ch, pkt, &err, self.frame_deadline, cancel),
-                }
+                };
+                // Explicitly zeroize the full `cap` slice BEFORE `.clear()` so no read residue lingers.
+                cb_read_buf[..cap].zeroize();
+                scrub_and_reset_scratch(cb_read_buf);
+                send_res
             }
             RpcOp::CbReadAt => {
-                let req: RpcCbReadAtReq = decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbReadAtReq = decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 let cap = usize::try_from(req.max_bytes)
                     .unwrap_or(MAX_OOP_BULK_CHUNK_BYTES)
                     .min(MAX_OOP_BULK_CHUNK_BYTES);
@@ -1395,7 +1457,7 @@ impl OutOfProcessPool {
                     Ok(data) => send_cb_ok(
                         ch,
                         pkt,
-                        &RpcCbReadRespRef { data: &data },
+                        &RpcCbReadRespRef { data },
                         self.frame_deadline,
                         cancel,
                     ),
@@ -1408,10 +1470,12 @@ impl OutOfProcessPool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_archive_resolve_callback<'a>(
         &self,
-        pkt: &RpcPacket,
+        pkt: &RpcPacketRef<'_>,
         ch: &mut ShmChannel,
+        cb_read_buf: &mut Zeroizing<Vec<u8>>,
         source: &mut dyn RuntimeExtractorSource,
         cache: &mut ReadAheadCache,
         children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>>,
@@ -1419,7 +1483,7 @@ impl OutOfProcessPool {
     ) -> Result<(), RpcCallError> {
         match pkt.op {
             RpcOp::CbRead | RpcOp::CbReadAt => {
-                self.dispatch_source_only_callback(pkt, ch, source, cache, cancel)
+                self.dispatch_source_only_callback(pkt, ch, cb_read_buf, source, cache, cancel)
             }
             RpcOp::CbChildWrite | RpcOp::CbChildFinish | RpcOp::CbChildAbort => {
                 self.dispatch_child_callback(pkt, ch, children, cancel)
@@ -1432,7 +1496,7 @@ impl OutOfProcessPool {
 
     fn dispatch_child_callback<'a>(
         &self,
-        pkt: &RpcPacket,
+        pkt: &RpcPacketRef<'_>,
         ch: &mut ShmChannel,
         children: &mut BTreeMap<u64, Box<dyn RuntimeChildStream + 'a>>,
         cancel: Option<CancelSignal<'_>>,
@@ -1440,7 +1504,7 @@ impl OutOfProcessPool {
         match pkt.op {
             RpcOp::CbChildWrite => {
                 let req: RpcCbChildWriteReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                    decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 let _lease = match self
                     .governor
                     .try_acquire_lease(self.pool_kind, req.data.len() as u64)
@@ -1466,7 +1530,7 @@ impl OutOfProcessPool {
                 send_cb_unit_result(ch, pkt, res, self.frame_deadline, cancel)
             }
             RpcOp::CbChildFinish => {
-                let req: RpcCbChildIdReq = decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbChildIdReq = decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 let res = match children.remove(&req.child_id) {
                     Some(child) => child.finish(),
                     None => Err(PluginError::PluginInvocationFailed {
@@ -1477,7 +1541,7 @@ impl OutOfProcessPool {
                 send_cb_unit_result(ch, pkt, res, self.frame_deadline, cancel)
             }
             RpcOp::CbChildAbort => {
-                let req: RpcCbChildIdReq = decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                let req: RpcCbChildIdReq = decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 if let Some(child) = children.remove(&req.child_id) {
                     child.abort();
                 }
@@ -1491,7 +1555,7 @@ impl OutOfProcessPool {
 
     fn dispatch_export_callback(
         &self,
-        pkt: &RpcPacket,
+        pkt: &RpcPacketRef<'_>,
         ch: &mut ShmChannel,
         sink: &mut dyn RuntimeExportSink,
         cancel: Option<CancelSignal<'_>>,
@@ -1499,7 +1563,7 @@ impl OutOfProcessPool {
         match pkt.op {
             RpcOp::CbExportSinkWrite => {
                 let req: RpcExportSinkWriteReq =
-                    decode_rpc_body(&pkt.body).map_err(RpcCallError::Ipc)?;
+                    decode_rpc_body(pkt.body).map_err(RpcCallError::Ipc)?;
                 let _lease = match self
                     .governor
                     .try_acquire_lease(self.pool_kind, req.data.len() as u64)
@@ -1593,7 +1657,7 @@ impl OutOfProcessExportSession<'_> {
             RpcOp::FinishExport,
             &(),
             sig,
-            |pkt, ch| {
+            |pkt, ch, _| {
                 self.pool
                     .dispatch_export_callback(pkt, ch, &mut *self.sink, sig)
             },
@@ -1634,7 +1698,7 @@ impl OutOfProcessExportSession<'_> {
             RpcOp::AbortExport,
             &(),
             None,
-            |pkt, ch| {
+            |pkt, ch, _| {
                 self.pool
                     .dispatch_export_callback(pkt, ch, &mut *self.sink, None)
             },
@@ -1665,7 +1729,7 @@ impl OutOfProcessExportSession<'_> {
             op,
             req,
             sig,
-            |pkt, ch| {
+            |pkt, ch, _| {
                 self.pool
                     .dispatch_export_callback(pkt, ch, &mut *self.sink, sig)
             },
@@ -1744,10 +1808,10 @@ impl ReadAheadCache {
         source: &mut dyn RuntimeExtractorSource,
         offset: u64,
         max_bytes: usize,
-    ) -> Result<Zeroizing<Vec<u8>>, PluginError> {
+    ) -> Result<&[u8], PluginError> {
         let cap = max_bytes.min(MAX_OOP_BULK_CHUNK_BYTES);
         if cap == 0 {
-            return Ok(Zeroizing::new(Vec::new()));
+            return Ok(&[]);
         }
 
         let window_end = self.window_start.saturating_add(self.window.len() as u64);
@@ -1755,11 +1819,11 @@ impl ReadAheadCache {
             let rel = usize::try_from(offset - self.window_start).unwrap_or(0);
             let avail = self.window.len().saturating_sub(rel);
             let take = avail.min(cap);
-            return Ok(Zeroizing::new(self.window[rel..rel + take].to_vec()));
+            return Ok(&self.window[rel..rel + take]);
         }
 
-        // Release prior window & lease before acquiring the new lease.
-        self.window = Zeroizing::new(Vec::new());
+        // Scrub prior window & release lease before acquiring the new lease.
+        scrub_and_reset_scratch(&mut self.window);
         self.lease = None;
 
         // Try full 256 KiB read-ahead window first; fall back to exact `cap` if pool quota is tight.
@@ -1773,35 +1837,51 @@ impl ReadAheadCache {
             (cap, l)
         };
 
-        let mut buf = Zeroizing::new(vec![0u8; fetch_len]);
-        let n = source.read_at(offset, &mut buf)?;
-        buf.truncate(n);
-        self.window_start = offset;
-        self.window = buf;
-        self.lease = Some(lease);
-
-        let take = self.window.len().min(cap);
-        Ok(Zeroizing::new(self.window[..take].to_vec()))
+        self.window.resize(fetch_len, 0);
+        match source.read_at(offset, &mut self.window[..fetch_len]) {
+            Ok(n) => {
+                let n = n.min(fetch_len);
+                if n < fetch_len {
+                    self.window[n..fetch_len].zeroize();
+                }
+                self.window.truncate(n);
+                self.window_start = offset;
+                self.lease = Some(lease);
+                let take = self.window.len().min(cap);
+                Ok(&self.window[..take])
+            }
+            Err(err) => {
+                self.window[..fetch_len].zeroize();
+                scrub_and_reset_scratch(&mut self.window);
+                Err(err)
+            }
+        }
     }
 }
 
 fn send_cb_ok<T: Serialize>(
     ch: &mut ShmChannel,
-    pkt: &RpcPacket,
+    pkt: &RpcPacketRef<'_>,
     val: &T,
     deadline: Duration,
     cancel: Option<CancelSignal<'_>>,
 ) -> Result<(), RpcCallError> {
-    let payload = encode_rpc(pkt.call_id, pkt.stream_id, RpcOp::CbResponseOk, val)
-        .map_err(RpcCallError::Ipc)?;
-    ch.send_frame_with_cancel(FrameStatus::Ok, &payload, Some(deadline), cancel)
-        .map_err(RpcCallError::Ipc)?;
+    ch.send_rpc_with_cancel(
+        FrameStatus::Ok,
+        pkt.call_id,
+        pkt.stream_id,
+        RpcOp::CbResponseOk,
+        val,
+        Some(deadline),
+        cancel,
+    )
+    .map_err(RpcCallError::Ipc)?;
     Ok(())
 }
 
 fn send_cb_err(
     ch: &mut ShmChannel,
-    pkt: &RpcPacket,
+    pkt: &RpcPacketRef<'_>,
     err: &PluginError,
     deadline: Duration,
     cancel: Option<CancelSignal<'_>>,
@@ -1816,16 +1896,22 @@ fn send_cb_err(
         status,
         message: err.to_string(),
     };
-    let payload = encode_rpc(pkt.call_id, pkt.stream_id, RpcOp::CbResponseErr, &body)
-        .map_err(RpcCallError::Ipc)?;
-    ch.send_frame_with_cancel(FrameStatus::ErrPlugin, &payload, Some(deadline), cancel)
-        .map_err(RpcCallError::Ipc)?;
+    ch.send_rpc_with_cancel(
+        FrameStatus::ErrPlugin,
+        pkt.call_id,
+        pkt.stream_id,
+        RpcOp::CbResponseErr,
+        &body,
+        Some(deadline),
+        cancel,
+    )
+    .map_err(RpcCallError::Ipc)?;
     Ok(())
 }
 
 fn send_cb_unit_result(
     ch: &mut ShmChannel,
-    pkt: &RpcPacket,
+    pkt: &RpcPacketRef<'_>,
     res: Result<(), PluginError>,
     deadline: Duration,
     cancel: Option<CancelSignal<'_>>,
@@ -1869,14 +1955,17 @@ mod tests {
             slots.idle.push_back(Some(OopWorker {
                 child: dummy_child,
                 channel: host_ch,
+                rx_buf: Zeroizing::new(Vec::new()),
+                cb_read_buf: Zeroizing::new(Vec::new()),
             }));
         }
 
         thread::spawn(move || {
+            use crate::oop::protocol::encode_rpc;
             let frame = child_ch
                 .recv_frame(Some(Duration::from_secs(2)), None)
                 .expect("mock worker recv request");
-            let pkt = decode_rpc_packet(&frame.payload).expect("decode rpc packet");
+            let pkt = decode_rpc_packet_borrowed(&frame.payload).expect("decode rpc packet");
             assert_eq!(pkt.op, RpcOp::ValidateBatch);
             let resp = RpcValidateBatchResp {
                 verdicts: verdicts_to_return,

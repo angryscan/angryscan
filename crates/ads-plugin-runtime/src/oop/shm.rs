@@ -13,10 +13,31 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use ads_plugin::{DecodedFrame, FrameStatus, IpcFault, SHM_FRAME_HEADER_LEN, ShmFrameCodec};
+use ads_plugin::{
+    DecodedFrame, DecodedFrameRef, FrameStatus, IpcFault, SHM_FRAME_HEADER_LEN, ShmFrameCodec,
+};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::oop::protocol::{RpcOp, encode_rpc_into};
 use crate::types::CancelSignal;
+
+/// Maximum retained capacity (`512 KiB`) for reusable zeroized IPC scratch buffers.
+pub(crate) const SCRATCH_RETAIN_CAP_BYTES: usize = 512 * 1024;
+
+/// Explicitly zeroizes `buf[..used]` BEFORE `.clear()`, and shrinks capacity back to
+/// [`SCRATCH_RETAIN_CAP_BYTES`] if an oversized payload grew the scratch buffer past the cap.
+#[inline]
+pub(crate) fn scrub_and_reset_scratch(buf: &mut Zeroizing<Vec<u8>>) {
+    let used = buf.len();
+    if used > 0 {
+        buf[..used].zeroize();
+        buf.clear();
+    }
+    if buf.capacity() > SCRATCH_RETAIN_CAP_BYTES {
+        buf.zeroize();
+        buf.shrink_to(SCRATCH_RETAIN_CAP_BYTES);
+    }
+}
 
 /// Capacity of each SPSC ring buffer (`8 MiB`, power of two, comfortably fits
 /// `DEFAULT_MAX_FRAME_PAYLOAD_BYTES` = `4 MiB` + 24B SHM header and `1 MiB` Reveal JSON).
@@ -78,6 +99,9 @@ pub struct ShmChannel {
     codec: ShmFrameCodec,
     tx_seq: u64,
     rx_seq: u64,
+    tx_scratch: Zeroizing<Vec<u8>>,
+    rx_scratch: Zeroizing<Vec<u8>>,
+    rpc_scratch: Zeroizing<Vec<u8>>,
     #[cfg(unix)]
     shm_fd: Option<i32>,
     #[cfg(unix)]
@@ -186,6 +210,9 @@ impl ShmChannel {
             codec,
             tx_seq: 1,
             rx_seq: 1,
+            tx_scratch: Zeroizing::new(Vec::new()),
+            rx_scratch: Zeroizing::new(Vec::new()),
+            rpc_scratch: Zeroizing::new(Vec::new()),
             shm_fd: None, // Closed by `ParentPostSpawnFds` after spawn; `mmap` retains the object.
             tx_notify_fd: h2c_w,
             rx_notify_fd: c2h_r,
@@ -230,6 +257,9 @@ impl ShmChannel {
             codec,
             tx_seq: 1,
             rx_seq: 1,
+            tx_scratch: Zeroizing::new(Vec::new()),
+            rx_scratch: Zeroizing::new(Vec::new()),
+            rpc_scratch: Zeroizing::new(Vec::new()),
             shm_fd: Some(args.shm_fd),
             tx_notify_fd: args.c2h_notify_write_fd,
             rx_notify_fd: args.h2c_notify_read_fd,
@@ -296,6 +326,9 @@ impl ShmChannel {
                 codec,
                 tx_seq: 1,
                 rx_seq: 1,
+                tx_scratch: Zeroizing::new(Vec::new()),
+                rx_scratch: Zeroizing::new(Vec::new()),
+                rpc_scratch: Zeroizing::new(Vec::new()),
                 mapping_handle: handle,
             },
             ChildTransportArgs { mapping_name: name },
@@ -336,6 +369,9 @@ impl ShmChannel {
             codec,
             tx_seq: 1,
             rx_seq: 1,
+            tx_scratch: Zeroizing::new(Vec::new()),
+            rx_scratch: Zeroizing::new(Vec::new()),
+            rpc_scratch: Zeroizing::new(Vec::new()),
             mapping_handle: handle,
         })
     }
@@ -394,52 +430,104 @@ impl ShmChannel {
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<u64, IpcFault> {
         let seq = self.tx_seq;
-        let frame = Zeroizing::new(self.codec.encode_frame(seq, status, payload)?);
-        if frame.len() > SHM_RING_CAPACITY {
+        if let Err(err) = self
+            .codec
+            .encode_frame_into(&mut self.tx_scratch, seq, status, payload)
+        {
+            scrub_and_reset_scratch(&mut self.tx_scratch);
+            return Err(err);
+        }
+        self.transmit_tx_scratch(seq, payload.len(), deadline, cancel)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_rpc_with_cancel<T: serde::Serialize>(
+        &mut self,
+        status: FrameStatus,
+        call_id: u64,
+        stream_id: u64,
+        op: RpcOp,
+        value: &T,
+        deadline: Option<Duration>,
+        cancel: Option<CancelSignal<'_>>,
+    ) -> Result<u64, IpcFault> {
+        if let Err(err) = encode_rpc_into(&mut self.rpc_scratch, call_id, stream_id, op, value) {
+            scrub_and_reset_scratch(&mut self.rpc_scratch);
+            return Err(err);
+        }
+        let payload_len = self.rpc_scratch.len();
+        let seq = self.tx_seq;
+        let encode_res =
+            self.codec
+                .encode_frame_into(&mut self.tx_scratch, seq, status, &self.rpc_scratch);
+        scrub_and_reset_scratch(&mut self.rpc_scratch);
+        if let Err(err) = encode_res {
+            scrub_and_reset_scratch(&mut self.tx_scratch);
+            return Err(err);
+        }
+        self.transmit_tx_scratch(seq, payload_len, deadline, cancel)
+    }
+
+    fn transmit_tx_scratch(
+        &mut self,
+        seq: u64,
+        payload_len: usize,
+        deadline: Option<Duration>,
+        cancel: Option<CancelSignal<'_>>,
+    ) -> Result<u64, IpcFault> {
+        if self.tx_scratch.len() > SHM_RING_CAPACITY {
+            scrub_and_reset_scratch(&mut self.tx_scratch);
             return Err(IpcFault::OversizedFrame {
-                payload_len: u32::try_from(payload.len()).unwrap_or(u32::MAX),
+                payload_len: u32::try_from(payload_len).unwrap_or(u32::MAX),
                 max_payload_bytes: u32::try_from(SHM_RING_CAPACITY - SHM_FRAME_HEADER_LEN)
                     .unwrap_or(u32::MAX),
             });
         }
 
-        let start = Instant::now();
-        let (ctrl, data_ptr) = self.tx_ring();
-        let need = frame.len() as u64;
+        let send_res = (|| {
+            let start = Instant::now();
+            let (ctrl, data_ptr) = self.tx_ring();
+            let frame_slice: &[u8] = &self.tx_scratch;
+            let need = frame_slice.len() as u64;
 
-        loop {
-            if cancel.is_some_and(CancelSignal::is_cancelled) {
-                return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
-                    "cancelled",
-                )));
+            loop {
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
+                        "cancelled",
+                    )));
+                }
+                if ctrl.closed.load(Ordering::Acquire) != 0 {
+                    return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
+                        "SHM channel closed",
+                    )));
+                }
+                let write_pos = ctrl.write_pos.load(Ordering::Relaxed);
+                let read_pos = ctrl.read_pos.load(Ordering::Acquire);
+                let used = write_pos.saturating_sub(read_pos);
+                let free = (SHM_RING_CAPACITY as u64).saturating_sub(used);
+                if free >= need {
+                    write_ring_bytes(data_ptr, write_pos, frame_slice);
+                    ctrl.write_pos
+                        .store(write_pos.wrapping_add(need), Ordering::Release);
+                    self.notify_peer();
+                    return Ok(());
+                }
+                if let Some(lim) = deadline
+                    && start.elapsed() > lim
+                {
+                    return Err(IpcFault::TruncatedOrTimedOutFrame(format!(
+                        "SHM tx ring full for >{}ms",
+                        lim.as_millis()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
-            if ctrl.closed.load(Ordering::Acquire) != 0 {
-                return Err(IpcFault::TruncatedOrTimedOutFrame(String::from(
-                    "SHM channel closed",
-                )));
-            }
-            let write_pos = ctrl.write_pos.load(Ordering::Relaxed);
-            let read_pos = ctrl.read_pos.load(Ordering::Acquire);
-            let used = write_pos.saturating_sub(read_pos);
-            let free = (SHM_RING_CAPACITY as u64).saturating_sub(used);
-            if free >= need {
-                write_ring_bytes(data_ptr, write_pos, &frame);
-                ctrl.write_pos
-                    .store(write_pos.wrapping_add(need), Ordering::Release);
-                self.tx_seq = self.tx_seq.wrapping_add(1);
-                self.notify_peer();
-                return Ok(seq);
-            }
-            if let Some(lim) = deadline
-                && start.elapsed() > lim
-            {
-                return Err(IpcFault::TruncatedOrTimedOutFrame(format!(
-                    "SHM tx ring full for >{}ms",
-                    lim.as_millis()
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        })();
+
+        scrub_and_reset_scratch(&mut self.tx_scratch);
+        send_res?;
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+        Ok(seq)
     }
 
     /// Waits for and decodes the next 24B CRC32C frame from the receive SPSC ring.
@@ -456,6 +544,45 @@ impl ShmChannel {
         deadline: Option<Duration>,
         cancel: Option<CancelSignal<'_>>,
     ) -> Result<DecodedFrame, IpcFault> {
+        self.with_recv_frame(deadline, cancel, |borrowed| {
+            Ok(DecodedFrame {
+                seq: borrowed.seq,
+                status: borrowed.status,
+                payload: borrowed.payload.to_vec(),
+            })
+        })
+    }
+
+    /// Receives and validates the next frame into the channel's internal zeroizing `rx_scratch`,
+    /// passes a borrowed [`DecodedFrameRef`] to `f`, and scrubs `rx_scratch` before returning.
+    pub(crate) fn with_recv_frame<T, F>(
+        &mut self,
+        deadline: Option<Duration>,
+        cancel: Option<CancelSignal<'_>>,
+        f: F,
+    ) -> Result<T, IpcFault>
+    where
+        F: FnOnce(DecodedFrameRef<'_>) -> Result<T, IpcFault>,
+    {
+        let mut rx_buf = std::mem::replace(&mut self.rx_scratch, Zeroizing::new(Vec::new()));
+        let res = self
+            .recv_frame_into(&mut rx_buf, deadline, cancel)
+            .and_then(f);
+        scrub_and_reset_scratch(&mut rx_buf);
+        self.rx_scratch = rx_buf;
+        res
+    }
+
+    /// Receives and validates the next frame into `frame_buf`, returning a zero-copy
+    /// [`DecodedFrameRef`] borrowing `frame_buf`. The caller MUST call [`scrub_and_reset_scratch`]
+    /// on `frame_buf` after processing the borrowed payload.
+    pub(crate) fn recv_frame_into<'b>(
+        &mut self,
+        frame_buf: &'b mut Zeroizing<Vec<u8>>,
+        deadline: Option<Duration>,
+        cancel: Option<CancelSignal<'_>>,
+    ) -> Result<DecodedFrameRef<'b>, IpcFault> {
+        scrub_and_reset_scratch(frame_buf);
         let start = Instant::now();
         let (ctrl, data_ptr) = self.rx_ring();
 
@@ -493,17 +620,34 @@ impl ShmChannel {
         // 2. Wait until full frame is available.
         let _ = self.wait_for_bytes(ctrl, total_len as u64, start, deadline, cancel)?;
 
-        let mut frame_buf = Zeroizing::new(vec![0u8; total_len]);
-        read_ring_bytes(data_ptr, read_pos, &mut frame_buf);
+        frame_buf.resize(total_len, 0);
+        read_ring_bytes(data_ptr, read_pos, &mut frame_buf[..total_len]);
         // Zeroize consumed ring bytes to prevent PII residue in shared memory.
         zeroize_ring_bytes(data_ptr, read_pos, total_len);
         ctrl.read_pos
             .store(read_pos.wrapping_add(total_len as u64), Ordering::Release);
 
         let expected_seq = self.rx_seq;
-        let decoded = self.codec.decode_frame(expected_seq, &frame_buf, None)?;
+        // Validate header & CRC32C first without holding the return lifetime across the error branch.
+        if let Err(err) =
+            self.codec
+                .decode_frame_borrowed(expected_seq, &frame_buf[..total_len], None)
+        {
+            scrub_and_reset_scratch(frame_buf);
+            return Err(err);
+        }
         self.rx_seq = self.rx_seq.wrapping_add(1);
-        Ok(decoded)
+        Ok(DecodedFrameRef {
+            seq: expected_seq,
+            status: FrameStatus::from_u32(u32::from_le_bytes([
+                frame_buf[20],
+                frame_buf[21],
+                frame_buf[22],
+                frame_buf[23],
+            ]))
+            .unwrap_or(FrameStatus::Ok),
+            payload: &frame_buf[SHM_FRAME_HEADER_LEN..total_len],
+        })
     }
 
     fn wait_for_bytes(
@@ -614,6 +758,9 @@ impl ShmChannel {
 impl Drop for ShmChannel {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
+        scrub_and_reset_scratch(&mut self.tx_scratch);
+        scrub_and_reset_scratch(&mut self.rx_scratch);
+        scrub_and_reset_scratch(&mut self.rpc_scratch);
         self.close();
         #[cfg(unix)]
         {
@@ -890,4 +1037,41 @@ fn set_nonblocking(fd: i32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn scrub_and_reset_scratch_zeroizes_used_bytes_before_clear_and_caps_retained_capacity() {
+        let mut buf = Zeroizing::new(Vec::with_capacity(1024));
+        buf.extend_from_slice(b"SUPER-SECRET-PII-PAYLOAD-4276-3800-1234-5679");
+        let used = buf.len();
+        let ptr = buf.as_ptr();
+
+        scrub_and_reset_scratch(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.as_ptr(), ptr, "capacity <= 512 KiB must be retained");
+        // SAFETY: `buf` retained the exact same allocation of `>= used` initialized zeroized bytes.
+        let backing = unsafe { std::slice::from_raw_parts(buf.as_ptr(), used) };
+        assert!(
+            backing.iter().all(|&b| b == 0),
+            "used slice must be explicitly zeroized before clear()"
+        );
+
+        // Oversized buffer (> 512 KiB) must zeroize and shrink back to `<= SCRATCH_RETAIN_CAP_BYTES`
+        // (allowing allocator bucket rounding within a small margin, or exact `shrink_to`).
+        let oversized = SCRATCH_RETAIN_CAP_BYTES * 2;
+        buf.resize(oversized, 0xAA);
+        assert!(buf.capacity() >= oversized);
+        scrub_and_reset_scratch(&mut buf);
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() < oversized,
+            "expected capacity to shrink below {oversized}, got {}",
+            buf.capacity()
+        );
+    }
 }

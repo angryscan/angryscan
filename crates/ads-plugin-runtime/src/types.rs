@@ -42,8 +42,10 @@ pub struct RuntimeExtractorCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RuntimeProbeInfo {
     /// Leading object bytes.
+    #[serde(with = "crate::oop::protocol::cbor_bytes")]
     pub head: Vec<u8>,
     /// Optional trailing object bytes.
+    #[serde(with = "crate::oop::protocol::cbor_bytes::option")]
     pub tail: Option<Vec<u8>>,
     /// Optional filename.
     pub file_name: Option<String>,
@@ -296,6 +298,7 @@ pub struct RuntimeChunkInput {
     /// Monotonic chunk identifier.
     pub chunk_id: u64,
     /// Chunk bytes.
+    #[serde(with = "crate::oop::protocol::cbor_bytes")]
     pub data: Vec<u8>,
     /// Optional structured record field name.
     pub field_name: Option<String>,

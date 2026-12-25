@@ -178,6 +178,17 @@ pub struct DecodedFrame {
     pub payload: Vec<u8>,
 }
 
+/// Validated, zero-copy borrowed SHM ring frame view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedFrameRef<'a> {
+    /// Request/response correlation sequence number (`>= 1`).
+    pub seq: u64,
+    /// Frame status code.
+    pub status: FrameStatus,
+    /// Validated payload slice borrowed from the caller's frame buffer.
+    pub payload: &'a [u8],
+}
+
 /// Stateless encoder/decoder for 24-byte little-endian CRC32C-protected SHM frames.
 ///
 /// Header layout (all fields little-endian):
@@ -223,13 +234,27 @@ impl ShmFrameCodec {
         self.deadline
     }
 
-    /// Encodes a 24-byte LE header + payload with CRC32C integrity tag.
+    /// Encodes a 24-byte LE header + payload with CRC32C integrity tag into a new `Vec<u8>`.
     pub fn encode_frame(
         &self,
         seq: u64,
         status: FrameStatus,
         payload: &[u8],
     ) -> Result<Vec<u8>, IpcFault> {
+        let mut frame = Vec::new();
+        self.encode_frame_into(&mut frame, seq, status, payload)?;
+        Ok(frame)
+    }
+
+    /// Encodes a 24-byte LE header + payload with CRC32C integrity tag into `out`,
+    /// clearing any existing bytes in `out` while reusing its heap allocation.
+    pub fn encode_frame_into(
+        &self,
+        out: &mut Vec<u8>,
+        seq: u64,
+        status: FrameStatus,
+        payload: &[u8],
+    ) -> Result<(), IpcFault> {
         let payload_len = u32::try_from(payload.len()).map_err(|_| IpcFault::OversizedFrame {
             payload_len: u32::MAX,
             max_payload_bytes: self.max_payload_bytes,
@@ -241,17 +266,18 @@ impl ShmFrameCodec {
             });
         }
 
-        let mut frame = Vec::with_capacity(SHM_FRAME_HEADER_LEN + payload.len());
-        frame.extend_from_slice(&SHM_FRAME_MAGIC.to_le_bytes());
-        frame.extend_from_slice(&seq.to_le_bytes());
-        frame.extend_from_slice(&payload_len.to_le_bytes());
-        frame.extend_from_slice(&[0u8; 4]); // placeholder for crc32c
-        frame.extend_from_slice(&(status as u32).to_le_bytes());
-        frame.extend_from_slice(payload);
+        out.clear();
+        out.reserve(SHM_FRAME_HEADER_LEN + payload.len());
+        out.extend_from_slice(&SHM_FRAME_MAGIC.to_le_bytes());
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]); // placeholder for crc32c
+        out.extend_from_slice(&(status as u32).to_le_bytes());
+        out.extend_from_slice(payload);
 
-        let crc = compute_frame_crc(&frame[0..16], &frame[20..24], payload);
-        frame[16..20].copy_from_slice(&crc.to_le_bytes());
-        Ok(frame)
+        let crc = compute_frame_crc(&out[0..16], &out[20..24], payload);
+        out[16..20].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
     }
 
     /// Decodes and verifies a 24-byte LE SHM frame against `expected_seq`, size limits,
@@ -262,6 +288,21 @@ impl ShmFrameCodec {
         frame_bytes: &[u8],
         elapsed: Option<Duration>,
     ) -> Result<DecodedFrame, IpcFault> {
+        let borrowed = self.decode_frame_borrowed(expected_seq, frame_bytes, elapsed)?;
+        Ok(DecodedFrame {
+            seq: borrowed.seq,
+            status: borrowed.status,
+            payload: borrowed.payload.to_vec(),
+        })
+    }
+
+    /// Decodes and verifies a 24-byte LE SHM frame without copying the payload slice.
+    pub fn decode_frame_borrowed<'a>(
+        &self,
+        expected_seq: u64,
+        frame_bytes: &'a [u8],
+        elapsed: Option<Duration>,
+    ) -> Result<DecodedFrameRef<'a>, IpcFault> {
         if let Some(dt) = elapsed
             && dt > self.deadline
         {
@@ -363,10 +404,10 @@ impl ShmFrameCodec {
             });
         }
 
-        Ok(DecodedFrame {
+        Ok(DecodedFrameRef {
             seq,
             status,
-            payload: payload.to_vec(),
+            payload,
         })
     }
 }
@@ -428,5 +469,72 @@ impl ShmFrameSession {
         elapsed: Option<Duration>,
     ) -> Result<DecodedFrame, IpcFault> {
         self.codec.decode_frame(request_seq, frame_bytes, elapsed)
+    }
+
+    /// Encodes a request frame into `out` with the current `seq` and advances `seq` by 1.
+    pub fn encode_request_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        payload: &[u8],
+    ) -> Result<u64, IpcFault> {
+        let seq = self.next_seq;
+        self.codec
+            .encode_frame_into(out, seq, FrameStatus::Ok, payload)?;
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| IpcFault::CorruptFrame(String::from("SHM sequence number overflow")))?;
+        Ok(seq)
+    }
+
+    /// Decodes and validates a response frame without copying the payload slice.
+    pub fn decode_response_borrowed<'a>(
+        &self,
+        request_seq: u64,
+        frame_bytes: &'a [u8],
+        elapsed: Option<Duration>,
+    ) -> Result<DecodedFrameRef<'a>, IpcFault> {
+        self.codec
+            .decode_frame_borrowed(request_seq, frame_bytes, elapsed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_frame_into_and_decode_frame_borrowed_reuse_buffer_without_copy() {
+        let codec = ShmFrameCodec::new(1024, Duration::from_millis(500));
+        let mut scratch = Vec::with_capacity(256);
+        let initial_ptr = scratch.as_ptr();
+
+        codec
+            .encode_frame_into(&mut scratch, 7, FrameStatus::Ok, b"borrowed-payload")
+            .expect("encode_frame_into");
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+
+        let decoded = codec
+            .decode_frame_borrowed(7, &scratch, Some(Duration::from_millis(10)))
+            .expect("decode_frame_borrowed");
+        assert_eq!(decoded.seq, 7);
+        assert_eq!(decoded.status, FrameStatus::Ok);
+        assert_eq!(decoded.payload, b"borrowed-payload");
+        assert_eq!(
+            decoded.payload.as_ptr(),
+            scratch[SHM_FRAME_HEADER_LEN..].as_ptr()
+        );
+
+        // Reuse the same buffer for a shorter frame and verify old trailing bytes are cleared.
+        codec
+            .encode_frame_into(&mut scratch, 8, FrameStatus::ErrQuota, b"ok")
+            .expect("encode_frame_into second");
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        let decoded2 = codec
+            .decode_frame_borrowed(8, &scratch, None)
+            .expect("decode_frame_borrowed second");
+        assert_eq!(decoded2.seq, 8);
+        assert_eq!(decoded2.status, FrameStatus::ErrQuota);
+        assert_eq!(decoded2.payload, b"ok");
     }
 }

@@ -11,9 +11,9 @@ pub mod tuf;
 
 pub use error::{BundleError, IpcFault, PluginError};
 pub use ipc::{
-    DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_FRAME_PAYLOAD_BYTES, DecodedFrame, ExecutionMode,
-    ExecutionPolicy, FrameStatus, IsolationPolicy, NativeTrustOrigin, SHM_FRAME_HEADER_LEN,
-    SHM_FRAME_MAGIC, ShmFrameCodec, ShmFrameSession, select_execution_mode,
+    DEFAULT_FRAME_DEADLINE_MS, DEFAULT_MAX_FRAME_PAYLOAD_BYTES, DecodedFrame, DecodedFrameRef,
+    ExecutionMode, ExecutionPolicy, FrameStatus, IsolationPolicy, NativeTrustOrigin,
+    SHM_FRAME_HEADER_LEN, SHM_FRAME_MAGIC, ShmFrameCodec, ShmFrameSession, select_execution_mode,
     select_execution_mode_with_policy,
 };
 pub use manifest::{
