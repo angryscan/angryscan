@@ -73,7 +73,9 @@ pub struct SafeAppError {
     pub message: String,
     /// Whether retrying the operation may succeed without changing configuration.
     pub retryable: bool,
-    /// Strictly allowlisted structured metadata fields (no paths, URIs, or secrets).
+    /// Strictly allowlisted structured metadata fields (no raw filesystem paths, credentials, or
+    /// secrets; `reference` stores a safe identifier/scheme with URI sanitization and `file:` path
+    /// redaction).
     pub details: BTreeMap<String, String>,
 }
 
@@ -278,7 +280,13 @@ impl AppError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Io(err)
-            | Self::Config(ads_config::ConfigError::Io { source: err, .. })
+            | Self::Config(
+                ads_config::ConfigError::Io { source: err, .. }
+                | ads_config::ConfigError::Pack {
+                    source: ads_pack::PackError::Io(err),
+                    ..
+                },
+            )
             | Self::Bundle(ads_plugin::BundleError::Io(err))
             | Self::Tuf(
                 ads_plugin::tuf::TufError::Io(err)
@@ -362,17 +370,32 @@ impl AppError {
                 details.insert(String::from("secret_key"), key.clone());
             }
             Self::CredentialRequired { reference, .. } => {
-                details.insert(
-                    String::from("reference"),
-                    crate::sanitize::sanitize_error_or_detail_text(reference),
-                );
+                let safe_reference = if reference
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+                {
+                    String::from("file:[REDACTED_PATH]")
+                } else {
+                    crate::sanitize::sanitize_error_or_detail_text(reference)
+                };
+                details.insert(String::from("reference"), safe_reference);
             }
             _ => {}
         }
 
+        let message = match self {
+            Self::CredentialRequired { reason, .. } => {
+                let safe_ref = details.get("reference").map_or("", String::as_str);
+                let safe_reason = crate::sanitize::sanitize_error_or_detail_text(reason);
+                format!("credential required for '{safe_ref}': {safe_reason}")
+            }
+            _ => crate::sanitize::sanitize_error_or_detail_text(&self.to_string()),
+        };
+
         SafeAppError {
             code: self.code(),
-            message: crate::sanitize::sanitize_error_or_detail_text(&self.to_string()),
+            message,
             retryable: self.is_retryable(),
             details,
         }
@@ -823,5 +846,49 @@ mod tests {
             ))
             .is_retryable()
         );
+    }
+
+    #[test]
+    fn to_safe_error_redacts_file_scheme_reference_path() {
+        for raw_ref in ["file:/etc/ads/db.pwd", "FILE:/etc/ads/db.pwd"] {
+            let err = AppError::CredentialRequired {
+                reference: String::from(raw_ref),
+                reason: String::from("file not readable"),
+            };
+            let safe = err.to_safe_error();
+            assert_eq!(
+                safe.details.get("reference").map(String::as_str),
+                Some("file:[REDACTED_PATH]")
+            );
+            assert!(
+                !safe
+                    .details
+                    .get("reference")
+                    .is_some_and(|v| v.contains("/etc/ads/db.pwd"))
+            );
+            assert!(!safe.message.contains("/etc/ads/db.pwd"));
+            assert!(safe.message.contains("file:[REDACTED_PATH]"));
+        }
+    }
+
+    #[test]
+    fn config_pack_io_error_retryability_matches_io_kind() {
+        let retryable = AppError::Config(ads_config::ConfigError::Pack {
+            path: Some(PathBuf::from("/tmp/example.adspack")),
+            source: ads_pack::PackError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "pack read timed out",
+            )),
+        });
+        assert!(retryable.is_retryable());
+
+        let non_retryable = AppError::Config(ads_config::ConfigError::Pack {
+            path: Some(PathBuf::from("/tmp/example.adspack")),
+            source: ads_pack::PackError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "pack missing",
+            )),
+        });
+        assert!(!non_retryable.is_retryable());
     }
 }

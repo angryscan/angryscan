@@ -650,7 +650,11 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
     let scan_ulid = args.store.as_ref().map(|s| s.meta().scan_ulid);
     let scan_dir = args.store.as_ref().map(|s| s.scan_dir().to_path_buf());
     let session_store = args.store.clone();
-    let session_targets = args.target_labels.clone();
+    let session_targets = args
+        .target_labels
+        .iter()
+        .map(|label| ads_types::sanitize_uri(label).into_owned())
+        .collect();
     let started_instant = Instant::now();
     let finished_elapsed_ms = Arc::new(AtomicU64::new(u64::MAX));
     let epoch = args.pipeline_config.epoch;
@@ -1688,6 +1692,62 @@ mod tests {
             "elapsed_ms must stay frozen after terminal event"
         );
 
+        let outcome = session.wait().expect("wait completed");
+        assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+    }
+
+    #[test]
+    fn scan_session_live_scan_sanitizes_custom_uri_targets() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = open_test_workspace(&tmp.path().join("ws_live_sanitize"));
+        let (started_tx, started_rx) = bounded(1);
+        let (release_tx, release_rx) = bounded(1);
+
+        let session = start_scan(
+            &ws,
+            ScanSource::Custom {
+                source: Box::new(WaitUntilCancelOrSignalSource {
+                    started_tx,
+                    release_rx,
+                }),
+                targets: vec![String::from(
+                    "postgres://alice:s3cr3t@db.corp:5432/prod?token=tok_123",
+                )],
+            },
+            StartScanOptions {
+                io_threads: Some(1),
+                cpu_threads: Some(1),
+                event_tick_interval: Duration::from_millis(20),
+                ..StartScanOptions::default()
+            },
+        )
+        .expect("start store scan");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("started");
+
+        let live = session.live_scan().expect("store session has live_scan");
+        let expected = vec![String::from(
+            "postgres://db.corp:5432/prod?token=[REDACTED]",
+        )];
+        assert_eq!(live.targets(), expected.as_slice());
+        assert!(
+            live.targets()
+                .iter()
+                .all(|t| !t.contains("s3cr3t") && !t.contains("tok_123"))
+        );
+
+        let overview = live.overview();
+        assert_eq!(overview.targets, expected);
+        assert!(
+            overview
+                .targets
+                .iter()
+                .all(|t| !t.contains("s3cr3t") && !t.contains("tok_123"))
+        );
+        drop(live);
+
+        release_tx.send(()).expect("release scan");
         let outcome = session.wait().expect("wait completed");
         assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
     }

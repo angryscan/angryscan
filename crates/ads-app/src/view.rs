@@ -132,6 +132,13 @@ pub struct DistinctPageRequest {
 }
 
 /// Single aggregated distinct-value row returned by [`OpenedScan::query_distinct_values`].
+///
+/// # Privacy
+///
+/// `value_hmac` is an internal domain-scoped digest intended for in-workspace correlation
+/// (such as [`OpenedScan::lookup_objects_by_value_hmac`]) and MUST NOT be serialized into
+/// default/external user-facing reports without explicit opt-in (analogous to
+/// `IncludeRawValues` / `include_value_hmac`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistinctValueRow {
     /// Keyed HMAC-SHA256 digest of the normalized value.
@@ -151,6 +158,12 @@ pub struct DistinctValueRow {
 }
 
 /// Paginated response returned by [`OpenedScan::query_distinct_values`].
+///
+/// # Privacy
+///
+/// Items carry `value_hmac`, which is an internal domain-scoped digest and MUST NOT be
+/// serialized into default/external user-facing reports without explicit opt-in (analogous to
+/// `IncludeRawValues` / `include_value_hmac`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistinctPageResponse {
     /// Exact count of distinct values matching the filter across the scan.

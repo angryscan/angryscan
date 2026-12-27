@@ -38,6 +38,7 @@ const SENSITIVE_KEYS: &[&str] = &[
     "apikey",
     "x-api-key",
     "authorization",
+    "proxy-authorization",
     "cookie",
     "set-cookie",
     "private_key",
@@ -79,7 +80,7 @@ const LINE_AUTH_SCHEMES: &[&str] = &[
 ///
 /// Redacts:
 /// 1. PEM private key blocks (multiline, single-line, and truncated/unclosed) -> `[REDACTED_PEM]`.
-/// 2. HTTP `Authorization`, `X-Api-Key`, `Cookie`, `Set-Cookie` headers and standalone `Bearer` tokens.
+/// 2. HTTP `Authorization`, `Proxy-Authorization`, `X-Api-Key`, `Cookie`, `Set-Cookie` headers and standalone `Bearer` tokens.
 /// 3. Leading and embedded `scheme://` URIs via [`ads_types::sanitize_uri`] (preserving
 ///    `file://` and `stdin://` URIs outside sensitive key values).
 /// 4. JSON, TOML, and DSN `key=value` pairs for sensitive keys (preserving quotes and delimiters).
@@ -240,8 +241,19 @@ fn skip_horizontal_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn starts_with_redacted(bytes: &[u8], pos: usize) -> bool {
+    bytes[pos..].starts_with(REDACTED.as_bytes())
+}
+
 fn scan_token_end(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && !is_token_delimiter(bytes[i]) {
+    while i < bytes.len() {
+        if starts_with_redacted(bytes, i) {
+            i += REDACTED.len();
+            continue;
+        }
+        if is_token_delimiter(bytes[i]) {
+            break;
+        }
         i += 1;
     }
     i
@@ -457,6 +469,16 @@ fn redact_http_headers_and_bearer(input: &str) -> Cow<'_, str> {
             continue;
         }
 
+        if starts_with_ascii_ignore_case(rest, "proxy-authorization:") {
+            i = redact_authorization_value(
+                input,
+                i + "proxy-authorization:".len(),
+                &mut out,
+                &mut copied_until,
+            );
+            continue;
+        }
+
         if starts_with_ascii_ignore_case(rest, "x-api-key:") {
             let after_colon = i + "x-api-key:".len();
             let val_start = skip_horizontal_ws(bytes, after_colon);
@@ -575,19 +597,88 @@ fn is_preserved_uri_scheme(scheme: &str) -> bool {
     scheme.eq_ignore_ascii_case("file") || scheme.eq_ignore_ascii_case("stdin")
 }
 
-fn scan_uri_end(bytes: &[u8], start: usize, stop_at_semicolon: bool) -> usize {
+#[derive(Clone, Copy)]
+enum UriSemicolonPolicy {
+    Always,
+    UnlessInUserinfo,
+    BeforeSensitiveEq,
+}
+
+fn is_hard_uri_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'>' | b',')
+}
+
+fn find_last_at_in_authority(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let mut last_at = None;
+    while i < bytes.len() {
+        if starts_with_redacted(bytes, i) {
+            i += REDACTED.len();
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'@' {
+            last_at = Some(i);
+        } else if matches!(b, b'/' | b'?' | b'#') || is_hard_uri_delimiter(b) {
+            break;
+        }
+        i += 1;
+    }
+    last_at
+}
+
+fn starts_with_sensitive_eq_pair(input: &str, pos: usize) -> bool {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let key_start = skip_horizontal_ws(bytes, pos);
+    if key_start >= len || !is_ident_char(bytes[key_start]) {
+        return false;
+    }
+    let mut key_end = key_start;
+    while key_end < len && is_ident_char(bytes[key_end]) {
+        key_end += 1;
+    }
+    if !is_sensitive_eq_key(&input[key_start..key_end]) {
+        return false;
+    }
+    let eq_pos = skip_horizontal_ws(bytes, key_end);
+    eq_pos < len && bytes[eq_pos] == b'='
+}
+
+fn scan_uri_end(input: &str, start: usize, semicolon_policy: UriSemicolonPolicy) -> usize {
+    let bytes = input.as_bytes();
     let mut uri_end = start;
+    let mut in_authority = true;
+    let mut last_at_in_authority: Option<Option<usize>> = None;
     while uri_end < bytes.len() {
-        let b = bytes[uri_end];
-        if b == b'[' && bytes[uri_end..].starts_with(REDACTED.as_bytes()) {
+        if starts_with_redacted(bytes, uri_end) {
             uri_end += REDACTED.len();
             continue;
         }
-        if b.is_ascii_whitespace()
-            || matches!(b, b'"' | b'\'' | b')' | b']' | b'>' | b',')
-            || (stop_at_semicolon && b == b';')
-        {
+        let b = bytes[uri_end];
+        if is_hard_uri_delimiter(b) {
             break;
+        }
+        if matches!(b, b'/' | b'?' | b'#') {
+            in_authority = false;
+        } else if b == b';' {
+            let should_stop = match semicolon_policy {
+                UriSemicolonPolicy::Always => true,
+                UriSemicolonPolicy::UnlessInUserinfo => {
+                    if in_authority {
+                        let last_at = *last_at_in_authority
+                            .get_or_insert_with(|| find_last_at_in_authority(bytes, uri_end + 1));
+                        last_at.is_none_or(|at| uri_end >= at)
+                    } else {
+                        true
+                    }
+                }
+                UriSemicolonPolicy::BeforeSensitiveEq => {
+                    starts_with_sensitive_eq_pair(input, uri_end + 1)
+                }
+            };
+            if should_stop {
+                break;
+            }
         }
         uri_end += 1;
     }
@@ -653,11 +744,12 @@ fn match_standalone_uri_end(input: &str, start: usize) -> Option<usize> {
         return None;
     }
     let scheme = &input[start..pos];
-    Some(scan_uri_end(
-        bytes,
-        pos + 3,
-        !is_preserved_uri_scheme(scheme),
-    ))
+    let semicolon_policy = if is_preserved_uri_scheme(scheme) {
+        UriSemicolonPolicy::BeforeSensitiveEq
+    } else {
+        UriSemicolonPolicy::Always
+    };
+    Some(scan_uri_end(input, pos + 3, semicolon_policy))
 }
 
 fn scan_kv_value(
@@ -734,7 +826,7 @@ fn scan_kv_value(
 
     let mut end = val_start;
     while end < len {
-        if bytes[end] == b'[' && bytes[end..].starts_with(REDACTED.as_bytes()) {
+        if starts_with_redacted(bytes, end) {
             end += REDACTED.len();
             continue;
         }
@@ -858,7 +950,11 @@ fn leading_uri_end(text: &str) -> Option<usize> {
     if !first.is_ascii_alphabetic() || !scheme_bytes.all(is_uri_scheme_char) {
         return None;
     }
-    Some(scan_uri_end(text.as_bytes(), sep_pos + 3, false))
+    Some(scan_uri_end(
+        text,
+        sep_pos + 3,
+        UriSemicolonPolicy::UnlessInUserinfo,
+    ))
 }
 
 fn append_sanitized_embedded_uris(text: &str, out: &mut String) {
@@ -875,7 +971,10 @@ fn append_sanitized_embedded_uris(text: &str, out: &mut String) {
         while scheme_start > cursor && is_uri_scheme_char(bytes[scheme_start - 1]) {
             scheme_start -= 1;
         }
-        let uri_end = scan_uri_end(bytes, sep_pos + 3, false);
+        while scheme_start < sep_pos && !bytes[scheme_start].is_ascii_alphabetic() {
+            scheme_start += 1;
+        }
+        let uri_end = scan_uri_end(text, sep_pos + 3, UriSemicolonPolicy::UnlessInUserinfo);
         out.push_str(&text[cursor..scheme_start]);
         if scheme_start < sep_pos {
             let candidate = &text[scheme_start..uri_end];
@@ -1284,6 +1383,130 @@ mod tests {
         assert_eq!(
             sanitize_error_or_detail_text("password = \"unclosed\ntoken = \"s3cr3t\""),
             "password = \"[REDACTED]\ntoken = \"[REDACTED]\""
+        );
+    }
+
+    #[test]
+    fn sanitize_is_idempotent_across_all_categories_and_redacts_redacted_prefix_suffix() {
+        assert_eq!(
+            sanitize_error_or_detail_text("Authorization: Bearer [REDACTED]my_secret_suffix"),
+            "Authorization: Bearer [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("X-Api-Key: [REDACTED]my_secret_suffix, status=401"),
+            "X-Api-Key: [REDACTED], status=401"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("Bearer [REDACTED]my_secret_suffix"),
+            "Bearer [REDACTED]"
+        );
+
+        let samples = [
+            "load error:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA123456\n-----END RSA PRIVATE KEY-----\ntrailing",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc.def",
+            "Authorization: Digest username=\"Mufasa\", response=\"secret\"",
+            "Authorization: CustomScheme s3cr3t",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz",
+            "Proxy-Authorization: Digest username=\"Mufasa\", response=\"secret\"",
+            "Proxy-Authorization: CustomScheme s3cr3t",
+            "X-Api-Key: sk_live_12345, status=401",
+            "Cookie: sid=abc; theme=dark\nHost: example.com",
+            "Set-Cookie: sid=abc; HttpOnly; Secure",
+            "failed with Bearer tok_98765 in header",
+            "connect failed for postgres://alice:s3cr3t@db.corp:5432/prod?token=abc&sslmode=require",
+            r#"{"password": "s3cr3t", "proxy-authorization": "Basic dXNlcjpwYXNz"}"#,
+            "password = \"s3cr3t\"\npassphrase = 'my pass'\n",
+            "Server=db;Password='p''secret';AccountKey=secret==;User=app;",
+        ];
+        for sample in samples {
+            let once = sanitize_error_or_detail_text(sample);
+            let twice = sanitize_error_or_detail_text(&once);
+            assert_eq!(twice, once, "sanitizer must be idempotent for: {sample}");
+        }
+    }
+
+    #[test]
+    fn redacts_proxy_authorization_headers_and_json_key() {
+        assert_eq!(
+            sanitize_error_or_detail_text("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+            "Proxy-Authorization: Basic [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text(
+                r#"proxy-authorization: Digest username="Mufasa", response="secret""#
+            ),
+            "proxy-authorization: Digest [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("Proxy-Authorization: CustomScheme s3cr3t"),
+            "Proxy-Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text(r#"{"proxy-authorization": "Basic dXNlcjpwYXNz"}"#),
+            r#"{"proxy-authorization": "[REDACTED]"}"#
+        );
+    }
+
+    #[test]
+    fn sanitizes_prefixed_uri_schemes_and_semicolon_separated_uris() {
+        assert_eq!(
+            sanitize_error_or_detail_text("401-https://user:pass@host/api?token=abc"),
+            "401-https://host/api?token=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("1.postgres://alice:s3cr3t@db.corp/prod"),
+            "1.postgres://db.corp/prod"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("...https://alice:s3cr3t@host/api"),
+            "...https://host/api"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("coap+tcp://alice:s3cr3t@host/api?token=abc"),
+            "coap+tcp://host/api?token=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("123://not-a-valid-scheme/path"),
+            "123://not-a-valid-scheme/path"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text(
+                "Endpoint=sb://ns.servicebus.windows.net/;Mirror=postgres://alice:s3cr3t@db.corp:5432/prod"
+            ),
+            "Endpoint=sb://ns.servicebus.windows.net/;Mirror=postgres://db.corp:5432/prod"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("https://h1/a;https://u2:p2@h2/b"),
+            "https://h1/a;https://h2/b"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("https://h1;https://u2:p2@h2/b"),
+            "https://h1;https://h2/b"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("postgres://u:p;1@h/db"),
+            "postgres://h/db"
+        );
+        let many_semicolons = format!("https://{}@h/db", ";".repeat(50_000));
+        assert_eq!(
+            sanitize_error_or_detail_text(&many_semicolons),
+            "https://h/db"
+        );
+    }
+
+    #[test]
+    fn redacts_sensitive_key_pairs_after_semicolon_following_file_or_stdin_uris() {
+        assert_eq!(
+            sanitize_error_or_detail_text("failed to open file:///tmp/report.csv;password=s3cr3t"),
+            "failed to open file:///tmp/report.csv;password=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("source=stdin://-;token=s3cr3t"),
+            "source=stdin://-;token=[REDACTED]"
+        );
+        assert_eq!(
+            sanitize_error_or_detail_text("file:///tmp/a;b?password=1#token=2"),
+            "file:///tmp/a;b?password=1#token=2"
         );
     }
 }
