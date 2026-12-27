@@ -51,7 +51,11 @@ pub use session::{
     ScanSource, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
 };
 pub use uri::parse_file_uri_to_path;
-pub use view::{ScanOverview, ScanRegistry, ScanView, reconcile_interrupted_scans};
+pub use view::{
+    DistinctPageRequest, DistinctPageResponse, DistinctSort, DistinctValueRow,
+    MAX_DISTINCT_PAGE_LIMIT, MAX_DISTINCT_PAGE_OFFSET, OpenedScan, ScanOverview, ScanRegistry,
+    ScanView, reconcile_interrupted_scans,
+};
 pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions};
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
@@ -94,8 +98,13 @@ pub use ads_sink::{
     WorkerResultWriter,
 };
 pub use ads_store::{
-    ActiveEngineMeta, DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest,
-    ObjectPageResponse, ObjectRow, ObjectSort, ScanDiff, ScanMeta,
+    ActiveEngineMeta, CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
+    DetectorFormatHeatmap, DiffOptions, DistinctIndexSummary, DistinctPartitionMeta, FacetCounts,
+    HeatmapCell, IntersectionResult, ObjectFilter, ObjectPageRequest, ObjectPageResponse,
+    ObjectRow, ObjectSort, ScanDiff, ScanMeta, TreemapNode, TreemapResult,
 };
-pub use ads_types::{IncludeRawValues, Locator, PluginFaultSummary, ReadPlan, Severity};
+pub use ads_types::{
+    DetectorId, Hmac256, IncludeRawValues, Locator, MaskedPreview, PluginFaultSummary, ReadPlan,
+    Severity,
+};
 pub use ads_validate::{CustomValidator, NoopCustomValidator, Verdict};
