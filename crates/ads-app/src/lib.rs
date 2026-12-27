@@ -17,7 +17,9 @@ pub mod uri;
 pub mod view;
 pub mod workspace;
 
-pub use connections::{ConnectionService, ResolvedPluginConfig, zeroize_json_value};
+pub use connections::{
+    ConnectionService, ConnectionTestReport, ResolvedPluginConfig, zeroize_json_value,
+};
 pub use error::{AppError, AppErrorCode, SafeAppError};
 pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{

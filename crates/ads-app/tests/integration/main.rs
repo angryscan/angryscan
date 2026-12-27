@@ -1,3 +1,4 @@
+mod catalog_ui_and_concurrency;
 mod connections_and_secrets;
 mod engine_autoload;
 mod events_errors_and_tray;
