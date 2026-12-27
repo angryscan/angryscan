@@ -10,6 +10,7 @@ pub mod fingerprint;
 pub mod mask;
 pub mod plugins;
 pub mod reveal;
+pub mod sanitize;
 pub mod secrets;
 pub mod session;
 pub mod uri;
@@ -17,7 +18,7 @@ pub mod view;
 pub mod workspace;
 
 pub use connections::{ConnectionService, ResolvedPluginConfig, zeroize_json_value};
-pub use error::AppError;
+pub use error::{AppError, AppErrorCode, SafeAppError};
 pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{
     ActiveValidatorFingerprintMeta, compute_plan_fingerprint, compute_profile_plan_fingerprint,
@@ -42,6 +43,7 @@ pub use plugins::{
     try_registry_candidates,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
+pub use sanitize::sanitize_error_or_detail_text;
 pub use secrets::{
     NonInteractivePromptProvider, SecretPromptProvider, SecretResolver, SecretVaultService,
     WorkspaceKeyHandle, open_workspace_key,

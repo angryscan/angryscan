@@ -16,6 +16,7 @@ use ads_sink::{
 };
 use ads_types::{ReadPlan, Severity};
 use ads_validate::CustomValidator;
+use serde::{Deserialize, Serialize};
 
 pub(super) const DEFAULT_EVENT_TICK_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -376,7 +377,8 @@ impl fmt::Debug for ResumeScanOptions {
 }
 
 /// Push telemetry events emitted by [`super::ScanSession::subscribe_events`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScanEvent {
     /// Scan session coordinator started.
     Started {
@@ -419,7 +421,7 @@ pub enum ScanEvent {
     Failed {
         /// Scan ULID when backed by `ScanStore`.
         scan_ulid: Option<String>,
-        /// Error message.
+        /// Sanitized error message.
         error: String,
     },
 }
@@ -445,4 +447,70 @@ pub struct ScanRunOutcome {
     pub errored_objects: u64,
     /// Total distinct values persisted in `distinct/index.bin`, or `None` when no `ScanStore` is attached.
     pub distinct_values: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_sink::{ScanProgressSnapshot, ScanSummary};
+
+    use super::ScanEvent;
+
+    #[test]
+    fn scan_event_serde_round_trip_uses_snake_case_type_tag() {
+        let cases = [
+            (
+                ScanEvent::Started {
+                    scan_ulid: Some(String::from("01JTESTEVENT00000000000001")),
+                    epoch: 2,
+                },
+                "started",
+            ),
+            (
+                ScanEvent::ProgressTick(ScanProgressSnapshot::default()),
+                "progress_tick",
+            ),
+            (
+                ScanEvent::IndexUpdated {
+                    generation: 7,
+                    objects_indexed: 42,
+                    findings_indexed: 99,
+                },
+                "index_updated",
+            ),
+            (
+                ScanEvent::Paused {
+                    scan_ulid: Some(String::from("01JTESTEVENT00000000000001")),
+                    epoch: 3,
+                },
+                "paused",
+            ),
+            (
+                ScanEvent::Completed {
+                    scan_ulid: Some(String::from("01JTESTEVENT00000000000001")),
+                    summary: ScanSummary::default(),
+                },
+                "completed",
+            ),
+            (ScanEvent::Cancelled { scan_ulid: None }, "cancelled"),
+            (
+                ScanEvent::Failed {
+                    scan_ulid: Some(String::from("01JTESTEVENT00000000000001")),
+                    error: String::from("connection failed"),
+                },
+                "failed",
+            ),
+        ];
+
+        for (event, expected_tag) in cases {
+            let value = serde_json::to_value(&event).expect("serialize ScanEvent");
+            assert_eq!(
+                value.get("type").and_then(serde_json::Value::as_str),
+                Some(expected_tag),
+                "unexpected tag for {event:?}"
+            );
+            let round_tripped: ScanEvent =
+                serde_json::from_value(value).expect("deserialize ScanEvent");
+            assert_eq!(round_tripped, event);
+        }
+    }
 }

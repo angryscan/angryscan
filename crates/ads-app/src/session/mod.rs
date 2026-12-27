@@ -715,7 +715,7 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
             },
             Err(err) => ScanEvent::Failed {
                 scan_ulid: coord_scan_ulid,
-                error: err.to_string(),
+                error: crate::sanitize::sanitize_error_or_detail_text(&err.to_string()),
             },
         };
         let _ = done_tx.send(terminal_event);

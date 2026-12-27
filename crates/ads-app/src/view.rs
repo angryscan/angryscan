@@ -527,7 +527,7 @@ impl Ord for DistinctHeapEntry {
 }
 
 /// Complete Stage A overview of a persisted scan returned by [`ScanView::show_scan`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScanOverview {
     /// Persisted scan metadata (`meta.json`).
     pub meta: ScanMeta,
@@ -1692,5 +1692,20 @@ mod tests {
         assert!(view.delete_scan(ulid).expect("delete after release"));
         assert!(!scan_dir.exists());
         assert!(ws.get_scan(ulid).expect("get_scan after delete").is_none());
+    }
+
+    #[test]
+    fn scan_overview_serde_round_trip_preserves_domain_fields() {
+        let (_dir, ws) = init_workspace();
+        let ulid = "01JTESTOVERVIEW00000000001";
+        let store = create_test_scan(&ws, ulid, vec![String::from("/data")], true);
+        drop(store);
+
+        let view = ScanView::from_workspace_store(&ws);
+        let overview = view.show_scan(ulid).expect("show_scan");
+
+        let json = serde_json::to_string(&overview).expect("serialize ScanOverview");
+        let parsed: ScanOverview = serde_json::from_str(&json).expect("deserialize ScanOverview");
+        assert_eq!(parsed, overview);
     }
 }

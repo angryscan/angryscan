@@ -1,8 +1,81 @@
 //! Error types for the `ads-app` L2 application facade.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Stable machine-readable error code for every [`AppError`] variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppErrorCode {
+    /// Configuration, workspace layout, pack discovery, or scan index error.
+    Config,
+    /// Scan store or result sink error.
+    Sink,
+    /// Detection plan compilation or execution error.
+    Detect,
+    /// Streaming pipeline execution error.
+    Pipeline,
+    /// Data source discovery or open error.
+    DataSource,
+    /// Master key provider or OS keystore error.
+    Key,
+    /// Encrypted workspace secret vault error.
+    Vault,
+    /// Plugin manifest, configuration schema, ABI, or invocation error.
+    Plugin,
+    /// Plugin bundle verification, signature, or digest error.
+    Bundle,
+    /// TUF v1.0.x repository metadata verification or transport error.
+    Tuf,
+    /// Requested registry transport scheme is unsupported or disabled.
+    UnsupportedTransport,
+    /// Post-scan or streaming export error.
+    Export,
+    /// Filesystem I/O error.
+    Io,
+    /// Credential could not be resolved because a runtime secret or prompt is required.
+    CredentialRequired,
+    /// Plaintext secret or embedded URI/DSN credentials were rejected.
+    PlaintextSecretRejected,
+    /// Requested connection profile does not exist.
+    ConnectionNotFound,
+    /// Requested plugin module is not installed.
+    PluginNotFound,
+    /// Requested secret key does not exist in the encrypted vault.
+    SecretNotFound,
+    /// Referenced connector plugin is not installed or registered.
+    ConnectorNotInstalled,
+    /// Invalid or non-`file://` URI supplied where a local path was expected.
+    InvalidFileUri,
+    /// Requested scan ULID does not exist.
+    ScanNotFound,
+    /// Requested object ID does not exist in the scan store.
+    ObjectNotFound,
+    /// Invalid caller input or unsupported operation state.
+    InvalidInput,
+    /// Batch masking destination paths collide case-insensitively.
+    MaskOutputCollision,
+    /// Relative masking output path attempted to escape target directory.
+    MaskPathTraversal,
+    /// Background scan coordinator thread panicked.
+    CoordinatorPanicked,
+}
+
+/// Sanitized, IPC/UI-safe error payload derived from [`AppError`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafeAppError {
+    /// Stable `snake_case` error code.
+    pub code: AppErrorCode,
+    /// Sanitized human-readable message with secrets and credentials redacted.
+    pub message: String,
+    /// Whether retrying the operation may succeed without changing configuration.
+    pub retryable: bool,
+    /// Strictly allowlisted structured metadata fields (no paths, URIs, or secrets).
+    pub details: BTreeMap<String, String>,
+}
 
 /// Unified error type returned by `ads-app` facade services.
 #[derive(Debug, Error)]
@@ -165,14 +238,176 @@ pub enum AppError {
     CoordinatorPanicked,
 }
 
+impl AppError {
+    /// Returns the stable machine-readable [`AppErrorCode`] for this error.
+    #[must_use]
+    pub const fn code(&self) -> AppErrorCode {
+        match self {
+            Self::Config(_) => AppErrorCode::Config,
+            Self::Sink(_) => AppErrorCode::Sink,
+            Self::Detect(_) => AppErrorCode::Detect,
+            Self::Pipeline(_) => AppErrorCode::Pipeline,
+            Self::DataSource(_) => AppErrorCode::DataSource,
+            Self::Key(_) => AppErrorCode::Key,
+            Self::Vault(_) => AppErrorCode::Vault,
+            Self::Plugin(_) => AppErrorCode::Plugin,
+            Self::Bundle(_) => AppErrorCode::Bundle,
+            Self::Tuf(_) => AppErrorCode::Tuf,
+            Self::UnsupportedTransport(_) => AppErrorCode::UnsupportedTransport,
+            Self::Export(_) => AppErrorCode::Export,
+            Self::Io(_) => AppErrorCode::Io,
+            Self::CredentialRequired { .. } => AppErrorCode::CredentialRequired,
+            Self::PlaintextSecretRejected { .. } => AppErrorCode::PlaintextSecretRejected,
+            Self::ConnectionNotFound { .. } => AppErrorCode::ConnectionNotFound,
+            Self::PluginNotFound { .. } => AppErrorCode::PluginNotFound,
+            Self::SecretNotFound { .. } => AppErrorCode::SecretNotFound,
+            Self::ConnectorNotInstalled { .. } => AppErrorCode::ConnectorNotInstalled,
+            Self::InvalidFileUri { .. } => AppErrorCode::InvalidFileUri,
+            Self::ScanNotFound { .. } => AppErrorCode::ScanNotFound,
+            Self::ObjectNotFound { .. } => AppErrorCode::ObjectNotFound,
+            Self::InvalidInput(_) => AppErrorCode::InvalidInput,
+            Self::MaskOutputCollision { .. } => AppErrorCode::MaskOutputCollision,
+            Self::MaskPathTraversal { .. } => AppErrorCode::MaskPathTraversal,
+            Self::CoordinatorPanicked => AppErrorCode::CoordinatorPanicked,
+        }
+    }
+
+    /// Returns `true` when this error represents a transient I/O, lock, backpressure,
+    /// or transport condition that may succeed on retry.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Io(err)
+            | Self::Config(ads_config::ConfigError::Io { source: err, .. })
+            | Self::Bundle(ads_plugin::BundleError::Io(err))
+            | Self::Tuf(
+                ads_plugin::tuf::TufError::Io(err)
+                | ads_plugin::tuf::TufError::Bundle(ads_plugin::BundleError::Io(err)),
+            )
+            | Self::Export(ads_export::ExportError::Io(err))
+            | Self::Plugin(
+                ads_plugin::PluginError::Io(err)
+                | ads_plugin::PluginError::Bundle(ads_plugin::BundleError::Io(err)),
+            ) => is_retryable_io_error(err),
+            Self::Sink(err)
+            | Self::Pipeline(ads_flow::PipelineError::Sink(err))
+            | Self::Export(ads_export::ExportError::Sink(err)) => is_retryable_sink_error(err),
+            Self::Config(_)
+            | Self::Detect(_)
+            | Self::Pipeline(_)
+            | Self::DataSource(_)
+            | Self::Key(_)
+            | Self::Vault(_)
+            | Self::Plugin(_)
+            | Self::Bundle(_)
+            | Self::Tuf(_)
+            | Self::UnsupportedTransport(_)
+            | Self::Export(_)
+            | Self::CredentialRequired { .. }
+            | Self::PlaintextSecretRejected { .. }
+            | Self::ConnectionNotFound { .. }
+            | Self::PluginNotFound { .. }
+            | Self::SecretNotFound { .. }
+            | Self::ConnectorNotInstalled { .. }
+            | Self::InvalidFileUri { .. }
+            | Self::ScanNotFound { .. }
+            | Self::ObjectNotFound { .. }
+            | Self::InvalidInput(_)
+            | Self::MaskOutputCollision { .. }
+            | Self::MaskPathTraversal { .. }
+            | Self::CoordinatorPanicked => false,
+        }
+    }
+
+    /// Converts this error into a sanitized, allowlisted [`SafeAppError`] suitable for UI/IPC.
+    #[must_use]
+    pub fn to_safe_error(&self) -> SafeAppError {
+        let mut details = BTreeMap::new();
+        match self {
+            Self::ScanNotFound { scan_ulid }
+            | Self::Sink(ads_sink::SinkError::ScanAlreadyActive { scan_ulid })
+            | Self::Pipeline(ads_flow::PipelineError::Sink(
+                ads_sink::SinkError::ScanAlreadyActive { scan_ulid },
+            ))
+            | Self::Export(ads_export::ExportError::Sink(
+                ads_sink::SinkError::ScanAlreadyActive { scan_ulid },
+            )) => {
+                details.insert(String::from("scan_ulid"), scan_ulid.clone());
+            }
+            Self::ObjectNotFound {
+                scan_ulid,
+                object_id,
+            } => {
+                details.insert(String::from("scan_ulid"), scan_ulid.clone());
+                details.insert(String::from("object_id"), object_id.to_string());
+            }
+            Self::PluginNotFound { id } => {
+                details.insert(String::from("plugin_id"), id.clone());
+            }
+            Self::ConnectionNotFound { id } => {
+                details.insert(String::from("connection_id"), id.clone());
+            }
+            Self::ConnectorNotInstalled {
+                connection_id,
+                plugin_id,
+            } => {
+                details.insert(String::from("connection_id"), connection_id.clone());
+                details.insert(String::from("plugin_id"), plugin_id.clone());
+            }
+            Self::PlaintextSecretRejected { field, .. }
+            | Self::Config(ads_config::ConfigError::PlaintextSecretRejected { field, .. }) => {
+                details.insert(String::from("field"), field.clone());
+            }
+            Self::SecretNotFound { key } => {
+                details.insert(String::from("secret_key"), key.clone());
+            }
+            Self::CredentialRequired { reference, .. } => {
+                details.insert(
+                    String::from("reference"),
+                    crate::sanitize::sanitize_error_or_detail_text(reference),
+                );
+            }
+            _ => {}
+        }
+
+        SafeAppError {
+            code: self.code(),
+            message: crate::sanitize::sanitize_error_or_detail_text(&self.to_string()),
+            retryable: self.is_retryable(),
+            details,
+        }
+    }
+}
+
+fn is_retryable_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
+fn is_retryable_sink_error(err: &ads_sink::SinkError) -> bool {
+    matches!(
+        err,
+        ads_sink::SinkError::ScanAlreadyActive { .. }
+            | ads_sink::SinkError::BackpressureFull { .. }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
+    use std::path::PathBuf;
 
     use ads_plugin::PluginError;
     use ads_reveal::SecretVaultError;
 
-    use super::AppError;
+    use super::{AppError, AppErrorCode, SafeAppError};
 
     #[test]
     fn display_formats_connection_and_secret_variants_without_leaking_secrets() {
@@ -248,5 +483,345 @@ mod tests {
             AppError::Plugin(PluginError::Io(_))
         ));
         assert!(app_plugin_io.source().is_some());
+    }
+
+    fn app_error_code_cases_part1() -> Vec<(AppError, AppErrorCode, &'static str)> {
+        vec![
+            (
+                AppError::Config(ads_config::ConfigError::MissingPassphrase),
+                AppErrorCode::Config,
+                "config",
+            ),
+            (
+                AppError::Sink(ads_sink::SinkError::Closed),
+                AppErrorCode::Sink,
+                "sink",
+            ),
+            (
+                AppError::Detect(ads_detect::DetectError::PlanMismatch {
+                    expected_plan_id: 1,
+                    actual_plan_id: 2,
+                }),
+                AppErrorCode::Detect,
+                "detect",
+            ),
+            (
+                AppError::Pipeline(ads_flow::PipelineError::Cancelled),
+                AppErrorCode::Pipeline,
+                "pipeline",
+            ),
+            (
+                AppError::DataSource(ads_flow::DataSourceError::Cancelled),
+                AppErrorCode::DataSource,
+                "data_source",
+            ),
+            (
+                AppError::Key(ads_reveal::KeyProviderError::WrongPassphrase),
+                AppErrorCode::Key,
+                "key",
+            ),
+            (
+                AppError::Vault(SecretVaultError::AuthenticationFailed),
+                AppErrorCode::Vault,
+                "vault",
+            ),
+            (
+                AppError::Plugin(PluginError::InvalidManifest(String::from("bad"))),
+                AppErrorCode::Plugin,
+                "plugin",
+            ),
+            (
+                AppError::Bundle(ads_plugin::BundleError::InvalidRegistrySignature),
+                AppErrorCode::Bundle,
+                "bundle",
+            ),
+            (
+                AppError::Tuf(ads_plugin::tuf::TufError::NotFound(String::from(
+                    "root.json",
+                ))),
+                AppErrorCode::Tuf,
+                "tuf",
+            ),
+            (
+                AppError::UnsupportedTransport(String::from("ftp")),
+                AppErrorCode::UnsupportedTransport,
+                "unsupported_transport",
+            ),
+            (
+                AppError::Export(ads_export::ExportError::InvalidFormat(String::from("xml"))),
+                AppErrorCode::Export,
+                "export",
+            ),
+            (
+                AppError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                AppErrorCode::Io,
+                "io",
+            ),
+        ]
+    }
+
+    fn app_error_code_cases_part2() -> Vec<(AppError, AppErrorCode, &'static str)> {
+        vec![
+            (
+                AppError::CredentialRequired {
+                    reference: String::from("vault:db_password"),
+                    reason: String::from("missing"),
+                },
+                AppErrorCode::CredentialRequired,
+                "credential_required",
+            ),
+            (
+                AppError::PlaintextSecretRejected {
+                    field: String::from("password"),
+                    reason: String::from("must use SecretRef"),
+                },
+                AppErrorCode::PlaintextSecretRejected,
+                "plaintext_secret_rejected",
+            ),
+            (
+                AppError::ConnectionNotFound {
+                    id: String::from("prod-pg"),
+                },
+                AppErrorCode::ConnectionNotFound,
+                "connection_not_found",
+            ),
+            (
+                AppError::PluginNotFound {
+                    id: String::from("pg-conn"),
+                },
+                AppErrorCode::PluginNotFound,
+                "plugin_not_found",
+            ),
+            (
+                AppError::SecretNotFound {
+                    key: String::from("api_token"),
+                },
+                AppErrorCode::SecretNotFound,
+                "secret_not_found",
+            ),
+            (
+                AppError::ConnectorNotInstalled {
+                    connection_id: String::from("prod-pg"),
+                    plugin_id: String::from("pg-conn"),
+                },
+                AppErrorCode::ConnectorNotInstalled,
+                "connector_not_installed",
+            ),
+            (
+                AppError::InvalidFileUri {
+                    uri: String::from("postgres://alice:secret@db/prod"),
+                    reason: String::from("not a file URI"),
+                },
+                AppErrorCode::InvalidFileUri,
+                "invalid_file_uri",
+            ),
+            (
+                AppError::ScanNotFound {
+                    scan_ulid: String::from("01JTESTSCAN000000000000001"),
+                },
+                AppErrorCode::ScanNotFound,
+                "scan_not_found",
+            ),
+            (
+                AppError::ObjectNotFound {
+                    scan_ulid: String::from("01JTESTSCAN000000000000001"),
+                    object_id: 42,
+                },
+                AppErrorCode::ObjectNotFound,
+                "object_not_found",
+            ),
+            (
+                AppError::InvalidInput(String::from("bad arg")),
+                AppErrorCode::InvalidInput,
+                "invalid_input",
+            ),
+            (
+                AppError::MaskOutputCollision {
+                    first: PathBuf::from("/tmp/a/Secret.txt"),
+                    second: PathBuf::from("/tmp/a/secret.txt"),
+                    normalized_key: String::from("secret.txt"),
+                },
+                AppErrorCode::MaskOutputCollision,
+                "mask_output_collision",
+            ),
+            (
+                AppError::MaskPathTraversal {
+                    path: PathBuf::from("/etc/passwd"),
+                    reason: String::from("escapes root"),
+                },
+                AppErrorCode::MaskPathTraversal,
+                "mask_path_traversal",
+            ),
+            (
+                AppError::CoordinatorPanicked,
+                AppErrorCode::CoordinatorPanicked,
+                "coordinator_panicked",
+            ),
+        ]
+    }
+
+    #[test]
+    fn app_error_code_covers_all_26_variants_and_serializes_snake_case() {
+        let mut cases = app_error_code_cases_part1();
+        cases.extend(app_error_code_cases_part2());
+
+        assert_eq!(cases.len(), 26);
+        for (err, expected_code, expected_json) in cases {
+            assert_eq!(err.code(), expected_code);
+            let serialized = serde_json::to_string(&expected_code).expect("serialize code");
+            assert_eq!(serialized, format!("\"{expected_json}\""));
+            let parsed: AppErrorCode = serde_json::from_str(&serialized).expect("deserialize code");
+            assert_eq!(parsed, expected_code);
+        }
+    }
+
+    #[test]
+    fn to_safe_error_enforces_allowlist_sanitizes_message_and_classifies_retryable() {
+        let uri_err = AppError::InvalidFileUri {
+            uri: String::from("postgres://alice:s3cr3t@db.corp:5432/prod?token=tok_123"),
+            reason: String::from("expected file:// URI"),
+        };
+        let safe_uri = uri_err.to_safe_error();
+        assert_eq!(safe_uri.code, AppErrorCode::InvalidFileUri);
+        assert!(!safe_uri.retryable);
+        assert!(safe_uri.details.is_empty());
+        assert!(!safe_uri.message.contains("s3cr3t"));
+        assert!(!safe_uri.message.contains("tok_123"));
+        assert!(safe_uri.message.contains("token=[REDACTED]"));
+
+        let collision = AppError::MaskOutputCollision {
+            first: PathBuf::from("/secret/path/A.txt"),
+            second: PathBuf::from("/secret/path/a.txt"),
+            normalized_key: String::from("a.txt"),
+        };
+        assert!(collision.to_safe_error().details.is_empty());
+
+        let traversal = AppError::MaskPathTraversal {
+            path: PathBuf::from("/etc/shadow"),
+            reason: String::from("escapes output directory"),
+        };
+        assert!(traversal.to_safe_error().details.is_empty());
+
+        let obj_err = AppError::ObjectNotFound {
+            scan_ulid: String::from("01JTESTSCAN000000000000001"),
+            object_id: 7,
+        };
+        let safe_obj = obj_err.to_safe_error();
+        assert_eq!(
+            safe_obj.details.get("scan_ulid").map(String::as_str),
+            Some("01JTESTSCAN000000000000001")
+        );
+        assert_eq!(
+            safe_obj.details.get("object_id").map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(safe_obj.details.len(), 2);
+
+        let active_err = AppError::Sink(ads_sink::SinkError::ScanAlreadyActive {
+            scan_ulid: String::from("01JTESTSCAN000000000000002"),
+        });
+        let safe_active = active_err.to_safe_error();
+        assert!(safe_active.retryable);
+        assert_eq!(
+            safe_active.details.get("scan_ulid").map(String::as_str),
+            Some("01JTESTSCAN000000000000002")
+        );
+
+        let cred_err = AppError::CredentialRequired {
+            reference: String::from("https://user:pass@vault.local/k?token=abc"),
+            reason: String::from("Authorization: Bearer eyJ123"),
+        };
+        let safe_cred = cred_err.to_safe_error();
+        assert!(!safe_cred.retryable);
+        assert_eq!(
+            safe_cred.details.get("reference").map(String::as_str),
+            Some("https://vault.local/k?token=[REDACTED]")
+        );
+        assert!(!safe_cred.message.contains("eyJ123"));
+
+        let timeout_io = AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        ));
+        assert!(timeout_io.is_retryable());
+        let not_found_io =
+            AppError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert!(!not_found_io.is_retryable());
+
+        let round_trip: SafeAppError =
+            serde_json::from_str(&serde_json::to_string(&safe_obj).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(round_trip, safe_obj);
+    }
+
+    #[test]
+    fn string_io_and_transport_errors_are_not_retryable_and_export_active_includes_scan_ulid() {
+        assert!(
+            !AppError::Tuf(ads_plugin::tuf::TufError::Transport(String::from(
+                "refusing symlink"
+            )))
+            .is_retryable()
+        );
+        assert!(
+            !AppError::Sink(ads_sink::SinkError::Io(String::from("invalid magic"))).is_retryable()
+        );
+        assert!(
+            !AppError::DataSource(ads_flow::DataSourceError::Io(String::from(
+                "stdin already opened"
+            )))
+            .is_retryable()
+        );
+        assert!(
+            AppError::Sink(ads_sink::SinkError::BackpressureFull {
+                batch_bytes: 16,
+                available_bytes: 0,
+            })
+            .is_retryable()
+        );
+
+        let export_active = AppError::Export(ads_export::ExportError::Sink(
+            ads_sink::SinkError::ScanAlreadyActive {
+                scan_ulid: String::from("01JTESTSCAN000000000000003"),
+            },
+        ));
+        let safe_export_active = export_active.to_safe_error();
+        assert!(safe_export_active.retryable);
+        assert_eq!(
+            safe_export_active
+                .details
+                .get("scan_ulid")
+                .map(String::as_str),
+            Some("01JTESTSCAN000000000000003")
+        );
+
+        assert!(
+            AppError::Bundle(ads_plugin::BundleError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "bundle read timed out"
+            )))
+            .is_retryable()
+        );
+        assert!(
+            !AppError::Bundle(ads_plugin::BundleError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing bundle"
+            )))
+            .is_retryable()
+        );
+        assert!(
+            AppError::Plugin(PluginError::Bundle(ads_plugin::BundleError::Io(
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "interrupted")
+            )))
+            .is_retryable()
+        );
+        assert!(
+            AppError::Tuf(ads_plugin::tuf::TufError::Bundle(
+                ads_plugin::BundleError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "would block"
+                ))
+            ))
+            .is_retryable()
+        );
     }
 }
