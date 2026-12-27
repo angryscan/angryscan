@@ -38,7 +38,10 @@ use crate::fingerprint::{
 use crate::view::OpenedScan;
 use crate::workspace::Workspace;
 
-use events::{EVENT_CHANNEL_CAPACITY, EventSubscribers, ObserverArgs, run_event_observer};
+use events::{
+    ELAPSED_MS_PENDING, EVENT_CHANNEL_CAPACITY, EventSubscribers, ObserverArgs, elapsed_ms_since,
+    run_event_observer,
+};
 use sink::{CoordinatedSink, StoreCreateParams, build_sinks};
 pub(crate) use spec::labels_from_spec;
 use spec::{
@@ -50,7 +53,7 @@ use types::DEFAULT_EVENT_TICK_INTERVAL;
 
 pub use types::{
     IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSource,
-    StallTimeoutOverride, StartScanOptions,
+    ScanTraySummary, StallTimeoutOverride, StartScanOptions,
 };
 
 /// Active reactive scan session running [`ScanPipeline`] on a dedicated coordinator OS thread.
@@ -143,23 +146,62 @@ impl ScanSession {
         ))
     }
 
-    #[allow(dead_code)] // Consumed by ScanSession::tray_summary in section 2.4.
     #[must_use]
     pub(crate) fn elapsed_ms(&self) -> u64 {
         let finished = self.finished_elapsed_ms.load(Ordering::Acquire);
-        if finished == u64::MAX {
-            u64::try_from(self.started_instant.elapsed().as_millis())
-                .unwrap_or(u64::MAX - 1)
-                .min(u64::MAX - 1)
+        if finished == ELAPSED_MS_PENDING {
+            elapsed_ms_since(self.started_instant)
         } else {
             finished
         }
     }
 
-    #[allow(dead_code)] // Consumed by ScanSession::tray_summary in section 2.4.
     #[must_use]
     pub(crate) fn epoch(&self) -> u32 {
         self.epoch
+    }
+
+    /// Returns a privacy-safe aggregated [`ScanTraySummary`] suitable for system tray tooltips
+    /// and OS notifications.
+    ///
+    /// # Notes
+    ///
+    /// - For streaming-only scans (`ScanOutputTarget::Streaming`, where no `ScanStore` is attached),
+    ///   `affected_objects` and `total_findings` are always `0`.
+    /// - Between the coordinator sending its terminal event and the observer thread updating
+    ///   `EventSubscribers`, there is a brief microsecond window where [`Self::is_finished`] may
+    ///   already return `true` while `tray_summary().state` is still `Running` or `Resumed`.
+    #[must_use]
+    pub fn tray_summary(&self) -> ScanTraySummary {
+        let state = {
+            let guard = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+            match &guard.terminal_event {
+                Some(ScanEvent::Completed { .. }) => ScanLifecycleState::Completed,
+                Some(ScanEvent::Paused { epoch, .. }) => {
+                    ScanLifecycleState::Paused { epoch: *epoch }
+                }
+                Some(ScanEvent::Cancelled { .. }) => ScanLifecycleState::Cancelled,
+                Some(ScanEvent::Failed { .. }) => ScanLifecycleState::Failed,
+                _ if self.epoch() > 0 => ScanLifecycleState::Resumed {
+                    epoch: self.epoch(),
+                },
+                _ => ScanLifecycleState::Running,
+            }
+        };
+        let snapshot = self.telemetry.snapshot();
+        let (affected_objects, total_findings) = self.store.as_ref().map_or((0, 0), |store| {
+            let summary = store.scan_summary();
+            (summary.affected_objects, summary.total_occurrences)
+        });
+        let elapsed_ms = self.elapsed_ms();
+        ScanTraySummary::from_snapshot(
+            self.scan_ulid.clone(),
+            state,
+            &snapshot,
+            affected_objects,
+            total_findings,
+            elapsed_ms,
+        )
     }
 
     /// Pull API returning an up-to-date [`ScanProgressSnapshot`] directly from [`TelemetryTracker`].
@@ -656,7 +698,7 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
         .map(|label| ads_types::sanitize_uri(label).into_owned())
         .collect();
     let started_instant = Instant::now();
-    let finished_elapsed_ms = Arc::new(AtomicU64::new(u64::MAX));
+    let finished_elapsed_ms = Arc::new(AtomicU64::new(ELAPSED_MS_PENDING));
     let epoch = args.pipeline_config.epoch;
 
     let started = ScanEvent::Started {
@@ -1675,14 +1717,20 @@ mod tests {
         release_tx.send(()).expect("release scan");
 
         // Wait for observer to publish terminal event and freeze elapsed_ms.
+        let mut saw_completed = false;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50))
                 && matches!(ev, ScanEvent::Completed { .. })
             {
+                saw_completed = true;
                 break;
             }
         }
+        assert!(
+            saw_completed,
+            "observer must emit Completed within deadline"
+        );
         let frozen_ms = session.elapsed_ms();
         assert!(frozen_ms >= before_finish_ms);
         thread::sleep(Duration::from_millis(25));

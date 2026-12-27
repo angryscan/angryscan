@@ -50,7 +50,7 @@ pub use secrets::{
 };
 pub use session::{
     IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
+    ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
 };
 pub use uri::parse_file_uri_to_path;
 pub use view::{

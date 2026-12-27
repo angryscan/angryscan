@@ -10,6 +10,13 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, select};
 use super::types::ScanEvent;
 
 pub(super) const EVENT_CHANNEL_CAPACITY: usize = 64;
+pub(super) const ELAPSED_MS_PENDING: u64 = u64::MAX;
+
+pub(super) fn elapsed_ms_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis())
+        .unwrap_or(ELAPSED_MS_PENDING - 1)
+        .min(ELAPSED_MS_PENDING - 1)
+}
 
 pub(super) struct EventSubscribers {
     pub(super) started_event: Option<ScanEvent>,
@@ -35,11 +42,9 @@ impl EventSubscribers {
     }
 
     pub(super) fn finish(&mut self, terminal: &ScanEvent) {
-        let elapsed_ms = u64::try_from(self.started_instant.elapsed().as_millis())
-            .unwrap_or(u64::MAX - 1)
-            .min(u64::MAX - 1);
+        let elapsed_ms = elapsed_ms_since(self.started_instant);
         let _ = self.finished_elapsed_ms.compare_exchange(
-            u64::MAX,
+            ELAPSED_MS_PENDING,
             elapsed_ms,
             Ordering::AcqRel,
             Ordering::Acquire,
@@ -209,7 +214,7 @@ mod tests {
 
     #[test]
     fn observer_emits_failed_event_when_coordinator_channel_disconnects() {
-        let finished_elapsed_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let finished_elapsed_ms = Arc::new(AtomicU64::new(ELAPSED_MS_PENDING));
         let events = Arc::new(Mutex::new(EventSubscribers {
             started_event: Some(ScanEvent::Started {
                 scan_ulid: Some(String::from("scan-panic-test")),
@@ -256,12 +261,15 @@ mod tests {
             Some(ScanEvent::Failed { scan_ulid: Some(id), error })
             if id == "scan-panic-test" && error.contains("panicked")
         ));
-        assert_ne!(finished_elapsed_ms.load(Ordering::Acquire), u64::MAX);
+        assert_ne!(
+            finished_elapsed_ms.load(Ordering::Acquire),
+            ELAPSED_MS_PENDING
+        );
     }
 
     #[test]
     fn event_subscribers_finish_freezes_elapsed_ms_on_first_terminal_event() {
-        let finished_elapsed_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let finished_elapsed_ms = Arc::new(AtomicU64::new(ELAPSED_MS_PENDING));
         let mut subscribers = EventSubscribers {
             started_event: None,
             terminal_event: None,
@@ -269,14 +277,17 @@ mod tests {
             started_instant: Instant::now(),
             finished_elapsed_ms: Arc::clone(&finished_elapsed_ms),
         };
-        assert_eq!(finished_elapsed_ms.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(
+            finished_elapsed_ms.load(Ordering::Acquire),
+            ELAPSED_MS_PENDING
+        );
 
         thread::sleep(Duration::from_millis(15));
         subscribers.finish(&ScanEvent::Cancelled {
             scan_ulid: Some(String::from("scan-freeze-test")),
         });
         let first_frozen = finished_elapsed_ms.load(Ordering::Acquire);
-        assert_ne!(first_frozen, u64::MAX);
+        assert_ne!(first_frozen, ELAPSED_MS_PENDING);
 
         thread::sleep(Duration::from_millis(25));
         subscribers.finish(&ScanEvent::Failed {

@@ -1,5 +1,6 @@
 mod connections_and_secrets;
 mod engine_autoload;
+mod events_errors_and_tray;
 mod facade_integration_tests;
 mod lazy_extractor_autoload;
 mod opened_scan_and_live_session;
