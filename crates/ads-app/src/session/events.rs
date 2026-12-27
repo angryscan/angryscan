@@ -1,7 +1,8 @@
 //! Push telemetry subscriber registry and non-busy-looping observer thread.
 
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ads_sink::TelemetryTracker;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, select};
@@ -10,11 +11,12 @@ use super::types::ScanEvent;
 
 pub(super) const EVENT_CHANNEL_CAPACITY: usize = 64;
 
-#[derive(Default)]
 pub(super) struct EventSubscribers {
     pub(super) started_event: Option<ScanEvent>,
     pub(super) terminal_event: Option<ScanEvent>,
     pub(super) senders: Vec<Sender<ScanEvent>>,
+    pub(super) started_instant: Instant,
+    pub(super) finished_elapsed_ms: Arc<AtomicU64>,
 }
 
 impl EventSubscribers {
@@ -33,6 +35,15 @@ impl EventSubscribers {
     }
 
     pub(super) fn finish(&mut self, terminal: &ScanEvent) {
+        let elapsed_ms = u64::try_from(self.started_instant.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .min(u64::MAX - 1);
+        let _ = self.finished_elapsed_ms.compare_exchange(
+            u64::MAX,
+            elapsed_ms,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         self.terminal_event = Some(terminal.clone());
         for tx in self.senders.drain(..) {
             let _ = tx.try_send(terminal.clone());
@@ -198,6 +209,7 @@ mod tests {
 
     #[test]
     fn observer_emits_failed_event_when_coordinator_channel_disconnects() {
+        let finished_elapsed_ms = Arc::new(AtomicU64::new(u64::MAX));
         let events = Arc::new(Mutex::new(EventSubscribers {
             started_event: Some(ScanEvent::Started {
                 scan_ulid: Some(String::from("scan-panic-test")),
@@ -205,6 +217,8 @@ mod tests {
             }),
             terminal_event: None,
             senders: Vec::new(),
+            started_instant: Instant::now(),
+            finished_elapsed_ms: Arc::clone(&finished_elapsed_ms),
         }));
         let (sub_tx, sub_rx) = bounded(16);
         {
@@ -242,5 +256,37 @@ mod tests {
             Some(ScanEvent::Failed { scan_ulid: Some(id), error })
             if id == "scan-panic-test" && error.contains("panicked")
         ));
+        assert_ne!(finished_elapsed_ms.load(Ordering::Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn event_subscribers_finish_freezes_elapsed_ms_on_first_terminal_event() {
+        let finished_elapsed_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let mut subscribers = EventSubscribers {
+            started_event: None,
+            terminal_event: None,
+            senders: Vec::new(),
+            started_instant: Instant::now(),
+            finished_elapsed_ms: Arc::clone(&finished_elapsed_ms),
+        };
+        assert_eq!(finished_elapsed_ms.load(Ordering::Acquire), u64::MAX);
+
+        thread::sleep(Duration::from_millis(15));
+        subscribers.finish(&ScanEvent::Cancelled {
+            scan_ulid: Some(String::from("scan-freeze-test")),
+        });
+        let first_frozen = finished_elapsed_ms.load(Ordering::Acquire);
+        assert_ne!(first_frozen, u64::MAX);
+
+        thread::sleep(Duration::from_millis(25));
+        subscribers.finish(&ScanEvent::Failed {
+            scan_ulid: Some(String::from("scan-freeze-test")),
+            error: String::from("second terminal event"),
+        });
+        assert_eq!(
+            finished_elapsed_ms.load(Ordering::Acquire),
+            first_frozen,
+            "finished_elapsed_ms must remain frozen after first finish()"
+        );
     }
 }

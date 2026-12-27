@@ -117,6 +117,7 @@ pub enum DistinctSort {
 
 /// Paginated query request for [`OpenedScan::query_distinct_values`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DistinctPageRequest {
     /// Optional detector filter.
     pub detector_id: Option<DetectorId>,
@@ -658,14 +659,29 @@ impl<'a> ScanView<'a> {
 
     /// Deletes a scan directory (`scans/<scan_ulid>/`) and removes its entry from `scans/index.json`.
     ///
+    /// Performs a non-blocking exclusive lock probe on `scans/<scan_ulid>/scan.lock` before
+    /// deleting anything. If the scan is currently active (lock held), returns
+    /// [`AppError::Sink`]`(`[`ads_sink::SinkError::ScanAlreadyActive`]`)` without modifying
+    /// `scans/index.json` or any files on disk.
+    ///
+    /// Callers must drop all [`OpenedScan`] and [`crate::ScanSession`] handles referencing this
+    /// scan before calling `delete_scan` (especially on Windows, where open file handles inside
+    /// the scan directory prevent removal).
+    ///
     /// Returns `true` if either the index entry or the directory existed and was removed.
     pub fn delete_scan(&self, scan_ulid: &str) -> Result<bool, AppError> {
         let scan_dir = self.registry.scan_dir(scan_ulid)?;
-        let removed_from_index = self.registry.remove_scan(scan_ulid)?;
         let dir_existed = scan_dir.exists();
         if dir_existed {
+            let Some(lock_file) = try_acquire_exclusive_scan_lock(&scan_dir)? else {
+                return Err(AppError::Sink(ads_sink::SinkError::ScanAlreadyActive {
+                    scan_ulid: scan_ulid.to_owned(),
+                }));
+            };
+            drop(lock_file);
             fs::remove_dir_all(&scan_dir)?;
         }
+        let removed_from_index = self.registry.remove_scan(scan_ulid)?;
         Ok(removed_from_index || dir_existed)
     }
 
@@ -1417,5 +1433,264 @@ mod tests {
 
         let coocc = opened.query_cooccurrence_matrix(None, 10);
         assert_ne!(coocc.pairs.len(), 0);
+    }
+
+    #[test]
+    fn distinct_severity_desc_tie_breaker_orders_by_detector_id_asc() {
+        let (_dir, ws) = init_workspace();
+        let ulid = "01JTESTF100000000000000001";
+        let scans_dir = ws.paths().scans_dir();
+        let root_dir = scans_dir.parent().expect("scans_dir parent");
+        let store = ScanStore::create(
+            root_dir,
+            ScanStoreConfig {
+                scan_ulid: Some(ulid.to_owned()),
+                started_at_ns: 1_700_000_000_000_000_000,
+                detector_manifest: detector_manifest(),
+                targets: vec![String::from("/data")],
+                ..ScanStoreConfig::default()
+            },
+            test_governor(),
+        )
+        .expect("create scan store");
+
+        let shared_hmac = make_hmac(0x42);
+        let uri = "file:///data/tie.txt";
+        // Identical (severity=High, total_count=2, value_hmac=0x42) across detector_id 3, 1, 2.
+        commit_object(
+            &store,
+            1,
+            uri,
+            "text",
+            build_findings(
+                1,
+                uri,
+                &[
+                    (3, Severity::High, shared_hmac, "***3", 2),
+                    (1, Severity::High, shared_hmac, "***1", 2),
+                    (2, Severity::High, shared_hmac, "***2", 2),
+                ],
+            ),
+        );
+        store.publish_live_snapshot();
+        store.finalize().expect("finalize");
+        drop(store);
+
+        let view = ScanView::from_workspace_store(&ws);
+        let opened = view.open_scan(ulid).expect("open scan");
+        let resp = opened
+            .query_distinct_values(&DistinctPageRequest {
+                sort: DistinctSort::SeverityDesc,
+                limit: 10,
+                ..DistinctPageRequest::default()
+            })
+            .expect("query SeverityDesc");
+        assert_eq!(resp.total_matched, 3);
+        let det_ids: Vec<DetectorId> = resp.items.iter().map(|r| r.detector_id).collect();
+        assert_eq!(det_ids, vec![DetectorId(1), DetectorId(2), DetectorId(3)]);
+    }
+
+    #[test]
+    fn distinct_filters_detector_only_and_combined_excluding_same_severity() {
+        let (_dir, ws) = init_workspace();
+        let ulid = "01JTESTF200000000000000002";
+        let _store = create_test_scan(&ws, ulid, vec![String::from("/data")], true);
+
+        let view = ScanView::from_workspace_store(&ws);
+        let opened = view.open_scan(ulid).expect("open finalized scan");
+
+        let h1 = make_hmac(0x01);
+        let h2 = make_hmac(0x02);
+        let h3 = make_hmac(0x03);
+        let h4 = make_hmac(0x04);
+
+        // Detector-only filter: detector_id=1 matches High (h1, h2, h4) and Medium (h3),
+        // excluding detector_id=2 (h3) and detector_id=3 (h5).
+        let det1_only = opened
+            .query_distinct_values(&DistinctPageRequest {
+                detector_id: Some(DetectorId(1)),
+                severity: None,
+                sort: DistinctSort::OccurrencesDesc,
+                offset: 0,
+                limit: 10,
+            })
+            .expect("query detector_id=1 only");
+        assert_eq!(det1_only.total_matched, 4);
+        let det1_keys: Vec<(Hmac256, DetectorId)> = det1_only
+            .items
+            .iter()
+            .map(|r| (r.value_hmac, r.detector_id))
+            .collect();
+        assert_eq!(
+            det1_keys,
+            vec![
+                (h2, DetectorId(1)),
+                (h1, DetectorId(1)),
+                (h3, DetectorId(1)),
+                (h4, DetectorId(1)),
+            ]
+        );
+
+        // Combined filter: detector_id=1 + severity=Medium excludes (h5, det=3, Medium)
+        // which shares the same severity, as well as det=1 High rows.
+        let det1_medium = opened
+            .query_distinct_values(&DistinctPageRequest {
+                detector_id: Some(DetectorId(1)),
+                severity: Some(Severity::Medium),
+                sort: DistinctSort::OccurrencesDesc,
+                offset: 0,
+                limit: 10,
+            })
+            .expect("query detector_id=1 + Medium");
+        assert_eq!(det1_medium.total_matched, 1);
+        assert_eq!(det1_medium.items.len(), 1);
+        assert_eq!(det1_medium.items[0].value_hmac, h3);
+        assert_eq!(det1_medium.items[0].detector_id, DetectorId(1));
+        assert_eq!(det1_medium.items[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn one_shot_scan_view_queries_do_not_call_get_scan() {
+        struct PanicOnGetScanRegistry<'a> {
+            inner: &'a WorkspaceStore,
+        }
+
+        impl ScanRegistry for PanicOnGetScanRegistry<'_> {
+            fn scan_dir(&self, scan_ulid: &str) -> Result<PathBuf, AppError> {
+                ScanRegistry::scan_dir(self.inner, scan_ulid)
+            }
+
+            fn list_scans(&self) -> Result<Vec<ScanIndexEntry>, AppError> {
+                ScanRegistry::list_scans(self.inner)
+            }
+
+            fn get_scan(&self, _scan_ulid: &str) -> Result<Option<ScanIndexEntry>, AppError> {
+                panic!("one-shot ScanView query must not call ScanRegistry::get_scan()");
+            }
+
+            fn upsert_scan(&self, entry: ScanIndexEntry) -> Result<(), AppError> {
+                ScanRegistry::upsert_scan(self.inner, entry)
+            }
+
+            fn remove_scan(&self, scan_ulid: &str) -> Result<bool, AppError> {
+                ScanRegistry::remove_scan(self.inner, scan_ulid)
+            }
+
+            fn rebuild_scan_index(&self) -> Result<ScanIndex, AppError> {
+                ScanRegistry::rebuild_scan_index(self.inner)
+            }
+        }
+
+        let (_dir, ws) = init_workspace();
+        let ulid = "01JTESTF300000000000000003";
+        let _store = create_test_scan(&ws, ulid, vec![String::from("/data")], true);
+
+        let guard_registry = PanicOnGetScanRegistry { inner: &ws };
+        let view = ScanView::new(&guard_registry);
+
+        let page = view
+            .query_objects(ulid, &ObjectPageRequest::default())
+            .expect("query_objects");
+        assert_eq!(page.total_matches, 3);
+        assert!(
+            view.object_summary(ulid, 1)
+                .expect("object_summary")
+                .is_some()
+        );
+        assert_eq!(
+            view.object_findings(ulid, 1)
+                .expect("object_findings")
+                .len(),
+            9
+        );
+    }
+
+    #[test]
+    fn distinct_max_offset_and_usize_max_limit_clamping() {
+        let (_dir, ws) = init_workspace();
+        let ulid = "01JTESTF400000000000000004";
+        let _store = create_test_scan(&ws, ulid, vec![String::from("/data")], true);
+
+        let view = ScanView::from_workspace_store(&ws);
+        let opened = view.open_scan(ulid).expect("open finalized scan");
+
+        // offset == MAX_DISTINCT_PAGE_OFFSET returns Ok with empty items and exact total_matched.
+        let at_max_offset = opened
+            .query_distinct_values(&DistinctPageRequest {
+                sort: DistinctSort::OccurrencesDesc,
+                offset: MAX_DISTINCT_PAGE_OFFSET,
+                limit: 10,
+                ..DistinctPageRequest::default()
+            })
+            .expect("offset == MAX_DISTINCT_PAGE_OFFSET must succeed");
+        assert!(at_max_offset.finalized);
+        assert_eq!(at_max_offset.total_matched, 6);
+        assert_eq!(at_max_offset.items.len(), 0);
+
+        // offset: 1, limit: usize::MAX clamps limit before checked_add (never overflows).
+        let huge_limit = opened
+            .query_distinct_values(&DistinctPageRequest {
+                sort: DistinctSort::OccurrencesDesc,
+                offset: 1,
+                limit: usize::MAX,
+                ..DistinctPageRequest::default()
+            })
+            .expect("offset=1, limit=usize::MAX must clamp cleanly");
+        assert!(huge_limit.finalized);
+        assert_eq!(huge_limit.total_matched, 6);
+        assert_eq!(huge_limit.items.len(), 5);
+    }
+
+    #[test]
+    fn distinct_page_request_deserializes_empty_json_with_defaults() {
+        let parsed: DistinctPageRequest = serde_json::from_str("{}")
+            .expect("empty JSON should deserialize with #[serde(default)]");
+        assert_eq!(parsed, DistinctPageRequest::default());
+    }
+
+    #[test]
+    fn delete_scan_rejects_active_locked_scan_without_mutating_index_or_disk() {
+        let (_dir, ws) = init_workspace();
+        let ulid = "01JTESTLOCK000000000000005";
+        let live_store = create_test_scan(&ws, ulid, vec![String::from("/data")], false);
+        let meta = live_store.meta();
+        let scan_dir = live_store.scan_dir().to_path_buf();
+        ws.upsert_scan(ScanIndexEntry {
+            scan_ulid: meta.scan_ulid.clone(),
+            status: meta.status,
+            started_at_ns: meta.started_at_ns,
+            finished_at_ns: meta.finished_at_ns,
+            epoch: meta.epoch,
+            targets: meta.targets.clone(),
+            scan_profile: meta.scan_profile.clone(),
+            read_plan: meta.read_plan,
+            untrusted_packs_allowed: meta.untrusted_packs_allowed,
+            untrusted_pack_ids: meta.untrusted_pack_ids.clone(),
+            include_raw_values: meta.include_raw_values,
+        })
+        .expect("register active scan");
+
+        let view = ScanView::from_workspace_store(&ws);
+        let err = view
+            .delete_scan(ulid)
+            .expect_err("delete_scan must fail while scan.lock is held");
+        assert!(
+            matches!(
+                err,
+                AppError::Sink(ads_sink::SinkError::ScanAlreadyActive { ref scan_ulid })
+                if scan_ulid == ulid
+            ),
+            "expected ScanAlreadyActive, got {err:?}"
+        );
+
+        // Both scans/index.json and scan directory on disk must remain untouched.
+        assert!(ws.get_scan(ulid).expect("get_scan").is_some());
+        assert!(scan_dir.join("meta.json").is_file());
+
+        // After releasing the live store (and its exclusive lock), delete_scan succeeds.
+        drop(live_store);
+        assert!(view.delete_scan(ulid).expect("delete after release"));
+        assert!(!scan_dir.exists());
+        assert!(ws.get_scan(ulid).expect("get_scan after delete").is_none());
     }
 }

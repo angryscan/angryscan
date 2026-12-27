@@ -8,10 +8,10 @@ mod types;
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ads_detect::AnalyzerBackend;
 use ads_export::{
@@ -35,6 +35,7 @@ use crate::fingerprint::{
     ActiveValidatorFingerprintMeta, collect_active_analyzer_fingerprint_meta,
     compute_profile_plan_fingerprint_with_plugins, detector_manifest_from_plan,
 };
+use crate::view::OpenedScan;
 use crate::workspace::Workspace;
 
 use events::{EVENT_CHANNEL_CAPACITY, EventSubscribers, ObserverArgs, run_event_observer};
@@ -53,9 +54,20 @@ pub use types::{
 };
 
 /// Active reactive scan session running [`ScanPipeline`] on a dedicated coordinator OS thread.
+///
+/// # Lifecycle
+///
+/// Before deleting a persisted scan via [`crate::ScanView::delete_scan`] (especially on Windows),
+/// callers must drop the [`ScanSession`] and all [`OpenedScan`] handles referencing that scan so
+/// open file handles and `scan.lock` do not prevent directory removal.
 pub struct ScanSession {
     scan_ulid: Option<String>,
     scan_dir: Option<PathBuf>,
+    store: Option<Arc<ads_store::ScanStore>>,
+    targets: Vec<String>,
+    started_instant: Instant,
+    finished_elapsed_ms: Arc<AtomicU64>,
+    epoch: u32,
     telemetry: Arc<TelemetryTracker>,
     cancel_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
@@ -113,6 +125,41 @@ impl ScanSession {
     #[must_use]
     pub fn scan_dir(&self) -> Option<&PathBuf> {
         self.scan_dir.as_ref()
+    }
+
+    /// Returns a live read-only [`OpenedScan`] handle sharing this session's active `ScanStore`,
+    /// or `None` for streaming-only scans (`ScanOutputTarget::Streaming`).
+    ///
+    /// Callers should drop all [`OpenedScan`] handles and the [`ScanSession`] before calling
+    /// [`crate::ScanView::delete_scan`] for this scan (especially on Windows).
+    #[must_use]
+    pub fn live_scan(&self) -> Option<OpenedScan> {
+        let scan_ulid = self.scan_ulid.as_ref()?;
+        let store = self.store.as_ref()?;
+        Some(OpenedScan::new(
+            scan_ulid.clone(),
+            self.targets.clone(),
+            Arc::clone(store),
+        ))
+    }
+
+    #[allow(dead_code)] // Consumed by ScanSession::tray_summary in section 2.4.
+    #[must_use]
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        let finished = self.finished_elapsed_ms.load(Ordering::Acquire);
+        if finished == u64::MAX {
+            u64::try_from(self.started_instant.elapsed().as_millis())
+                .unwrap_or(u64::MAX - 1)
+                .min(u64::MAX - 1)
+        } else {
+            finished
+        }
+    }
+
+    #[allow(dead_code)] // Consumed by ScanSession::tray_summary in section 2.4.
+    #[must_use]
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch
     }
 
     /// Pull API returning an up-to-date [`ScanProgressSnapshot`] directly from [`TelemetryTracker`].
@@ -602,6 +649,10 @@ struct SpawnSessionArgs {
 fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
     let scan_ulid = args.store.as_ref().map(|s| s.meta().scan_ulid);
     let scan_dir = args.store.as_ref().map(|s| s.scan_dir().to_path_buf());
+    let session_store = args.store.clone();
+    let session_targets = args.target_labels.clone();
+    let started_instant = Instant::now();
+    let finished_elapsed_ms = Arc::new(AtomicU64::new(u64::MAX));
     let epoch = args.pipeline_config.epoch;
 
     let started = ScanEvent::Started {
@@ -612,6 +663,8 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
         started_event: Some(started),
         terminal_event: None,
         senders: Vec::new(),
+        started_instant,
+        finished_elapsed_ms: Arc::clone(&finished_elapsed_ms),
     }));
 
     let (done_tx, done_rx) = bounded::<ScanEvent>(1);
@@ -672,6 +725,11 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
     ScanSession {
         scan_ulid,
         scan_dir,
+        store: session_store,
+        targets: session_targets,
+        started_instant,
+        finished_elapsed_ms,
+        epoch,
         telemetry: session_telemetry,
         cancel_flag: session_cancel_flag,
         pause_flag: session_pause_flag,
@@ -1572,5 +1630,65 @@ mod tests {
         .wait()
         .expect("wait resumed");
         assert_eq!(resumed.final_state, ScanLifecycleState::Completed);
+    }
+
+    #[test]
+    fn scan_session_live_scan_epoch_and_elapsed_ms_contract() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = open_test_workspace(&tmp.path().join("ws_live_meta"));
+        let (started_tx, started_rx) = bounded(1);
+        let (release_tx, release_rx) = bounded(1);
+
+        let session = start_scan(
+            &ws,
+            ScanSource::Custom {
+                source: Box::new(WaitUntilCancelOrSignalSource {
+                    started_tx,
+                    release_rx,
+                }),
+                targets: vec![String::from("/tmp/live_meta_target")],
+            },
+            StartScanOptions {
+                io_threads: Some(1),
+                cpu_threads: Some(1),
+                event_tick_interval: Duration::from_millis(20),
+                ..StartScanOptions::default()
+            },
+        )
+        .expect("start store scan");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("started");
+
+        assert_eq!(session.epoch(), 0);
+        let live = session.live_scan().expect("store session has live_scan");
+        assert_eq!(Some(live.scan_ulid()), session.scan_ulid());
+        assert_eq!(live.targets(), &[String::from("/tmp/live_meta_target")]);
+        drop(live);
+
+        let rx = session.subscribe_events();
+        let before_finish_ms = session.elapsed_ms();
+        release_tx.send(()).expect("release scan");
+
+        // Wait for observer to publish terminal event and freeze elapsed_ms.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50))
+                && matches!(ev, ScanEvent::Completed { .. })
+            {
+                break;
+            }
+        }
+        let frozen_ms = session.elapsed_ms();
+        assert!(frozen_ms >= before_finish_ms);
+        thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            session.elapsed_ms(),
+            frozen_ms,
+            "elapsed_ms must stay frozen after terminal event"
+        );
+
+        let outcome = session.wait().expect("wait completed");
+        assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
     }
 }
