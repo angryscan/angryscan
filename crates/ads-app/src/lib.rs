@@ -37,10 +37,10 @@ pub use plugins::{
     BundleInstallReport, BundleModuleSummary, BundleVerificationReport, CompositeCustomValidator,
     ConnectorFactory, ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors,
     LoadedWorkspaceEngines, OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
-    RegistryCatalogModule, RegistryInitReport, RegistryInstallReport, RegistryUpdateReport,
-    TufMetadataStore, autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless,
-    map_compile_warning, open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
-    try_registry_candidates,
+    PluginUiFormSpec, RegistryCatalogModule, RegistryInitReport, RegistryInstallReport,
+    RegistryUpdateReport, TufMetadataStore, autoload_workspace_connectors_keyless,
+    autoload_workspace_engines_keyless, map_compile_warning, open_tuf_transport,
+    parse_registry_file_url, resolve_registry_candidates, try_registry_candidates,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
 pub use sanitize::sanitize_error_or_detail_text;
@@ -58,7 +58,10 @@ pub use view::{
     MAX_DISTINCT_PAGE_LIMIT, MAX_DISTINCT_PAGE_OFFSET, OpenedScan, ScanOverview, ScanRegistry,
     ScanView, reconcile_interrupted_scans,
 };
-pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions};
+pub use workspace::{
+    DetectorCatalogEntry, DetectorProfileStatus, LoadedPlanState, Workspace, WorkspaceKeyRegistry,
+    WorkspaceOpenOptions, evaluate_detector_status,
+};
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
@@ -86,6 +89,8 @@ pub use ads_extract_reveal::LocatorResolverDelegate;
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
+pub use ads_pack::PackSourceKind;
+pub use ads_plugin::{PluginKind, UiFieldDescriptor};
 pub use ads_plugin_runtime::SharedSupervisorAttemptObserver;
 pub use ads_reveal::{
     CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
