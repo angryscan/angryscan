@@ -24,8 +24,9 @@ pub use index::{
 };
 pub use l10n::{EN_FTL, FluentArgs, Localizer, RU_FTL, resolve_locale};
 pub use model::{
-    CONFIG_SCHEMA_VERSION, ConnectionConfig, DEFAULT_SCAN_PROFILE_ID, JobConfig,
-    KeyProviderSetting, MAX_USER_DICTIONARY_FILE_BYTES, MemoryProfileSetting, ReadPlanSetting,
+    CONFIG_SCHEMA_VERSION, ConnectionConfig, CustomRuleGroupConfig, DEFAULT_SCAN_PROFILE_ID,
+    JobConfig, KeyProviderSetting, MAX_RULE_GROUPS, MAX_RULES_PER_GROUP,
+    MAX_USER_DICTIONARY_FILE_BYTES, MemoryProfileSetting, ReadPlanSetting, ScanLoadProfile,
     ScanProfileConfig, ScanProfileSetting, TrustConfig, UserDictionaryConfig, UserRegexConfig,
     UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig, load_user_dictionary_entries,
     resolve_user_dictionary_rule, validate_config, validate_connection_config,
@@ -45,7 +46,8 @@ pub use plugins::{
     validate_plugin_trust_config,
 };
 pub use scan_spec::{
-    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanPackSnapshot, ScanSpec, ScanSpecSource,
+    ConnectorScopeOverride, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanPackSnapshot,
+    ScanSpec, ScanSpecSource,
 };
 pub use secret_ref::SecretRef;
 pub use workspace::WorkspaceStore;

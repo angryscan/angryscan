@@ -314,6 +314,24 @@ impl WorkspacePaths {
         self.config_dir().join("dictionaries")
     }
 
+    /// Path to `rules/` custom rule groups directory.
+    #[must_use]
+    pub fn rules_dir(&self) -> PathBuf {
+        self.config_dir().join("rules")
+    }
+
+    /// Path to `rules/<id>.toml` after validating `id` against path traversal.
+    pub fn rule_group_file(&self, id: &str) -> Result<PathBuf, ConfigError> {
+        validate_safe_id(id)?;
+        Ok(self.rules_dir().join(format!("{id}.toml")))
+    }
+
+    /// Path to `rules/.rules.lock` cross-process lock file.
+    #[must_use]
+    pub fn rules_lock_file(&self) -> PathBuf {
+        self.rules_dir().join(".rules.lock")
+    }
+
     /// Path to `plugins/` configuration directory (`<root>/plugins/` or `<config_dir>/plugins/`).
     #[must_use]
     pub fn plugins_config_dir(&self) -> PathBuf {
@@ -455,6 +473,7 @@ impl WorkspacePaths {
             self.jobs_dir(),
             self.connections_dir(),
             self.dictionaries_dir(),
+            self.rules_dir(),
             self.plugins_config_dir(),
             self.plugins_module_config_dir(),
             self.plugins_modules_dir(),

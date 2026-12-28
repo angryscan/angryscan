@@ -1680,6 +1680,8 @@ mod tests {
             untrusted_packs_allowed: meta.untrusted_packs_allowed,
             untrusted_pack_ids: meta.untrusted_pack_ids.clone(),
             include_raw_values: meta.include_raw_values,
+            display_name: None,
+            retry_of_scan_ulid: None,
         })
         .expect("register active scan");
 

@@ -364,6 +364,7 @@ pub fn execute_profile(global: &GlobalArgs, args: ProfileArgs) -> CmdResult {
                 boundary_mode: boundary.into(),
                 case_insensitive,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             });
             store
                 .save_profile(&profile)
@@ -402,6 +403,7 @@ pub fn execute_profile(global: &GlobalArgs, args: ProfileArgs) -> CmdResult {
                 boundary_mode: boundary.into(),
                 case_insensitive,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             });
             store
                 .save_profile(&profile)
@@ -443,6 +445,7 @@ pub fn execute_profile(global: &GlobalArgs, args: ProfileArgs) -> CmdResult {
                 boundary_mode: boundary.into(),
                 case_insensitive,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             });
             store
                 .save_profile(&profile)

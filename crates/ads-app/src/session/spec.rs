@@ -146,6 +146,7 @@ pub(super) fn resolve_scan_source_with_spec(
             plugin_id: opened.plugin_id,
             connection_id: opened.connection_id,
             config_redacted: opened.config_redacted,
+            scope_override: None,
         };
         let boxed: Box<dyn DataSource + Send> = Box::new(SharedConnectorDataSource(opened.adapter));
         return Ok(ResolvedScanSource {
@@ -478,6 +479,9 @@ pub(super) fn persist_start_scan_metadata(
         distinct_spill_threshold_bytes: meta.distinct_spill_threshold_bytes,
         job_id: args.job_id,
         trigger: args.trigger,
+        disabled_packs: Vec::new(),
+        ocr_enabled: None,
+        load_profile: None,
     };
     workspace.store().save_scan_spec(&meta.scan_ulid, &spec)?;
     workspace
@@ -509,6 +513,8 @@ pub(super) fn index_entry_from_meta(
         untrusted_pack_ids: meta.untrusted_pack_ids.clone(),
         include_raw_values: meta.include_raw_values,
         targets: sanitized_targets,
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 
@@ -539,6 +545,9 @@ mod tests {
             distinct_spill_threshold_bytes: 1_048_576,
             job_id: None,
             trigger: ScanTrigger::Manual,
+            disabled_packs: Vec::new(),
+            ocr_enabled: None,
+            load_profile: None,
         }
     }
 

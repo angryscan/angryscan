@@ -67,12 +67,14 @@ pub use workspace::{
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
-    ConfigError, ConnectionConfig, ExtractorTierSetting, IsolationOverride, JobConfig, Localizer,
-    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, PluginRegistryConfig,
-    PluginStateConfig, PluginTrustConfig, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION,
-    ScanIndexEntry, ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef,
-    TrustConfig, UserDictionaryConfig, UserRegexConfig, WorkspaceConfig, WorkspaceMode,
-    WorkspacePaths, WorkspaceStore, validate_connection_config,
+    ConfigError, ConnectionConfig, ConnectorScopeOverride, CustomRuleGroupConfig,
+    ExtractorTierSetting, IsolationOverride, JobConfig, Localizer, MAX_RULE_GROUPS,
+    MAX_RULES_PER_GROUP, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning,
+    PluginRegistryConfig, PluginStateConfig, PluginTrustConfig, SCAN_SPEC_FILE_NAME,
+    SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanLoadProfile, ScanPackSnapshot, ScanProfileConfig,
+    ScanSpec, ScanSpecSource, SecretRef, TrustConfig, UserDictionaryConfig, UserRegexConfig,
+    UserSignatureConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
+    validate_connection_config,
 };
 pub use ads_detect::{
     AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, BackendDiagnostics,

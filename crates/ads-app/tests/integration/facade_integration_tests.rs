@@ -1384,6 +1384,7 @@ fn profile_user_signatures_affect_fingerprint_and_hot_reload() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -1571,6 +1572,7 @@ fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             },
             UserSignatureConfig {
                 key: String::from("user.crit"),
@@ -1579,6 +1581,7 @@ fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             },
         ],
         ..ScanProfileConfig::default()
@@ -2259,6 +2262,9 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
                     distinct_spill_threshold_bytes: 1_048_576,
                     job_id: None,
                     trigger: ScanTrigger::Manual,
+                    disabled_packs: Vec::new(),
+                    ocr_enabled: None,
+                    load_profile: None,
                 },
             )
             .expect("save scan_spec");
@@ -2280,6 +2286,7 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
             plugin_id: String::from("ads.connector.s3"),
             connection_id: String::from("prod"),
             config_redacted: serde_json::json!({"bucket": "test"}),
+            scope_override: None,
         },
     );
     assert!(matches!(
@@ -2549,6 +2556,9 @@ fn reconcile_interrupted_scans_rebuilds_index_preserves_targets_and_skips_active
                 distinct_spill_threshold_bytes: 1_048_576,
                 job_id: None,
                 trigger: ScanTrigger::Manual,
+                disabled_packs: Vec::new(),
+                ocr_enabled: None,
+                load_profile: None,
             },
         )
         .expect("save spec");
@@ -4144,6 +4154,7 @@ fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: true,
                 mask_default: MaskConfig::keep_first(4, '#'),
+                enabled: true,
             },
             UserRegexConfig {
                 key: String::from("user.dept_code"),
@@ -4152,6 +4163,7 @@ fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             },
             UserRegexConfig {
                 key: String::from("user.badge_lbl"),
@@ -4160,6 +4172,7 @@ fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact_label(),
+                enabled: true,
             },
         ],
         ..ScanProfileConfig::default()

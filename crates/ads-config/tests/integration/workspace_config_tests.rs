@@ -44,6 +44,8 @@ fn sample_entry(ulid: &str, started_at_ns: u64, status: ScanLifecycleState) -> S
         untrusted_pack_ids: Vec::new(),
         include_raw_values: false,
         targets: vec![String::from("/data/input")],
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 
@@ -276,6 +278,7 @@ fn scan_index_auto_rebuilds_when_missing_or_corrupted() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn load_job_and_profile_by_id_and_external_path() {
     let ws_dir = TempDir::new().expect("ws dir");
     let ext_dir = TempDir::new().expect("ext dir");
@@ -285,9 +288,11 @@ fn load_job_and_profile_by_id_and_external_path() {
     let nightly_job = JobConfig {
         schema_version: CONFIG_SCHEMA_VERSION,
         id: String::from("nightly"),
+        name: None,
         description: Some(String::from("Nightly PII sweep")),
         targets: vec![PathBuf::from("/srv/shares")],
         connection_id: None,
+        selected_roots: Vec::new(),
         profile: Some(String::from("strict")),
         include_globs: vec![String::from("*.csv")],
         exclude_globs: vec![String::from("*.tmp")],
@@ -298,12 +303,18 @@ fn load_job_and_profile_by_id_and_external_path() {
         strict_errors: true,
         export_format: Some(String::from("sarif")),
         export_out: Some(PathBuf::from("/var/reports/nightly.sarif")),
+        read_plan: None,
+        ocr: None,
+        archive_max_depth: None,
+        disabled_packs: Vec::new(),
+        load_profile: None,
     };
     store.save_job(&nightly_job).expect("save nightly job");
 
     let strict_profile = ScanProfileConfig {
         schema_version: CONFIG_SCHEMA_VERSION,
         id: String::from("strict"),
+        name: None,
         description: Some(String::from("Strict high-recall profile")),
         scan_profile: ScanProfileSetting::HighRecall,
         read_plan: ReadPlanSetting::FastScan,
@@ -324,9 +335,11 @@ fn load_job_and_profile_by_id_and_external_path() {
             boundary_mode: UserSigBoundarySetting::WordPrefix,
             case_insensitive: true,
             mask_default: MaskConfig::keep_first(3, '*'),
+            enabled: true,
         }],
         user_regexes: vec![],
         user_dictionaries: vec![],
+        enabled_rule_groups: vec![],
     };
     store
         .save_profile(&strict_profile)
@@ -1207,6 +1220,7 @@ fn scan_spec_round_trip_all_source_variants_and_persistence() {
                 "bucket": "corp-pii",
                 "secret_key": "[REDACTED]"
             }),
+            scope_override: None,
         },
     ];
 
@@ -1241,6 +1255,9 @@ fn scan_spec_round_trip_all_source_variants_and_persistence() {
             trigger: ScanTrigger::Scheduled {
                 schedule_id: String::from("daily-0300"),
             },
+            disabled_packs: Vec::new(),
+            ocr_enabled: None,
+            load_profile: None,
         };
 
         let expected_path = store.paths().scan_spec_file(&ulid).expect("scan_spec_file");
@@ -1273,6 +1290,7 @@ fn scan_spec_round_trip_all_source_variants_and_persistence() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn scan_spec_rejects_unsupported_schema_version_and_path_traversal() {
     let temp = TempDir::new().expect("temp dir");
     let store = WorkspaceStore::portable(temp.path());
@@ -1304,6 +1322,9 @@ fn scan_spec_rejects_unsupported_schema_version_and_path_traversal() {
             distinct_spill_threshold_bytes: 1_048_576,
             job_id: None,
             trigger: ScanTrigger::Manual,
+            disabled_packs: Vec::new(),
+            ocr_enabled: None,
+            load_profile: None,
         };
         assert!(matches!(
             store.save_scan_spec(bad_ulid, &dummy),
@@ -1327,6 +1348,9 @@ fn scan_spec_rejects_unsupported_schema_version_and_path_traversal() {
         distinct_spill_threshold_bytes: 1_048_576,
         job_id: None,
         trigger: ScanTrigger::Manual,
+        disabled_packs: Vec::new(),
+        ocr_enabled: None,
+        load_profile: None,
     };
     fs::write(
         &spec_path,
@@ -1390,6 +1414,7 @@ fn cleanup_orphaned_temp_files_cleans_connections_and_secrets_while_preserving_v
     let mut conn = ConnectionConfig {
         schema_version: CONFIG_SCHEMA_VERSION,
         id: String::from("s3_prod"),
+        name: None,
         plugin_id: String::from("org.angryscan.s3"),
         description: Some(String::from("S3 bucket")),
         config: BTreeMap::new(),
@@ -1446,6 +1471,7 @@ fn connection_crud_roundtrip_list_and_delete() {
     let mut conn_b = ConnectionConfig {
         schema_version: CONFIG_SCHEMA_VERSION,
         id: String::from("zeta-pg"),
+        name: None,
         plugin_id: String::from("org.angryscan.postgres"),
         description: Some(String::from("Zeta Postgres")),
         config: BTreeMap::new(),
@@ -1465,6 +1491,7 @@ fn connection_crud_roundtrip_list_and_delete() {
     let mut conn_a = ConnectionConfig {
         schema_version: CONFIG_SCHEMA_VERSION,
         id: String::from("alpha-http"),
+        name: None,
         plugin_id: String::from("org.angryscan.http"),
         description: None,
         config: BTreeMap::new(),
@@ -1733,6 +1760,9 @@ fn scan_spec_write_atomic_sanitizes_custom_targets_and_preserves_file_uris() {
         distinct_spill_threshold_bytes: 1_048_576,
         job_id: None,
         trigger: ScanTrigger::Manual,
+        disabled_packs: Vec::new(),
+        ocr_enabled: None,
+        load_profile: None,
     };
 
     spec.write_atomic(&spec_path).expect("write_atomic");
@@ -1766,6 +1796,7 @@ fn scan_spec_write_atomic_sanitizes_custom_targets_and_preserves_file_uris() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
     use ads_config::UserRegexConfig;
 
@@ -1782,6 +1813,7 @@ fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::keep_first(4, '#'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -1806,6 +1838,7 @@ fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
                 boundary_mode: UserSigBoundarySetting::Substring,
                 case_insensitive: true,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             }],
             ..ScanProfileConfig::default()
         };
@@ -1826,6 +1859,7 @@ fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
             boundary_mode: UserSigBoundarySetting::Substring,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -1844,6 +1878,7 @@ fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
             boundary_mode: UserSigBoundarySetting::Substring,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         user_regexes: vec![UserRegexConfig {
             key: String::from("user.shared"),
@@ -1852,6 +1887,7 @@ fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
             boundary_mode: UserSigBoundarySetting::Substring,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -1870,6 +1906,7 @@ fn scan_profile_user_regexes_validate_linear_patterns_keys_and_masks() {
             boundary_mode: UserSigBoundarySetting::Substring,
             case_insensitive: false,
             mask_default: MaskConfig::redact('\0'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };

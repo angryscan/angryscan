@@ -53,6 +53,12 @@ pub struct ScanIndexEntry {
     /// Optional target paths/URIs recorded for this scan.
     #[serde(default)]
     pub targets: Vec<String>,
+    /// Optional human-readable display name for this scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Optional parent scan ULID if this scan was launched as a retry of an earlier scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of_scan_ulid: Option<String>,
 }
 
 /// Top-level scan registry persisted atomically in `scans/index.json`.
@@ -104,6 +110,10 @@ struct ScanMetaSnapshot {
     include_raw_values: bool,
     #[serde(default)]
     targets: Vec<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    retry_of_scan_ulid: Option<String>,
 }
 
 fn sanitize_targets(targets: &mut [String]) {
@@ -131,6 +141,9 @@ impl ScanIndexEntry {
             });
         }
         validate_safe_id(&meta.scan_ulid)?;
+        if let Some(ref retry_ulid) = meta.retry_of_scan_ulid {
+            validate_safe_id(retry_ulid)?;
+        }
         sanitize_targets(&mut meta.targets);
         Ok(Self {
             scan_ulid: meta.scan_ulid,
@@ -144,6 +157,8 @@ impl ScanIndexEntry {
             untrusted_pack_ids: meta.untrusted_pack_ids,
             include_raw_values: meta.include_raw_values,
             targets: meta.targets,
+            display_name: meta.display_name,
+            retry_of_scan_ulid: meta.retry_of_scan_ulid,
         })
     }
 }
@@ -180,6 +195,9 @@ pub(crate) fn upsert_scan_entry(
     mut entry: ScanIndexEntry,
 ) -> Result<(), ConfigError> {
     validate_safe_id(&entry.scan_ulid)?;
+    if let Some(ref retry_ulid) = entry.retry_of_scan_ulid {
+        validate_safe_id(retry_ulid)?;
+    }
     sanitize_targets(&mut entry.targets);
     let lock_path = paths.scan_index_lock_file();
     let index_path = paths.scan_index_file();
@@ -240,7 +258,6 @@ pub(crate) fn cleanup_orphaned_temp_files(
     for dir in [
         paths.config_dir().to_path_buf(),
         paths.packs_dir(),
-        paths.profiles_dir(),
         paths.jobs_dir(),
         paths.connections_dir(),
         paths.plugins_config_dir(),
@@ -248,6 +265,19 @@ pub(crate) fn cleanup_orphaned_temp_files(
         paths.plugins_modules_dir(),
     ] {
         report.removed_temp_files += remove_temp_files_in_dir(&dir)?;
+    }
+
+    let rules_dir = paths.rules_dir();
+    let rules_lock = paths.rules_lock_file();
+    if is_real_dir(&rules_dir) {
+        if let Some(_exclusive) = FileLockGuard::try_acquire_exclusive(&rules_lock)
+            .map_err(|err| ConfigError::io(&rules_lock, err))?
+        {
+            report.removed_temp_files += remove_temp_files_in_dir(&rules_dir)?;
+            report.removed_temp_files += remove_temp_files_in_dir(&paths.profiles_dir())?;
+        }
+    } else {
+        report.removed_temp_files += remove_temp_files_in_dir(&paths.profiles_dir())?;
     }
 
     let secrets_dir = paths.secrets_dir();
@@ -371,11 +401,12 @@ fn read_valid_index(index_path: &Path) -> Option<ScanIndex> {
     if index.schema_version != SCAN_INDEX_SCHEMA_VERSION {
         return None;
     }
-    if !index
-        .entries
-        .iter()
-        .all(|e| validate_safe_id(&e.scan_ulid).is_ok())
-    {
+    if !index.entries.iter().all(|e| {
+        validate_safe_id(&e.scan_ulid).is_ok()
+            && e.retry_of_scan_ulid
+                .as_deref()
+                .is_none_or(|id| validate_safe_id(id).is_ok())
+    }) {
         return None;
     }
     sort_entries(&mut index.entries);
@@ -465,6 +496,7 @@ fn is_orphan_temp_filename(name: &str) -> bool {
         && name != ".wal.lock"
         && name != ".vault.lock"
         && name != ".registry.lock"
+        && name != ".rules.lock"
         && name != "vault.enc"
         && (name.starts_with(".tmp")
             || Path::new(name)

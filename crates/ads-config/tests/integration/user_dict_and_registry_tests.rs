@@ -224,6 +224,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: true,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             },
             UserDictionaryConfig {
                 key: String::from("user.dict.inline"),
@@ -236,6 +237,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
                 boundary_mode: UserSigBoundarySetting::Substring,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             },
         ],
         ..ScanProfileConfig::default()
@@ -263,6 +265,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::redact('*'),
+        enabled: true,
     }];
     assert!(store.save_profile(&profile).is_err());
 
@@ -275,6 +278,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::redact('*'),
+        enabled: true,
     }];
     assert!(store.save_profile(&profile).is_err());
 
@@ -287,6 +291,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::redact('*'),
+        enabled: true,
     }];
     assert!(store.save_profile(&profile).is_err());
 
@@ -299,6 +304,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::redact('*'),
+        enabled: true,
     }];
     assert!(store.save_profile(&profile).is_err());
 
@@ -311,6 +317,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::redact('*'),
+        enabled: true,
     }];
     assert!(store.save_profile(&profile).is_err());
 
@@ -323,6 +330,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::redact('*'),
+        enabled: true,
     }];
     assert!(store.save_profile(&profile).is_err());
 
@@ -336,6 +344,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: MaskConfig::redact(bad_char),
+            enabled: true,
         }];
         assert!(
             store.save_profile(&profile).is_err(),
@@ -353,6 +362,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         user_dictionaries: vec![UserDictionaryConfig {
             key: String::from("user.shared.key"),
@@ -362,6 +372,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -375,6 +386,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::redact('*'),
+        enabled: true,
     }];
     assert!(store.save_profile(&collision_sig).is_err());
 
@@ -387,6 +399,7 @@ fn user_dictionary_profile_validation_does_not_read_disk_and_checks_invariants()
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::redact('*'),
+        enabled: true,
     };
     let err = resolve_user_dictionary_rule(&rel_dict, None).expect_err("must fail without dir");
     assert!(

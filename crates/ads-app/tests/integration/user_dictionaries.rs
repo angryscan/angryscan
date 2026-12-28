@@ -47,6 +47,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -66,6 +67,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -101,6 +103,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -125,6 +128,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -147,6 +151,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -221,6 +226,7 @@ fn user_dictionary_end_to_end_scan_stream_export_reveal_and_mask() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };

@@ -995,6 +995,7 @@ fn connector_scan_spec_round_trips_with_redacted_secrets_and_sanitized_dsns() {
             plugin_id: conn.plugin_id.clone(),
             connection_id: conn.id.clone(),
             config_redacted,
+            scope_override: None,
         },
         profile_snapshot: ScanProfileConfig::default(),
         packs_snapshot: Vec::new(),
@@ -1006,6 +1007,9 @@ fn connector_scan_spec_round_trips_with_redacted_secrets_and_sanitized_dsns() {
         distinct_spill_threshold_bytes: 1_048_576,
         job_id: None,
         trigger: ScanTrigger::Manual,
+        disabled_packs: Vec::new(),
+        ocr_enabled: None,
+        load_profile: None,
     };
 
     let spec_path = tmp.path().join(SCAN_SPEC_FILE_NAME);
@@ -1026,6 +1030,7 @@ fn connector_scan_spec_round_trips_with_redacted_secrets_and_sanitized_dsns() {
             plugin_id,
             connection_id,
             config_redacted,
+            ..
         } => {
             assert_eq!(plugin_id, "org.angryscan.postgres");
             assert_eq!(connection_id, "pg-connector");

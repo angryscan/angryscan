@@ -3226,6 +3226,7 @@ fn profile_show_backward_compat_and_keyless_diagnose_with_passphrase_workspace()
             boundary_mode: ads_config::UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: ads_app::MaskConfig::default(),
+            enabled: true,
         }],
         ..ads_app::ScanProfileConfig::default()
     };
