@@ -3,15 +3,22 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io::ErrorKind;
+use std::time::Instant;
 
-use ads_config::{ConfigError, ConnectionConfig, WorkspaceStore, validate_connection_config};
+use ads_config::{
+    ConfigError, ConnectionConfig, SecretRef, WorkspaceStore, validate_connection_config,
+};
 use ads_plugin::{ConfigSchema, PluginError};
+use ads_reveal::OsKeystoreBackend;
 use ads_types::sanitize_connection_string;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::AppError;
-use crate::secrets::SecretResolver;
+use crate::plugins::{ConnectorRegistry, PluginLoadWarning, autoload_workspace_connectors_keyless};
+use crate::sanitize::sanitize_error_or_detail_text;
+use crate::secrets::{SecretResolver, SecretVaultService, open_workspace_key};
 
 const REDACTED_MARKER: &str = "[REDACTED]";
 
@@ -70,6 +77,25 @@ impl Drop for ZeroizingJsonGuard {
     fn drop(&mut self) {
         zeroize_json_value(&mut self.0);
     }
+}
+
+/// Result of testing a configured connection profile against its connector plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConnectionTestReport {
+    /// Connection profile identifier.
+    pub connection_id: String,
+    /// Target connector plugin identifier.
+    pub plugin_id: String,
+    /// Whether the connector's `test_connection` check succeeded.
+    pub ok: bool,
+    /// Elapsed latency of the `test_connection` call in milliseconds.
+    pub latency_ms: u64,
+    /// Sanitized detail message returned on success.
+    pub detail: Option<String>,
+    /// Sanitized error message returned on failure.
+    pub error: Option<String>,
+    /// Non-fatal plugin autoload warnings collected while resolving connectors.
+    pub warnings: Vec<PluginLoadWarning>,
 }
 
 /// Service for managing `connections/<id>.toml` profiles and resolving runtime plugin configurations.
@@ -247,6 +273,92 @@ impl<'a> ConnectionService<'a> {
             runtime_config_json,
             config_redacted,
         })
+    }
+
+    /// Tests connectivity for `id_or_path` against an already-populated [`ConnectorRegistry`]
+    /// and [`SecretResolver`], returning sanitized `detail`/`error` text.
+    pub fn test_connection_with_registry(
+        &self,
+        id_or_path: &str,
+        registry: &ConnectorRegistry,
+        secret_resolver: &SecretResolver<'_>,
+    ) -> Result<ConnectionTestReport, AppError> {
+        let conn = self.get(id_or_path)?;
+        self.test_loaded_connection(conn, registry, secret_resolver, Vec::new())
+    }
+
+    /// Tests connectivity for `id_or_path` by keylessly indexing enabled workspace connectors
+    /// without loading `.adspack` files and unlocking the workspace vault key only when needed
+    /// for an unblocked connector.
+    pub fn test_connection_keyless(
+        &self,
+        id_or_path: &str,
+        passphrase: Option<&str>,
+        keystore: Option<&dyn OsKeystoreBackend>,
+    ) -> Result<ConnectionTestReport, AppError> {
+        let conn = self.get(id_or_path)?;
+        let loaded = autoload_workspace_connectors_keyless(self.store)?;
+        if !loaded.registry.has_plugin(&conn.plugin_id) {
+            return Err(AppError::ConnectorNotInstalled {
+                connection_id: conn.id,
+                plugin_id: conn.plugin_id,
+            });
+        }
+
+        let needs_vault = !loaded.registry.is_blocked(&conn.plugin_id)
+            && conn
+                .secrets
+                .values()
+                .any(|secret_ref| matches!(secret_ref, SecretRef::Vault { .. }));
+        let secret_resolver = if needs_vault {
+            let key_handle = open_workspace_key(self.store, passphrase, keystore)?;
+            let vault = SecretVaultService::from_key_handle(self.store, &key_handle);
+            SecretResolver::new().with_vault(vault)
+        } else {
+            SecretResolver::new()
+        };
+
+        self.test_loaded_connection(conn, &loaded.registry, &secret_resolver, loaded.warnings)
+    }
+
+    fn test_loaded_connection(
+        self,
+        conn: ConnectionConfig,
+        registry: &ConnectorRegistry,
+        secret_resolver: &SecretResolver<'_>,
+        warnings: Vec<PluginLoadWarning>,
+    ) -> Result<ConnectionTestReport, AppError> {
+        if !registry.has_plugin(&conn.plugin_id) {
+            return Err(AppError::ConnectorNotInstalled {
+                connection_id: conn.id,
+                plugin_id: conn.plugin_id,
+            });
+        }
+        let opened = registry.open_loaded_connection(&self, conn, secret_resolver)?;
+        let started = Instant::now();
+        let test_res = opened.adapter.test_connection(None);
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        match test_res {
+            Ok(detail) => Ok(ConnectionTestReport {
+                connection_id: opened.connection_id,
+                plugin_id: opened.plugin_id,
+                ok: true,
+                latency_ms,
+                detail: Some(sanitize_error_or_detail_text(&detail)),
+                error: None,
+                warnings,
+            }),
+            Err(err) => Ok(ConnectionTestReport {
+                connection_id: opened.connection_id,
+                plugin_id: opened.plugin_id,
+                ok: false,
+                latency_ms,
+                detail: None,
+                error: Some(sanitize_error_or_detail_text(&err.to_string())),
+                warnings,
+            }),
+        }
     }
 }
 

@@ -10,14 +10,17 @@ pub mod fingerprint;
 pub mod mask;
 pub mod plugins;
 pub mod reveal;
+pub mod sanitize;
 pub mod secrets;
 pub mod session;
 pub mod uri;
 pub mod view;
 pub mod workspace;
 
-pub use connections::{ConnectionService, ResolvedPluginConfig, zeroize_json_value};
-pub use error::AppError;
+pub use connections::{
+    ConnectionService, ConnectionTestReport, ResolvedPluginConfig, zeroize_json_value,
+};
+pub use error::{AppError, AppErrorCode, SafeAppError};
 pub use export::{ExportScanOptions, ExportService, StreamingSinkOptions};
 pub use fingerprint::{
     ActiveValidatorFingerprintMeta, compute_plan_fingerprint, compute_profile_plan_fingerprint,
@@ -36,23 +39,31 @@ pub use plugins::{
     BundleInstallReport, BundleModuleSummary, BundleVerificationReport, CompositeCustomValidator,
     ConnectorFactory, ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors,
     LoadedWorkspaceEngines, OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
-    RegistryCatalogModule, RegistryInitReport, RegistryInstallReport, RegistryUpdateReport,
-    TufMetadataStore, autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless,
-    map_compile_warning, open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
-    try_registry_candidates,
+    PluginUiFormSpec, RegistryCatalogModule, RegistryInitReport, RegistryInstallReport,
+    RegistryUpdateReport, TufMetadataStore, autoload_workspace_connectors_keyless,
+    autoload_workspace_engines_keyless, map_compile_warning, open_tuf_transport,
+    parse_registry_file_url, resolve_registry_candidates, try_registry_candidates,
 };
 pub use reveal::{RevealContextOptions, RevealContextService};
+pub use sanitize::sanitize_error_or_detail_text;
 pub use secrets::{
     NonInteractivePromptProvider, SecretPromptProvider, SecretResolver, SecretVaultService,
     WorkspaceKeyHandle, open_workspace_key,
 };
 pub use session::{
     IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
+    ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
 };
 pub use uri::parse_file_uri_to_path;
-pub use view::{ScanOverview, ScanRegistry, ScanView, reconcile_interrupted_scans};
-pub use workspace::{LoadedPlanState, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions};
+pub use view::{
+    DistinctPageRequest, DistinctPageResponse, DistinctSort, DistinctValueRow,
+    MAX_DISTINCT_PAGE_LIMIT, MAX_DISTINCT_PAGE_OFFSET, OpenedScan, ScanOverview, ScanRegistry,
+    ScanView, reconcile_interrupted_scans,
+};
+pub use workspace::{
+    DetectorCatalogEntry, DetectorProfileStatus, LoadedPlanState, Workspace, WorkspaceKeyRegistry,
+    WorkspaceOpenOptions, evaluate_detector_status,
+};
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
@@ -80,6 +91,8 @@ pub use ads_extract_reveal::LocatorResolverDelegate;
 pub use ads_flow::{FsDiscoveryConfig, STDIN_SOURCE_URI};
 pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
+pub use ads_pack::PackSourceKind;
+pub use ads_plugin::{PluginKind, UiFieldDescriptor};
 pub use ads_plugin_runtime::SharedSupervisorAttemptObserver;
 pub use ads_reveal::{
     CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
@@ -94,8 +107,13 @@ pub use ads_sink::{
     WorkerResultWriter,
 };
 pub use ads_store::{
-    ActiveEngineMeta, DiffOptions, FacetCounts, ObjectFilter, ObjectPageRequest,
-    ObjectPageResponse, ObjectRow, ObjectSort, ScanDiff, ScanMeta,
+    ActiveEngineMeta, CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
+    DetectorFormatHeatmap, DiffOptions, DistinctIndexSummary, DistinctPartitionMeta, FacetCounts,
+    HeatmapCell, IntersectionResult, ObjectFilter, ObjectPageRequest, ObjectPageResponse,
+    ObjectRow, ObjectSort, ScanDiff, ScanMeta, TreemapNode, TreemapResult,
 };
-pub use ads_types::{IncludeRawValues, Locator, PluginFaultSummary, ReadPlan, Severity};
+pub use ads_types::{
+    DetectorId, Hmac256, IncludeRawValues, Locator, MaskedPreview, PluginFaultSummary, ReadPlan,
+    Severity,
+};
 pub use ads_validate::{CustomValidator, NoopCustomValidator, Verdict};

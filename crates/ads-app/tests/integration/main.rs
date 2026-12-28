@@ -1,7 +1,10 @@
+mod catalog_ui_and_concurrency;
 mod connections_and_secrets;
 mod engine_autoload;
+mod events_errors_and_tray;
 mod facade_integration_tests;
 mod lazy_extractor_autoload;
+mod opened_scan_and_live_session;
 mod plugin_registry_service;
 mod plugins_and_export;
 mod remote_connector_ops;

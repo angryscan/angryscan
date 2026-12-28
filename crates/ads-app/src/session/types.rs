@@ -16,6 +16,7 @@ use ads_sink::{
 };
 use ads_types::{ReadPlan, Severity};
 use ads_validate::CustomValidator;
+use serde::{Deserialize, Serialize};
 
 pub(super) const DEFAULT_EVENT_TICK_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -376,7 +377,8 @@ impl fmt::Debug for ResumeScanOptions {
 }
 
 /// Push telemetry events emitted by [`super::ScanSession::subscribe_events`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScanEvent {
     /// Scan session coordinator started.
     Started {
@@ -419,7 +421,7 @@ pub enum ScanEvent {
     Failed {
         /// Scan ULID when backed by `ScanStore`.
         scan_ulid: Option<String>,
-        /// Error message.
+        /// Sanitized error message.
         error: String,
     },
 }
@@ -445,4 +447,143 @@ pub struct ScanRunOutcome {
     pub errored_objects: u64,
     /// Total distinct values persisted in `distinct/index.bin`, or `None` when no `ScanStore` is attached.
     pub distinct_values: Option<u64>,
+}
+
+/// Privacy-safe aggregated scan summary suitable for system tray tooltips and OS notifications.
+///
+/// By design this struct NEVER contains filesystem paths, target URIs, active object names,
+/// `value_hmac`, or raw PII values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScanTraySummary {
+    /// Scan ULID when backed by `ScanStore`, or `None` for streaming-only scans.
+    pub scan_ulid: Option<String>,
+    /// Current lifecycle state of the scan session.
+    pub state: ScanLifecycleState,
+    /// Clamped byte-weighted completion percentage in `0.0..=100.0` (`0.0` for non-finite inputs).
+    pub weighted_progress_pct: f64,
+    /// Whether discovery enumeration has finished.
+    pub discovery_finished: bool,
+    /// Total objects discovered before pre-scan filtering.
+    pub discovered_objects: u64,
+    /// Objects selected for scanning.
+    pub selected_objects: u64,
+    /// Selected objects whose scan finished normally (`Affected` or `Clean`).
+    pub scanned_objects: u64,
+    /// Objects with at least one finding (`0` for streaming-only scans).
+    pub affected_objects: u64,
+    /// Total objects skipped (pre-scan + during scan).
+    pub skipped_objects: u64,
+    /// Selected objects that terminated with an error during scanning.
+    pub errored_objects: u64,
+    /// Number of objects currently in flight across workers (count only, never URIs or names).
+    pub active_objects_count: usize,
+    /// Total finding occurrences observed so far (`0` for streaming-only scans).
+    pub total_findings: u64,
+    /// Elapsed wall-clock time in milliseconds (frozen upon terminal event).
+    pub elapsed_ms: u64,
+}
+
+impl ScanTraySummary {
+    /// Constructs a privacy-safe [`ScanTraySummary`] from a [`ScanProgressSnapshot`] and
+    /// aggregated counters without copying any URIs or active object names.
+    #[must_use]
+    pub fn from_snapshot(
+        scan_ulid: Option<String>,
+        state: ScanLifecycleState,
+        snapshot: &ScanProgressSnapshot,
+        affected_objects: u64,
+        total_findings: u64,
+        elapsed_ms: u64,
+    ) -> Self {
+        let weighted_progress_pct = if snapshot.byte_progress_ratio.is_finite() {
+            (snapshot.byte_progress_ratio * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        Self {
+            scan_ulid,
+            state,
+            weighted_progress_pct,
+            discovery_finished: snapshot.stats.discovery_finished,
+            discovered_objects: snapshot.stats.discovered_total.count,
+            selected_objects: snapshot.stats.selected_for_scan.count,
+            scanned_objects: snapshot.stats.completed_scanned.count,
+            affected_objects,
+            skipped_objects: snapshot
+                .stats
+                .skipped_pre_scan
+                .count
+                .saturating_add(snapshot.stats.skipped_during_scan.count),
+            errored_objects: snapshot.stats.errored_during_scan.count,
+            active_objects_count: snapshot.active_objects.len(),
+            total_findings,
+            elapsed_ms,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ads_sink::{ScanProgressSnapshot, ScanSummary};
+
+    use super::ScanEvent;
+
+    #[test]
+    fn scan_event_serde_round_trip_uses_snake_case_type_tag() {
+        let cases = [
+            (
+                ScanEvent::Started {
+                    scan_ulid: Some(String::from("01JTESTEVENT00000000000001")),
+                    epoch: 2,
+                },
+                "started",
+            ),
+            (
+                ScanEvent::ProgressTick(ScanProgressSnapshot::default()),
+                "progress_tick",
+            ),
+            (
+                ScanEvent::IndexUpdated {
+                    generation: 7,
+                    objects_indexed: 42,
+                    findings_indexed: 99,
+                },
+                "index_updated",
+            ),
+            (
+                ScanEvent::Paused {
+                    scan_ulid: Some(String::from("01JTESTEVENT00000000000001")),
+                    epoch: 3,
+                },
+                "paused",
+            ),
+            (
+                ScanEvent::Completed {
+                    scan_ulid: Some(String::from("01JTESTEVENT00000000000001")),
+                    summary: ScanSummary::default(),
+                },
+                "completed",
+            ),
+            (ScanEvent::Cancelled { scan_ulid: None }, "cancelled"),
+            (
+                ScanEvent::Failed {
+                    scan_ulid: Some(String::from("01JTESTEVENT00000000000001")),
+                    error: String::from("connection failed"),
+                },
+                "failed",
+            ),
+        ];
+
+        for (event, expected_tag) in cases {
+            let value = serde_json::to_value(&event).expect("serialize ScanEvent");
+            assert_eq!(
+                value.get("type").and_then(serde_json::Value::as_str),
+                Some(expected_tag),
+                "unexpected tag for {event:?}"
+            );
+            let round_tripped: ScanEvent =
+                serde_json::from_value(value).expect("deserialize ScanEvent");
+            assert_eq!(round_tripped, event);
+        }
+    }
 }

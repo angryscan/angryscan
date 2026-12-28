@@ -41,7 +41,7 @@ pub use autoload::{
 };
 pub use connectors::{ConnectorFactory, ConnectorRegistry, OpenedConnection};
 pub use registry_store::TufMetadataStore;
-pub use service::PluginService;
+pub use service::{PluginService, PluginUiFormSpec};
 #[cfg(feature = "online-registry")]
 pub use tuf_transport::{
     DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_READ_TIMEOUT,
@@ -569,21 +569,68 @@ fn looks_like_file_path(raw: &str) -> bool {
 }
 
 pub(crate) fn read_bounded_regular_text(path: &Path, max_bytes: usize) -> Result<String, AppError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let lmeta = fs::symlink_metadata(path)?;
+    read_bounded_regular_text_with_meta(path, &lmeta, max_bytes)
+}
+
+pub(crate) fn read_optional_bounded_regular_text(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>, AppError> {
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AppError::Io(err)),
+    };
+    match read_bounded_regular_text_with_meta(path, &lmeta, max_bytes) {
+        Ok(text) => Ok(Some(text)),
+        Err(AppError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn read_bounded_regular_text_with_meta(
+    path: &Path,
+    lmeta: &fs::Metadata,
+    max_bytes: usize,
+) -> Result<String, AppError> {
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return Err(AppError::Bundle(BundleError::UnsafeBundlePath(format!(
             "refusing to read symlink or non-regular file '{}'",
             path.display()
         ))));
     }
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > max_u64 {
+    if lmeta.len() > max_u64 {
         return Err(AppError::InvalidInput(format!(
             "file '{}' exceeds maximum size of {max_bytes} bytes",
             path.display()
         )));
     }
     let file = File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.file_type().is_file() {
+        return Err(AppError::Bundle(BundleError::UnsafeBundlePath(format!(
+            "refusing to read non-regular file '{}'",
+            path.display()
+        ))));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(AppError::Bundle(BundleError::UnsafeBundlePath(format!(
+                "file '{}' changed identity between lstat and open",
+                path.display()
+            ))));
+        }
+    }
+    if fmeta.len() > max_u64 {
+        return Err(AppError::InvalidInput(format!(
+            "file '{}' exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
     let mut buf = Vec::new();
     file.take(max_u64.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
@@ -709,7 +756,9 @@ pub(crate) fn load_module_config_value(
     store: &WorkspaceStore,
     id: &str,
 ) -> Result<Value, AppError> {
-    let Some(raw_toml) = store.load_plugin_config_raw(id)? else {
+    let config_path = store.paths().plugin_config_path(id)?;
+    let Some(raw_toml) = read_optional_bounded_regular_text(&config_path, MAX_PLUGIN_META_BYTES)?
+    else {
         return Ok(Value::Object(Map::new()));
     };
     let table: toml::Table = toml::from_str(&raw_toml).map_err(|err| {
@@ -807,7 +856,7 @@ fn sanitize_plugin_validation_errors(
     errors
 }
 
-fn lookup_json_dot_path<'a>(root: &'a Value, dot_path: &str) -> Option<&'a Value> {
+pub(crate) fn lookup_json_dot_path<'a>(root: &'a Value, dot_path: &str) -> Option<&'a Value> {
     let mut segments = dot_path.split('.');
     let first = segments.next()?;
     let mut current = root.as_object()?.get(first)?;
@@ -854,5 +903,72 @@ pub(crate) const fn map_isolation_override(ov: IsolationOverride) -> IsolationPo
         IsolationOverride::Auto => IsolationPolicy::Auto,
         IsolationOverride::OutOfProcess => IsolationPolicy::OutOfProcess,
         IsolationOverride::InProcess => IsolationPolicy::InProcess,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn read_bounded_regular_text_enforces_size_and_regular_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        let regular = tmp.path().join("ok.txt");
+        fs::write(&regular, "hello").expect("write regular");
+        assert_eq!(
+            read_bounded_regular_text(&regular, 16).expect("read regular"),
+            "hello"
+        );
+
+        let oversized = read_bounded_regular_text(&regular, 4);
+        assert!(matches!(oversized, Err(AppError::InvalidInput(_))));
+
+        let subdir = tmp.path().join("dir");
+        fs::create_dir(&subdir).expect("mkdir");
+        let dir_err = read_bounded_regular_text(&subdir, 16);
+        assert!(matches!(
+            dir_err,
+            Err(AppError::Bundle(BundleError::UnsafeBundlePath(_)))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.txt");
+            std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+            let sym_err = read_bounded_regular_text(&link, 16);
+            assert!(matches!(
+                sym_err,
+                Err(AppError::Bundle(BundleError::UnsafeBundlePath(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn load_module_config_value_handles_missing_and_rejects_symlink() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+
+        let empty = load_module_config_value(&store, "demo-plugin").expect("missing config");
+        assert_eq!(empty, Value::Object(Map::new()));
+
+        let cfg_path = store
+            .paths()
+            .plugin_config_path("demo-plugin")
+            .expect("config path");
+        fs::create_dir_all(cfg_path.parent().expect("parent")).expect("mkdir");
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.toml");
+            fs::write(&outside, "secret = \"leak\"\n").expect("write outside");
+            std::os::unix::fs::symlink(&outside, &cfg_path).expect("symlink config");
+            let err = load_module_config_value(&store, "demo-plugin");
+            assert!(matches!(
+                err,
+                Err(AppError::Bundle(BundleError::UnsafeBundlePath(_)))
+            ));
+        }
     }
 }

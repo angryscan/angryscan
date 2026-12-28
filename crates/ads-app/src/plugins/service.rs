@@ -1,14 +1,14 @@
 //! Keyless `PluginService` managing `plugins/trust.toml`, `plugins/state.toml`,
 //! `plugins/modules/`, and `plugins/config/<id>.toml` directly over `WorkspaceStore`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ads_config::{
-    ConfigError, IsolationOverride, PluginStateConfig, WorkspaceStore,
+    ConfigError, IsolationOverride, PluginStateConfig, SecretRef, WorkspaceStore,
     validate_plugin_registry_config, validate_safe_id,
 };
 use ads_pack::{builtin_pubkeys, parse_pubkey_hex};
@@ -17,16 +17,19 @@ use ads_plugin::tuf::{
 };
 use ads_plugin::{
     BundleError, BundleStreamLimits, ExecutionPolicy, NativeTrustOrigin, PluginAbi, PluginError,
-    PluginIsolation, PluginLocales, RegistryTrustStore, UiFieldDescriptor,
+    PluginIsolation, PluginKind, PluginLocales, RegistryTrustStore, UiFieldDescriptor,
     install_adsbundle_to_modules_dir, select_execution_mode_with_policy,
     verify_adsbundle_file_streaming,
 };
 use ads_plugin_runtime::current_native_target_triple;
 use semver::Version;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use tempfile::TempDir;
 
+use crate::connections::zeroize_json_value;
 use crate::error::AppError;
+use crate::sanitize::sanitize_error_or_detail_text;
 
 use super::{
     BundleInstallReport, BundleVerificationReport, InstalledPluginInfo, MAX_PLUGIN_META_BYTES,
@@ -35,12 +38,36 @@ use super::{
     build_registry_trust_store_from_config, execution_mode_label, host_core_version,
     load_module_config_value, load_optional_config_schema_in_dir, load_optional_manifest_in_dir,
     load_verified_config_schema, load_verified_config_schema_from_companions,
-    load_verified_manifest, load_verified_manifest_from_parts, map_isolation_override,
-    parse_pubkey_arg, read_bounded_regular_text, resolve_registry_candidates,
-    summarize_registry_module, trust_origin_label, try_registry_candidates,
-    validate_plugin_config_against_schema, verify_installed_module_auto_target,
-    verify_installed_module_auto_target_lazy,
+    load_verified_manifest, load_verified_manifest_from_parts, lookup_json_dot_path,
+    map_isolation_override, parse_pubkey_arg, read_bounded_regular_text,
+    resolve_registry_candidates, summarize_registry_module, trust_origin_label,
+    try_registry_candidates, validate_plugin_config_against_schema,
+    verify_installed_module_auto_target, verify_installed_module_auto_target_lazy,
 };
+
+/// Complete localized UI form specification for an installed plugin, including
+/// sanitized current configuration and any detected plaintext secret field paths.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PluginUiFormSpec {
+    /// Canonical plugin module identifier.
+    pub plugin_id: String,
+    /// Semantic version string from `manifest.toml` or `bundle-index.json`.
+    pub version: String,
+    /// Plugin kind (`validator`, `analyzer`, `engine`, `extractor`, `connector`, `exporter`).
+    pub kind: PluginKind,
+    /// Localized display name (from `plugin-name` FTL message, falling back to `plugin_id`).
+    pub display_name: String,
+    /// Optional localized description (`plugin-description` FTL message, falling back to `manifest.description`).
+    pub description: Option<String>,
+    /// Localized UI field descriptors extracted from `config.schema.json`.
+    pub fields: Vec<UiFieldDescriptor>,
+    /// Sanitized current configuration (always `{}` for `PluginKind::Connector`;
+    /// plaintext secret fields are removed rather than replaced with `[REDACTED]`).
+    pub current_config: Value,
+    /// Sorted, deduplicated dot-paths of schema-marked secret fields whose stored values
+    /// were not valid `SecretRef` strings and were therefore stripped from `current_config`.
+    pub plaintext_secret_fields: Vec<String>,
+}
 
 /// Service for managing workspace plugins (`plugins/trust.toml`, `plugins/state.toml`,
 /// `plugins/modules/`, `plugins/config/<id>.toml`) directly over [`WorkspaceStore`]
@@ -352,36 +379,79 @@ impl<'a> PluginService<'a> {
         else {
             return Ok(Vec::new());
         };
-
-        let mut ftl_entries = BTreeMap::new();
-        for (relpath, full_path) in lazy.companion_paths() {
-            let Some(file_name) = relpath.strip_prefix("locales/") else {
-                continue;
-            };
-            if file_name.contains('/') {
-                continue;
-            }
-            let file_path = Path::new(file_name);
-            let is_ftl = file_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("ftl"));
-            if !is_ftl {
-                continue;
-            }
-            let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let content = read_bounded_regular_text(full_path, MAX_PLUGIN_META_BYTES)?;
-            ftl_entries.insert(stem.to_owned(), content);
-        }
-
-        let locales = if ftl_entries.is_empty() {
-            None
-        } else {
-            Some(PluginLocales::from_ftl_map(ftl_entries)?)
-        };
+        let locales = load_plugin_locales_from_companions(lazy.companion_paths())?;
         Ok(schema.ui_descriptors(locales.as_ref(), locale)?)
+    }
+
+    /// Returns a complete localized UI form specification for an installed plugin using lazy
+    /// module verification (without hashing large `> 4 MiB` companions), stripping any plaintext
+    /// secret values from `current_config` and sanitizing remaining non-secret strings.
+    pub fn ui_form_spec(&self, id: &str, locale: &str) -> Result<PluginUiFormSpec, AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        if !module_dir.is_dir() {
+            return Err(AppError::PluginNotFound { id: id.to_owned() });
+        }
+        let trust_store = self.build_registry_trust_store(&[])?;
+        let lazy = verify_installed_module_auto_target_lazy(&module_dir, id, &trust_store)?;
+        let manifest = load_verified_manifest_from_parts(lazy.module(), lazy.companion_paths())?;
+        let schema =
+            load_verified_config_schema_from_companions(lazy.companion_paths(), manifest.as_ref())?;
+        let locales = load_plugin_locales_from_companions(lazy.companion_paths())?;
+
+        let version = manifest.as_ref().map_or_else(
+            || lazy.module().version.to_string(),
+            |m| m.version.to_string(),
+        );
+        let kind = manifest.as_ref().map_or(lazy.module().kind, |m| m.kind);
+        let display_name = locales
+            .as_ref()
+            .and_then(|l| l.localize(locale, "plugin-name"))
+            .unwrap_or_else(|| id.to_owned());
+        let description = locales
+            .as_ref()
+            .and_then(|l| l.localize(locale, "plugin-description"))
+            .or_else(|| manifest.as_ref().and_then(|m| m.description.clone()));
+        let fields = match schema.as_ref() {
+            Some(s) => s.ui_descriptors(locales.as_ref(), locale)?,
+            None => Vec::new(),
+        };
+
+        let (current_config, plaintext_secret_fields) = if kind == PluginKind::Connector {
+            (serde_json::json!({}), Vec::new())
+        } else {
+            let mut config = load_module_config_value(self.store, id)?;
+            let secret_paths = match schema.as_ref() {
+                Some(s) => s.secret_field_paths()?,
+                None => BTreeSet::new(),
+            };
+            let mut plaintext_secret_set = BTreeSet::new();
+            for dot_path in &secret_paths {
+                let is_plaintext = match lookup_json_dot_path(&config, dot_path) {
+                    Some(val) => val.as_str().is_none_or(|s| SecretRef::parse(s).is_err()),
+                    None => false,
+                };
+                if is_plaintext {
+                    if let Some(mut removed) = remove_json_dot_path(&mut config, dot_path) {
+                        zeroize_json_value(&mut removed);
+                    }
+                    plaintext_secret_set.insert(dot_path.clone());
+                }
+            }
+            sanitize_config_value(&mut config, Some(""), &secret_paths);
+            (config, plaintext_secret_set.into_iter().collect())
+        };
+
+        Ok(PluginUiFormSpec {
+            plugin_id: id.to_owned(),
+            version,
+            kind,
+            display_name,
+            description,
+            fields,
+            current_config,
+            plaintext_secret_fields,
+        })
     }
 
     /// Reads `plugins/config/<id>.toml` as a JSON object (returning `{}` when absent).
@@ -996,4 +1066,384 @@ fn current_unix_secs() -> Result<u64, AppError> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .map_err(|err| AppError::InvalidInput(format!("system clock before UNIX epoch: {err}")))
+}
+
+fn load_plugin_locales_from_companions(
+    companion_paths: &BTreeMap<String, PathBuf>,
+) -> Result<Option<PluginLocales>, AppError> {
+    let mut ftl_entries = BTreeMap::new();
+    for (relpath, full_path) in companion_paths {
+        let Some(file_name) = relpath.strip_prefix("locales/") else {
+            continue;
+        };
+        if file_name.contains('/') {
+            continue;
+        }
+        let file_path = Path::new(file_name);
+        let is_ftl = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ftl"));
+        if !is_ftl {
+            continue;
+        }
+        let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let content = read_bounded_regular_text(full_path, MAX_PLUGIN_META_BYTES)?;
+        ftl_entries.insert(stem.to_owned(), content);
+    }
+
+    if ftl_entries.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PluginLocales::from_ftl_map(ftl_entries)?))
+    }
+}
+
+fn remove_json_dot_path(root: &mut Value, dot_path: &str) -> Option<Value> {
+    let mut segments = dot_path.split('.');
+    let first = segments.next()?;
+    let remaining: Vec<&str> = segments.collect();
+    if remaining.is_empty() {
+        return root.as_object_mut()?.remove(first);
+    }
+    let mut current = root.as_object_mut()?.get_mut(first)?;
+    let last_idx = remaining.len() - 1;
+    for seg in &remaining[..last_idx] {
+        current = current.as_object_mut()?.get_mut(*seg)?;
+    }
+    current.as_object_mut()?.remove(remaining[last_idx])
+}
+
+fn sanitize_config_value(
+    value: &mut Value,
+    current_path: Option<&str>,
+    secret_paths: &BTreeSet<String>,
+) {
+    match value {
+        Value::String(s) => {
+            if !current_path.is_some_and(|p| secret_paths.contains(p)) {
+                *s = sanitize_error_or_detail_text(s);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_config_value(item, None, secret_paths);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let next_path = current_path.and_then(|prefix| {
+                    if k.is_empty() || k.contains('.') {
+                        None
+                    } else if prefix.is_empty() {
+                        Some(k.clone())
+                    } else {
+                        Some(format!("{prefix}.{k}"))
+                    }
+                });
+                sanitize_config_value(v, next_path.as_deref(), secret_paths);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::io::Cursor;
+
+    fn sha256_hex(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    fn build_signed_bundle(
+        signing_key: &SigningKey,
+        index_json: &[u8],
+        artifacts: &[(&str, &[u8])],
+    ) -> Vec<u8> {
+        let sig = signing_key.sign(index_json);
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut append = |path: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, Cursor::new(data))
+                .expect("append tar entry");
+        };
+        append("index.json", index_json);
+        append("index.sig", &sig.to_bytes());
+        for (name, bytes) in artifacts {
+            append(&format!("artifacts/{name}"), bytes);
+        }
+        builder.into_inner().expect("finish tar")
+    }
+
+    fn install_test_plugin(
+        store: &WorkspaceStore,
+        signing_key: &SigningKey,
+        id: &str,
+        kind: &str,
+        manifest: &[u8],
+        schema: &[u8],
+        ftl_en: &[u8],
+    ) {
+        let target = current_native_target_triple();
+        let main_bin = b"fake-plugin-binary";
+        let index = json!({
+            "schema_version": 1,
+            "generated_at": "2026-04-01T00:00:00Z",
+            "modules": [
+                {
+                    "id": id,
+                    "version": "1.2.0",
+                    "kind": kind,
+                    "abi": "native-c-abi",
+                    "target_triple": target,
+                    "filename": "libtest_plugin.so",
+                    "sha256_hex": sha256_hex(main_bin),
+                    "size_bytes": main_bin.len(),
+                    "requires_core": ">=0.1.0",
+                    "companions": [
+                        {
+                            "filename": "manifest.toml",
+                            "sha256_hex": sha256_hex(manifest),
+                            "size_bytes": manifest.len(),
+                            "install_relpath": "manifest.toml"
+                        },
+                        {
+                            "filename": "config.schema.json",
+                            "sha256_hex": sha256_hex(schema),
+                            "size_bytes": schema.len(),
+                            "install_relpath": "config.schema.json"
+                        },
+                        {
+                            "filename": "en.ftl",
+                            "sha256_hex": sha256_hex(ftl_en),
+                            "size_bytes": ftl_en.len(),
+                            "install_relpath": "locales/en.ftl"
+                        }
+                    ]
+                }
+            ]
+        });
+        let index_bytes = serde_json::to_vec(&index).expect("serialize index");
+        let bundle = build_signed_bundle(
+            signing_key,
+            &index_bytes,
+            &[
+                ("libtest_plugin.so", main_bin),
+                ("manifest.toml", manifest),
+                ("config.schema.json", schema),
+                ("en.ftl", ftl_en),
+            ],
+        );
+        let bundle_path = store.paths().config_dir().join(format!("{id}.adsbundle"));
+        fs::write(&bundle_path, &bundle).expect("write bundle");
+
+        let service = PluginService::new(store);
+        let pubkey_hex = hex::encode(signing_key.verifying_key().as_bytes());
+        service
+            .install_bundle(&bundle_path, &[pubkey_hex], true)
+            .expect("install bundle");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ui_form_spec_strips_plaintext_secrets_preserves_secret_refs_and_sanitizes_uris() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+
+        let manifest = br#"
+id = "ads-extractor-demo"
+version = "1.2.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["extractor:demo"]
+description = "Fallback manifest description"
+
+[extractor]
+format_name = "demo"
+extensions = ["demo"]
+"#;
+        let schema = serde_json::to_vec(&json!({
+            "type": "object",
+            "properties": {
+                "endpoint": { "type": "string" },
+                "api_token": { "type": "string", "x-ads-widget": "secret" },
+                "key_file": { "type": "string", "x-ads-widget": "secret" },
+                "auth": {
+                    "type": "object",
+                    "properties": {
+                        "password": { "type": "string", "x-ads-widget": "password" },
+                        "secondary_key": { "type": "string", "x-ads-widget": "secret" }
+                    }
+                },
+                "mirrors": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                }
+            }
+        }))
+        .expect("schema json");
+        let ftl_en = b"plugin-name = Demo Extractor\nplugin-description = Localized description\n";
+
+        install_test_plugin(
+            &store,
+            &sk,
+            "ads-extractor-demo",
+            "extractor",
+            manifest,
+            &schema,
+            ftl_en,
+        );
+
+        let raw_cfg = r#"
+endpoint = "https://admin:super_secret_pw@api.example.com/v1"
+api_token = "vault:demo_token"
+key_file = "file:/tmp/password=1"
+mirrors = ["https://svc:mirror_secret@m1.example.com/"]
+"auth.password" = "https://flat:flat_secret@example.com/"
+
+[auth]
+password = "hardcoded-plaintext-password"
+secondary_key = 12345
+
+[""]
+api_token = "https://empty_tbl:empty_tbl_secret@example.com/"
+
+[[targets]]
+api_token = "https://arr_obj:arr_secret@example.com/"
+[targets.auth]
+password = "https://arr_nested:arr_nested_secret@example.com/"
+"#;
+        store
+            .save_plugin_config_raw("ads-extractor-demo", raw_cfg)
+            .expect("save config");
+
+        let service = PluginService::new(&store);
+        let spec = service
+            .ui_form_spec("ads-extractor-demo", "en")
+            .expect("ui_form_spec");
+
+        assert_eq!(spec.plugin_id, "ads-extractor-demo");
+        assert_eq!(spec.version, "1.2.0");
+        assert_eq!(spec.kind, PluginKind::Extractor);
+        assert_eq!(spec.display_name, "Demo Extractor");
+        assert_eq!(spec.description.as_deref(), Some("Localized description"));
+        assert_ne!(spec.fields.len(), 0);
+
+        assert_eq!(
+            spec.plaintext_secret_fields,
+            vec![
+                String::from("auth.password"),
+                String::from("auth.secondary_key"),
+            ]
+        );
+
+        // Plaintext secret fields are removed (not replaced with "[REDACTED]").
+        assert!(spec.current_config["auth"].get("password").is_none());
+        assert!(spec.current_config["auth"].get("secondary_key").is_none());
+
+        // Valid SecretRef values (including file: with `password=`) are preserved untouched.
+        assert_eq!(spec.current_config["api_token"], json!("vault:demo_token"));
+        assert_eq!(
+            spec.current_config["key_file"],
+            json!("file:/tmp/password=1")
+        );
+
+        // Non-secret string fields, array elements, and path-aliasing keys are all sanitized.
+        let endpoint = spec.current_config["endpoint"]
+            .as_str()
+            .expect("endpoint str");
+        assert!(!endpoint.contains("super_secret_pw"));
+        let mirror0 = spec.current_config["mirrors"][0]
+            .as_str()
+            .expect("mirror0 str");
+        assert!(!mirror0.contains("mirror_secret"));
+        let flat_dotted = spec.current_config["auth.password"]
+            .as_str()
+            .expect("flat dotted key str");
+        assert!(!flat_dotted.contains("flat_secret"));
+        let empty_tbl = spec.current_config[""]["api_token"]
+            .as_str()
+            .expect("empty table key str");
+        assert!(!empty_tbl.contains("empty_tbl_secret"));
+        let arr_obj = spec.current_config["targets"][0]["api_token"]
+            .as_str()
+            .expect("array object key str");
+        assert!(!arr_obj.contains("arr_secret"));
+        let arr_nested = spec.current_config["targets"][0]["auth"]["password"]
+            .as_str()
+            .expect("array nested object key str");
+        assert!(!arr_nested.contains("arr_nested_secret"));
+    }
+
+    #[test]
+    fn ui_form_spec_returns_empty_config_for_connector_plugins() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+        let sk = SigningKey::from_bytes(&[13u8; 32]);
+
+        let manifest = br#"
+id = "ads-connector-s3"
+version = "1.2.0"
+kind = "connector"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["connector:s3"]
+description = "S3 connector"
+
+[connector]
+uri_schemes = ["s3"]
+category = "file_object"
+"#;
+        let schema = serde_json::to_vec(&json!({
+            "type": "object",
+            "properties": {
+                "secret_key": { "type": "string", "x-ads-widget": "secret" }
+            }
+        }))
+        .expect("schema json");
+        let ftl_en = b"plugin-name = S3 Connector\n";
+
+        install_test_plugin(
+            &store,
+            &sk,
+            "ads-connector-s3",
+            "connector",
+            manifest,
+            &schema,
+            ftl_en,
+        );
+
+        // Even if a plugins/config/<id>.toml exists (or has plaintext), Connector ignores it.
+        store
+            .save_plugin_config_raw("ads-connector-s3", "secret_key = \"should-not-be-read\"\n")
+            .expect("save dummy connector config");
+
+        let service = PluginService::new(&store);
+        let spec = service
+            .ui_form_spec("ads-connector-s3", "en")
+            .expect("connector ui_form_spec");
+
+        assert_eq!(spec.kind, PluginKind::Connector);
+        assert_eq!(spec.display_name, "S3 Connector");
+        assert_eq!(spec.description.as_deref(), Some("S3 connector"));
+        assert_eq!(spec.current_config, json!({}));
+        assert_eq!(spec.plaintext_secret_fields, Vec::<String>::new());
+    }
 }

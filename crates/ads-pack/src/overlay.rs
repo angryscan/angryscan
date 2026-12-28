@@ -7,6 +7,7 @@ use std::sync::Arc;
 use ads_types::{DetectorId, MAX_DETECTORS};
 use ads_validate::DictionaryProvider;
 use semver::Version;
+use serde::{Deserialize, Serialize};
 
 use crate::error::PackError;
 use crate::model::Detector;
@@ -15,7 +16,8 @@ use crate::pack::Pack;
 /// Origin class of a loaded `.adspack` source.
 ///
 /// Ordering encodes tie-breaking precedence for equal `SemVer`: `External > Builtin`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PackSourceKind {
     /// Built-in baked pack shipped inside the binary.
     Builtin = 0,
@@ -223,5 +225,50 @@ impl OverlayResolver {
             detectors: resolved,
             diagnostics,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_source_kind_serde_uses_snake_case() {
+        let builtin_cbor =
+            ciborium::Value::serialized(&PackSourceKind::Builtin).expect("serialize builtin");
+        assert_eq!(builtin_cbor, ciborium::Value::Text(String::from("builtin")));
+        let decoded_builtin: PackSourceKind =
+            builtin_cbor.deserialized().expect("deserialize builtin");
+        assert_eq!(decoded_builtin, PackSourceKind::Builtin);
+
+        let external_cbor =
+            ciborium::Value::serialized(&PackSourceKind::External).expect("serialize external");
+        assert_eq!(
+            external_cbor,
+            ciborium::Value::Text(String::from("external"))
+        );
+        let decoded_external: PackSourceKind =
+            external_cbor.deserialized().expect("deserialize external");
+        assert_eq!(decoded_external, PackSourceKind::External);
+
+        #[cfg(feature = "compiler")]
+        {
+            assert_eq!(
+                serde_json::to_string(&PackSourceKind::Builtin).expect("json builtin"),
+                "\"builtin\""
+            );
+            assert_eq!(
+                serde_json::to_string(&PackSourceKind::External).expect("json external"),
+                "\"external\""
+            );
+            assert_eq!(
+                serde_json::from_str::<PackSourceKind>("\"builtin\"").expect("parse builtin"),
+                PackSourceKind::Builtin
+            );
+            assert_eq!(
+                serde_json::from_str::<PackSourceKind>("\"external\"").expect("parse external"),
+                PackSourceKind::External
+            );
+        }
     }
 }

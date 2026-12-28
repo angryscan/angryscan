@@ -172,7 +172,13 @@ pub(super) fn resolve_scan_source_with_spec(
             Box::new(StdinDataSource::from_boxed_reader(reader)) as Box<dyn DataSource + Send>,
             vec![String::from(STDIN_SOURCE_URI)],
         ),
-        ScanSource::Custom { source, targets } => (source, targets),
+        ScanSource::Custom { source, targets } => (
+            source,
+            targets
+                .into_iter()
+                .map(|t| ads_types::sanitize_uri(&t).into_owned())
+                .collect(),
+        ),
         ScanSource::Connector { .. } => unreachable!("handled above"),
     };
     Ok(ResolvedScanSource {

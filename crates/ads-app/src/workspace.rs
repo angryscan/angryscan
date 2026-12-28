@@ -19,13 +19,14 @@ use ads_export::ExporterRegistry;
 use ads_extract::{AttemptObserver, ExtractorRegistry};
 use ads_extract_reveal::{FormatLocatorResolver, LocatorResolverDelegate};
 use ads_mem::{MemoryGovernor, MemoryProfile};
-use ads_pack::{Pack, PackSourceKind};
+use ads_pack::{OverlayResolver, Pack, PackSourceKind, ResolvedCatalog};
 use ads_reveal::{
     CompositeSourceLocatorProvider, DetectionPlanCatalog, KeyLookup, KeyProviderWarning, KeySource,
     KeyStore, LedgerMasterKey, OsKeystoreBackend, SourceLocatorProvider,
 };
 use ads_validate::CustomValidator;
 use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
@@ -274,9 +275,95 @@ pub struct LoadedPlanState {
     pub scan_profile: ScanProfile,
     /// Deterministic 32-byte SHA-256 fingerprint of the active plan, options, and profile.
     pub plan_fingerprint: [u8; 32],
+    /// Unfiltered capability-compatible catalog resolved across `packs`, shared across profile reloads.
+    full_catalog: Arc<ResolvedCatalog>,
     /// Lazily-initialized [`DetectionPlanCatalog`] sharing `OnceLock` user-dictionary caches across
     /// Reveal, Mask, and Export calls for this plan.
     catalog: DetectionPlanCatalog,
+}
+
+/// Profile-independent metadata for a resolved pack detector in the active workspace catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectorCatalogEntry {
+    /// Canonical detector key (e.g. `"ru.inn_12"`).
+    pub key: String,
+    /// Semantic version of the winning detector definition.
+    pub version: semver::Version,
+    /// Canonical detector category (e.g. `"pii"`, `"financial"`).
+    pub category: String,
+    /// Canonical detector jurisdiction (e.g. `"RU"`, `"GLOBAL"`).
+    pub jurisdiction: String,
+    /// Configured severity of the winning detector.
+    pub severity: ads_types::Severity,
+    /// Associated detector tags.
+    pub tags: Vec<String>,
+    /// Localized display name (falling back to `key` when no FTL translation exists).
+    pub display_name: String,
+    /// Optional localized description from the owning pack's Fluent resources.
+    pub description: Option<String>,
+    /// Identifier of the `.adspack` supplying this winning detector version.
+    pub pack_id: String,
+    /// Origin kind (`builtin` or `external`) of the winning pack.
+    pub source_kind: PackSourceKind,
+}
+
+/// Effective status of a [`DetectorCatalogEntry`] under a given [`ScanProfileConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectorProfileStatus {
+    /// Detector is enabled under the profile.
+    Enabled,
+    /// Detector is excluded by `enabled_detectors` or `disabled_detectors`.
+    DisabledByDetector,
+    /// Detector is excluded by `enabled_categories` or `disabled_categories`.
+    DisabledByCategory,
+    /// Detector is excluded by `enabled_jurisdictions`.
+    DisabledByJurisdiction,
+    /// Detector severity is strictly below `min_severity`.
+    DisabledByMinSeverity,
+}
+
+/// Evaluates whether a [`DetectorCatalogEntry`] is enabled or why it is disabled under `profile`.
+#[must_use]
+pub fn evaluate_detector_status(
+    entry: &DetectorCatalogEntry,
+    profile: &ScanProfileConfig,
+) -> DetectorProfileStatus {
+    if !profile.enabled_detectors.is_empty()
+        && !profile.enabled_detectors.iter().any(|k| k == &entry.key)
+    {
+        return DetectorProfileStatus::DisabledByDetector;
+    }
+    if profile.disabled_detectors.iter().any(|k| k == &entry.key) {
+        return DetectorProfileStatus::DisabledByDetector;
+    }
+    if !profile.enabled_categories.is_empty()
+        && !profile
+            .enabled_categories
+            .iter()
+            .any(|c| c == &entry.category)
+    {
+        return DetectorProfileStatus::DisabledByCategory;
+    }
+    if profile
+        .disabled_categories
+        .iter()
+        .any(|c| c == &entry.category)
+    {
+        return DetectorProfileStatus::DisabledByCategory;
+    }
+    if !profile.enabled_jurisdictions.is_empty()
+        && !profile
+            .enabled_jurisdictions
+            .iter()
+            .any(|j| j == &entry.jurisdiction)
+    {
+        return DetectorProfileStatus::DisabledByJurisdiction;
+    }
+    if profile.min_severity.is_some_and(|min| entry.severity < min) {
+        return DetectorProfileStatus::DisabledByMinSeverity;
+    }
+    DetectorProfileStatus::Enabled
 }
 
 impl LoadedPlanState {
@@ -644,6 +731,44 @@ impl Workspace {
         Arc::clone(&self.state_swap.load().packs)
     }
 
+    /// Returns the profile-independent catalog of all capability-compatible detectors from
+    /// currently loaded packs, localized for `locale` (or the workspace's active locale when
+    /// `None`) and sorted deterministically by `key` ascending.
+    #[must_use]
+    pub fn detector_catalog(&self, locale: Option<&str>) -> Vec<DetectorCatalogEntry> {
+        let state = self.state_swap.load();
+        let effective_locale = locale.unwrap_or_else(|| self.localizer.locale());
+        let mut entries: Vec<DetectorCatalogEntry> = state
+            .full_catalog
+            .detectors()
+            .iter()
+            .map(|resolved| {
+                let det = &resolved.detector;
+                let display_name = resolved
+                    .source_pack
+                    .detector_name(effective_locale, &det.key)
+                    .unwrap_or_else(|| det.key.clone());
+                let description = resolved
+                    .source_pack
+                    .detector_description(effective_locale, &det.key);
+                DetectorCatalogEntry {
+                    key: det.key.clone(),
+                    version: det.version.clone(),
+                    category: det.category.clone(),
+                    jurisdiction: det.jurisdiction.clone(),
+                    severity: det.severity,
+                    tags: det.tags.clone(),
+                    display_name,
+                    description,
+                    pack_id: resolved.source_pack.pack_id().to_owned(),
+                    source_kind: resolved.source,
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.key.cmp(&b.key));
+        entries
+    }
+
     /// Returns the active [`ScanProfileConfig`].
     #[must_use]
     pub fn active_profile(&self) -> ScanProfileConfig {
@@ -760,6 +885,7 @@ impl Workspace {
         let state = build_plan_from_shared_packs(
             Some(self.store.paths().config_dir()),
             Arc::clone(&current.packs),
+            Some(Arc::clone(&current.full_catalog)),
             current.source_paths.clone(),
             current.origin,
             current.untrusted_packs_allowed,
@@ -914,6 +1040,7 @@ fn compile_plan_and_state(
     build_plan_from_shared_packs(
         Some(store.paths().config_dir()),
         shared_packs,
+        None,
         source_paths,
         origin,
         untrusted_packs_allowed,
@@ -931,6 +1058,7 @@ fn compile_plan_and_state(
 fn build_plan_from_shared_packs(
     config_dir: Option<&Path>,
     shared_packs: Arc<Vec<Arc<Pack>>>,
+    cached_full_catalog: Option<Arc<ResolvedCatalog>>,
     source_paths: Vec<PathBuf>,
     origin: PackDiscoveryOrigin,
     untrusted_packs_allowed: bool,
@@ -946,6 +1074,16 @@ fn build_plan_from_shared_packs(
         .iter()
         .map(|pack| (PackSourceKind::External, Arc::clone(pack)))
         .collect();
+
+    let full_catalog = if let Some(existing) = cached_full_catalog {
+        existing
+    } else {
+        let supported_capabilities = ads_detect::filter_pure_rust_capabilities(host_capabilities);
+        Arc::new(
+            OverlayResolver::resolve(sources.iter().cloned(), &supported_capabilities)
+                .map_err(ads_detect::DetectError::from)?,
+        )
+    };
 
     let plan_options =
         plan_options_for_sources_in_dir(&profile, config_dir, &sources, host_capabilities)?;
@@ -979,6 +1117,7 @@ fn build_plan_from_shared_packs(
         plan_options,
         scan_profile,
         plan_fingerprint,
+        full_catalog,
         catalog,
     })
 }
@@ -1007,4 +1146,318 @@ fn build_packs_snapshot(packs: &[Arc<Pack>], source_paths: &[PathBuf]) -> Vec<Sc
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ads_config::TrustConfig;
+    use ads_pack::{ADSPACK_MAGIC, compute_pack_key_id};
+    use ads_reveal::InMemoryKeystoreBackend;
+    use ads_types::Severity;
+    use ciborium::cbor;
+    use ed25519_dalek::{Signer, SigningKey};
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use tempfile::TempDir;
+
+    fn sample_entry() -> DetectorCatalogEntry {
+        DetectorCatalogEntry {
+            key: String::from("ru.inn_12"),
+            version: semver::Version::new(1, 0, 0),
+            category: String::from("pii"),
+            jurisdiction: String::from("RU"),
+            severity: Severity::Medium,
+            tags: vec![String::from("tax")],
+            display_name: String::from("ИНН"),
+            description: Some(String::from("12-digit INN")),
+            pack_id: String::from("core-ru"),
+            source_kind: PackSourceKind::External,
+        }
+    }
+
+    #[test]
+    fn evaluate_detector_status_covers_all_reasons_and_precedence() {
+        let entry = sample_entry();
+
+        let default_profile = ScanProfileConfig::default();
+        assert_eq!(
+            evaluate_detector_status(&entry, &default_profile),
+            DetectorProfileStatus::Enabled
+        );
+
+        let by_enabled_detectors = ScanProfileConfig {
+            enabled_detectors: vec![String::from("other.key")],
+            disabled_categories: vec![String::from("pii")],
+            min_severity: Some(Severity::Critical),
+            ..ScanProfileConfig::default()
+        };
+        assert_eq!(
+            evaluate_detector_status(&entry, &by_enabled_detectors),
+            DetectorProfileStatus::DisabledByDetector
+        );
+
+        let by_disabled_detectors = ScanProfileConfig {
+            enabled_detectors: vec![String::from("ru.inn_12")],
+            disabled_detectors: vec![String::from("ru.inn_12")],
+            disabled_categories: vec![String::from("pii")],
+            ..ScanProfileConfig::default()
+        };
+        assert_eq!(
+            evaluate_detector_status(&entry, &by_disabled_detectors),
+            DetectorProfileStatus::DisabledByDetector
+        );
+
+        let by_enabled_categories = ScanProfileConfig {
+            enabled_categories: vec![String::from("financial")],
+            enabled_jurisdictions: vec![String::from("US")],
+            min_severity: Some(Severity::Critical),
+            ..ScanProfileConfig::default()
+        };
+        assert_eq!(
+            evaluate_detector_status(&entry, &by_enabled_categories),
+            DetectorProfileStatus::DisabledByCategory
+        );
+
+        let by_disabled_categories = ScanProfileConfig {
+            disabled_categories: vec![String::from("pii")],
+            enabled_jurisdictions: vec![String::from("US")],
+            min_severity: Some(Severity::Critical),
+            ..ScanProfileConfig::default()
+        };
+        assert_eq!(
+            evaluate_detector_status(&entry, &by_disabled_categories),
+            DetectorProfileStatus::DisabledByCategory
+        );
+
+        let by_jurisdiction = ScanProfileConfig {
+            enabled_jurisdictions: vec![String::from("US")],
+            min_severity: Some(Severity::Critical),
+            ..ScanProfileConfig::default()
+        };
+        assert_eq!(
+            evaluate_detector_status(&entry, &by_jurisdiction),
+            DetectorProfileStatus::DisabledByJurisdiction
+        );
+
+        let by_min_severity = ScanProfileConfig {
+            min_severity: Some(Severity::High),
+            ..ScanProfileConfig::default()
+        };
+        assert_eq!(
+            evaluate_detector_status(&entry, &by_min_severity),
+            DetectorProfileStatus::DisabledByMinSeverity
+        );
+
+        let exact_min_severity = ScanProfileConfig {
+            min_severity: Some(Severity::Medium),
+            ..ScanProfileConfig::default()
+        };
+        assert_eq!(
+            evaluate_detector_status(&entry, &exact_min_severity),
+            DetectorProfileStatus::Enabled
+        );
+    }
+
+    fn test_cbor_detector(
+        key: &str,
+        category: &str,
+        jurisdiction: &str,
+        severity: &str,
+    ) -> ciborium::Value {
+        cbor!({
+            "key" => key,
+            "version" => "1.2.3",
+            "severity" => severity,
+            "category" => category,
+            "jurisdiction" => jurisdiction,
+            "tags" => ["tag-a"],
+            "pattern" => "TOKEN_[0-9]{4}",
+            "capabilities_required" => [],
+            "max_match_bytes" => null,
+            "boundary" => { "left" => "None", "right" => "None" },
+            "normalizer" => "Raw",
+            "normalizer_version" => 1,
+            "validators" => [],
+            "scoring" => {
+                "prior" => -2.0,
+                "report_threshold" => 0.5,
+                "high_recall_threshold" => 0.35,
+                "pattern_llr" => 3.5,
+                "field_weights" => {},
+                "context_weights" => {},
+                "left_ctx" => 16,
+                "right_ctx" => 16
+            },
+            "mask_default" => {
+                "strategy" => "PreserveFormat",
+                "keep_first" => 2,
+                "keep_last" => 2,
+                "mask_char" => '*'
+            }
+        })
+        .expect("detector cbor")
+    }
+
+    fn build_signed_pack(
+        sk: &SigningKey,
+        pack_id: &str,
+        detectors: &[ciborium::Value],
+        locales: &BTreeMap<&str, &str>,
+    ) -> Vec<u8> {
+        let payload = cbor!({
+            "pack_id" => pack_id,
+            "pack_version" => "1.0.0",
+            "min_engine_abi" => 1,
+            "detectors" => detectors,
+            "dictionaries" => {
+                "bin_tables" => {},
+                "fst_sets" => {}
+            },
+            "locales" => locales
+        })
+        .expect("payload cbor");
+
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&payload, &mut cbor_bytes).expect("encode cbor");
+        let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+
+        let key_id = compute_pack_key_id(sk.verifying_key().as_bytes());
+        let mut header = Vec::with_capacity(64);
+        header.extend_from_slice(ADSPACK_MAGIC);
+        header.extend_from_slice(&64u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&key_id);
+        header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+
+        let mut signed_msg = Vec::with_capacity(header.len() + compressed.len());
+        signed_msg.extend_from_slice(&header);
+        signed_msg.extend_from_slice(&compressed);
+        let sig = sk.sign(&signed_msg);
+
+        let mut out = Vec::with_capacity(header.len() + 64 + compressed.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&sig.to_bytes());
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn detector_catalog_is_localized_profile_independent_and_reloads_with_packs() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        store
+            .save_trust(&TrustConfig {
+                schema_version: 1,
+                use_builtin_keys: false,
+                trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+            })
+            .expect("save trust");
+
+        let mut locales = BTreeMap::new();
+        locales.insert(
+            "en",
+            "detector-ru-inn-12-name = Russian INN\ndetector-ru-inn-12-description = 12-digit taxpayer ID\n",
+        );
+        locales.insert(
+            "ru",
+            "detector-ru-inn-12-name = ИНН (12 цифр)\ndetector-ru-inn-12-description = Индивидуальный номер налогоплательщика\n",
+        );
+
+        let pack_bytes = build_signed_pack(
+            &sk,
+            "pack-alpha",
+            &[
+                test_cbor_detector("z.secret_token", "secrets", "GLOBAL", "high"),
+                test_cbor_detector("ru.inn_12", "pii", "RU", "medium"),
+            ],
+            &locales,
+        );
+        let pack_path = store.paths().packs_dir().join("alpha.adspack");
+        std::fs::write(&pack_path, &pack_bytes).expect("write pack");
+
+        let restrictive = ScanProfileConfig {
+            id: String::from("strict"),
+            disabled_categories: vec![String::from("pii")],
+            min_severity: Some(Severity::High),
+            ..ScanProfileConfig::default()
+        };
+        store
+            .save_profile(&restrictive)
+            .expect("save strict profile");
+
+        let mut opts = WorkspaceOpenOptions::portable(tmp.path());
+        opts.locale_override = Some(String::from("en"));
+        opts.keystore_backend = Some(Box::new(InMemoryKeystoreBackend::new()));
+        let ws = Workspace::open(opts).expect("open workspace");
+
+        // Default locale ("en"), sorted by key ASC, fallback to key for z.secret_token.
+        let catalog_en = ws.detector_catalog(None);
+        assert_eq!(catalog_en.len(), 2);
+        assert_eq!(catalog_en[0].key, "ru.inn_12");
+        assert_eq!(catalog_en[0].display_name, "Russian INN");
+        assert_eq!(
+            catalog_en[0].description.as_deref(),
+            Some("12-digit taxpayer ID")
+        );
+        assert_eq!(catalog_en[0].pack_id, "pack-alpha");
+        assert_eq!(catalog_en[0].source_kind, PackSourceKind::External);
+        assert_eq!(catalog_en[1].key, "z.secret_token");
+        assert_eq!(catalog_en[1].display_name, "z.secret_token");
+        assert_eq!(catalog_en[1].description, None);
+
+        // Explicit locale override ("ru").
+        let catalog_ru = ws.detector_catalog(Some("ru"));
+        assert_eq!(catalog_ru[0].display_name, "ИНН (12 цифр)");
+        assert_eq!(
+            catalog_ru[0].description.as_deref(),
+            Some("Индивидуальный номер налогоплательщика")
+        );
+
+        // Reloading a restrictive profile keeps full_catalog intact and reuses the Arc.
+        let state_before = ws.plan_state();
+        let state_after = ws.reload_profile("strict").expect("reload strict profile");
+        assert!(Arc::ptr_eq(
+            &state_before.full_catalog,
+            &state_after.full_catalog
+        ));
+        assert_eq!(ws.plan().detector_count(), 1);
+        let catalog_after_profile = ws.detector_catalog(None);
+        assert_eq!(catalog_after_profile.len(), 2);
+        assert_eq!(
+            evaluate_detector_status(&catalog_after_profile[0], &restrictive),
+            DetectorProfileStatus::DisabledByCategory
+        );
+        assert_eq!(
+            evaluate_detector_status(&catalog_after_profile[1], &restrictive),
+            DetectorProfileStatus::Enabled
+        );
+
+        // Adding a new pack and calling reload_packs refreshes full_catalog.
+        let pack_b = build_signed_pack(
+            &sk,
+            "pack-beta",
+            &[test_cbor_detector(
+                "a.card_pan",
+                "financial",
+                "GLOBAL",
+                "critical",
+            )],
+            &BTreeMap::new(),
+        );
+        std::fs::write(store.paths().packs_dir().join("beta.adspack"), &pack_b)
+            .expect("write beta pack");
+        let state_reloaded = ws.reload_packs().expect("reload packs");
+        assert!(!Arc::ptr_eq(
+            &state_after.full_catalog,
+            &state_reloaded.full_catalog
+        ));
+        let catalog_reloaded = ws.detector_catalog(None);
+        let keys: Vec<&str> = catalog_reloaded.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["a.card_pan", "ru.inn_12", "z.secret_token"]);
+    }
 }
