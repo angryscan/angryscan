@@ -11,7 +11,7 @@ use ads_mem::MemoryGovernor;
 use ads_plugin::{
     ADS_ENGINE_OPS_V1_3_STRUCT_SIZE, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT, ADS_OK,
     AdsHostApi, AdsHostApiV1, AdsPluginDescriptorV1, AdsPluginEntryV1Fn, AdsPluginOpsV1,
-    PluginError, PluginKind, validate_plugin_descriptor_v1_4,
+    PluginError, PluginKind, validate_plugin_descriptor_v1_5,
 };
 use libloading::Library;
 
@@ -92,7 +92,7 @@ impl NativeInProcessRuntime {
         }
 
         // SAFETY: `desc.ops` was populated by the loaded library and remains live while `library` is held.
-        let ops = unsafe { validate_plugin_descriptor_v1_4(&desc, expected_kind)? };
+        let ops = unsafe { validate_plugin_descriptor_v1_5(&desc, expected_kind)? };
         let plugin_id = read_optional_cstr(desc.id_utf8);
         let plugin_version = read_optional_cstr(desc.version_utf8);
 

@@ -10,10 +10,12 @@ use std::slice;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use ads_plugin::native_abi::{
-    ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
-    ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE,
+    ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE,
+    ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE,
     ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE, ADS_RECORD_FIELD_V1_2_STRUCT_SIZE,
-    ADS_RECORD_ROW_V1_4_STRUCT_SIZE, AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4,
+    ADS_RECORD_ROW_V1_4_STRUCT_SIZE, AdsConnectorCapabilitiesV1_4, AdsConnectorChildEntryV1_5,
+    AdsConnectorDiscoverCtxV1_4, AdsConnectorListCallbacksV1_5, AdsConnectorListReqV1_5,
     AdsConnectorObjectMetaV1_4, AdsConnectorOpenOptsV1_4, AdsConnectorOpsV1,
     AdsConnectorWriteReqV1_4, AdsConnectorWriteResultV1_4, AdsDiscoverCallbacksV1,
     AdsDiscoveredObjectV1, AdsHostApiV1, AdsLocatorSegmentV1, AdsLocatorSegmentV1_2,
@@ -31,10 +33,16 @@ use crate::error::{
 };
 use crate::host::HostContext;
 use crate::traits::{
-    ConnectorDiscoverContext, ConnectorOpenMode, ConnectorOpenOptions, ConnectorPlugin,
-    ConnectorWriteReader, ConnectorWriteReaderOps, ConnectorWriteRequest, DiscoverCallbacks,
-    DiscoverCallbacksOps, DiscoveredObject, MutableSlice, OwnedRecordRow,
+    ConnectorDiscoverContext, ConnectorListRequest, ConnectorOpenMode, ConnectorOpenOptions,
+    ConnectorPlugin, ConnectorWriteReader, ConnectorWriteReaderOps, ConnectorWriteRequest,
+    DiscoverCallbacks, DiscoverCallbacksOps, DiscoveredObject, MutableSlice, OwnedRecordRow,
 };
+
+const MAX_SELECTED_ROOTS: usize = 256;
+const MAX_SELECTED_ROOTS_JSON_BYTES: usize = 64 * 1024;
+const DEFAULT_LIST_PAGE_SIZE: u32 = 200;
+const MAX_LIST_PAGE_SIZE: u32 = 1000;
+const MAX_LIST_CURSOR_BYTES: usize = 4096;
 
 /// Borrowed cooperative cancellation token scoped to a single FFI call (`test_connection`).
 ///
@@ -295,7 +303,7 @@ impl<H> ConnectorHandleWrapper<H> {
 #[must_use]
 pub const fn connector_vtable<T: ConnectorPlugin>() -> StaticVtable<AdsConnectorOpsV1> {
     StaticVtable::new(AdsConnectorOpsV1 {
-        struct_size: ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+        struct_size: ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE,
         discover: Some(connector_discover::<T>),
         open_object: Some(connector_open_object::<T>),
         next_row_batch: Some(connector_next_row_batch::<T>),
@@ -311,7 +319,7 @@ pub const fn connector_vtable<T: ConnectorPlugin>() -> StaticVtable<AdsConnector
         next_row_batch_v2: Some(connector_next_row_batch_v2::<T>),
         write_object: Some(connector_write_object::<T>),
         resolve_uri_to_key: Some(connector_resolve_uri_to_key::<T>),
-        list_children: None,
+        list_children: Some(connector_list_children::<T>),
     })
 }
 
@@ -867,11 +875,37 @@ unsafe extern "C" fn connector_discover_v2<T: ConnectorPlugin>(
             return ADS_ERR_INVALID_ARGUMENT;
         };
 
+        let selected_roots = if raw_ctx.struct_size >= ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE {
+            if raw_ctx.selected_roots_json_len > MAX_SELECTED_ROOTS_JSON_BYTES {
+                return ADS_ERR_INVALID_ARGUMENT;
+            }
+            // SAFETY: `struct_size >= ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE` guarantees the
+            // v1.5 tail fields were populated by the host and remain valid for this call.
+            let Ok(selected_roots_json) = (unsafe {
+                read_optional_str(
+                    raw_ctx.selected_roots_json_utf8,
+                    raw_ctx.selected_roots_json_len,
+                )
+            }) else {
+                return ADS_ERR_INVALID_ARGUMENT;
+            };
+            match selected_roots_json {
+                None | Some("") => Vec::new(),
+                Some(json) => match parse_json_string_array(json, MAX_SELECTED_ROOTS) {
+                    Ok(roots) => roots,
+                    Err(()) => return ADS_ERR_INVALID_ARGUMENT,
+                },
+            }
+        } else {
+            Vec::new()
+        };
+
         let discover_ctx = ConnectorDiscoverContext {
             read_plan_kind: raw_ctx.read_plan_kind,
             max_file_size_bytes: raw_ctx.max_file_size_bytes,
             include_globs_json,
             exclude_globs_json,
+            selected_roots,
         };
         // SAFETY: `state` was created by `connector_init_trampoline::<T>`.
         let st = unsafe { &*(state.cast::<ConnectorState<T>>()) };
@@ -1447,4 +1481,262 @@ unsafe extern "C" fn connector_resolve_uri_to_key<T: ConnectorPlugin>(
         }
     }))
     .unwrap_or(ADS_ERR_INTERNAL_PANIC)
+}
+
+// ---------------------------------------------------------------------------
+// v1.5 Connector Trampoline & Minimal JSON String-Array Parser
+// ---------------------------------------------------------------------------
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn connector_list_children<T: ConnectorPlugin>(
+    state: *mut c_void,
+    host: *const AdsHostApiV1,
+    req: *const AdsConnectorListReqV1_5,
+    cb: *const AdsConnectorListCallbacksV1_5,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if state.is_null() || host.is_null() || req.is_null() || cb.is_null() {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: Caller guarantees `req` starts with `struct_size`.
+        let raw_req = match unsafe { read_sized_struct(req) } {
+            Ok(r) => r,
+            Err(code) => return code,
+        };
+        // SAFETY: Caller guarantees `cb` starts with `struct_size`.
+        let raw_cb = match unsafe { read_sized_struct(cb) } {
+            Ok(c) => c,
+            Err(code) => return code,
+        };
+        let (Some(on_entry), Some(on_page_end)) = (raw_cb.on_entry, raw_cb.on_page_end) else {
+            return ADS_ERR_INVALID_ARGUMENT;
+        };
+        if raw_req.page_size > MAX_LIST_PAGE_SIZE || raw_req.cursor_len > MAX_LIST_CURSOR_BYTES {
+            return ADS_ERR_INVALID_ARGUMENT;
+        }
+        let page_size = if raw_req.page_size == 0 {
+            DEFAULT_LIST_PAGE_SIZE
+        } else {
+            raw_req.page_size
+        };
+
+        // SAFETY: Caller guarantees string pointer/len validity in `raw_req`.
+        let (Ok(parent_key), Ok(prefix_filter), Ok(cursor)) = (unsafe {
+            (
+                read_optional_str(raw_req.parent_key_utf8, raw_req.parent_key_len),
+                read_optional_str(raw_req.prefix_filter_utf8, raw_req.prefix_filter_len),
+                read_optional_str(raw_req.cursor_utf8, raw_req.cursor_len),
+            )
+        }) else {
+            return ADS_ERR_INVALID_ARGUMENT;
+        };
+
+        let list_req = ConnectorListRequest {
+            parent_key: parent_key.filter(|s| !s.is_empty()),
+            prefix_filter: prefix_filter.filter(|s| !s.is_empty()),
+            cursor: cursor.filter(|s| !s.is_empty()),
+            page_size,
+        };
+        let cancel = ConnectorCallCancel::from_raw(raw_req.cancel_ctx, raw_req.check_cancelled);
+        // SAFETY: `state` was created by `connector_init_trampoline::<T>`.
+        let st = unsafe { &*(state.cast::<ConnectorState<T>>()) };
+        // SAFETY: Caller guarantees `host` validity for this call.
+        let host_ctx = unsafe { HostContext::from_raw(host) };
+
+        let page = match st.plugin.list_children(&host_ctx, &list_req, &cancel) {
+            Ok(p) => p,
+            Err(err) => return err_status(&err),
+        };
+
+        let mut stopped_early = false;
+        for entry in &page.entries {
+            let (opaque_key_utf8, opaque_key_len) = str_to_c(&entry.opaque_key);
+            let (display_name_utf8, display_name_len) = str_to_c(&entry.display_name);
+            let (has_item_count_hint, item_count_hint) = match entry.item_count_hint {
+                Some(v) => (1, v),
+                None => (0, 0),
+            };
+            let (has_size_bytes, size_bytes) = match entry.size_bytes {
+                Some(v) => (1, v),
+                None => (0, 0),
+            };
+            let c_entry = AdsConnectorChildEntryV1_5 {
+                struct_size: ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE,
+                entry_kind: entry.kind.as_u32(),
+                has_children_hint: entry.has_children_hint.as_u8(),
+                has_item_count_hint,
+                has_size_bytes,
+                _reserved0: 0,
+                _reserved1: 0,
+                item_count_hint,
+                size_bytes,
+                opaque_key_utf8,
+                opaque_key_len,
+                display_name_utf8,
+                display_name_len,
+            };
+            // SAFETY: `raw_cb.ctx` and `c_entry` (borrowing from `entry`) are valid for `on_entry`.
+            let keep_going = unsafe { on_entry(raw_cb.ctx, &raw const c_entry) };
+            if keep_going == 0 {
+                stopped_early = true;
+                break;
+            }
+        }
+
+        let (next_cursor_utf8, next_cursor_len) = if stopped_early {
+            (ptr::null(), 0)
+        } else {
+            opt_str_to_c(page.next_cursor.as_deref())
+        };
+        let truncated = u8::from(page.truncated || stopped_early);
+        // SAFETY: `raw_cb.ctx` and `next_cursor_utf8` are valid for `on_page_end`.
+        unsafe {
+            on_page_end(raw_cb.ctx, next_cursor_utf8, next_cursor_len, truncated);
+        }
+        ADS_OK
+    }))
+    .unwrap_or(ADS_ERR_INTERNAL_PANIC)
+}
+
+/// Parses a strict RFC-8259 JSON array of strings (e.g. `["hr/", "finance/"]`) with a bounded
+/// element count, without requiring `serde_json` in `ads-plugin-sdk`.
+fn parse_json_string_array(input: &str, max_items: usize) -> Result<Vec<String>, ()> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+
+    let skip_ws = |pos: &mut usize| {
+        while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+            *pos += 1;
+        }
+    };
+
+    skip_ws(&mut pos);
+    if pos >= bytes.len() || bytes[pos] != b'[' {
+        return Err(());
+    }
+    pos += 1;
+    skip_ws(&mut pos);
+
+    let mut out = Vec::new();
+    if pos < bytes.len() && bytes[pos] == b']' {
+        pos += 1;
+        skip_ws(&mut pos);
+        return if pos == bytes.len() { Ok(out) } else { Err(()) };
+    }
+
+    loop {
+        if out.len() >= max_items {
+            return Err(());
+        }
+        let s = parse_json_string(bytes, &mut pos)?;
+        out.push(s);
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return Err(());
+        }
+        match bytes[pos] {
+            b',' => {
+                pos += 1;
+                skip_ws(&mut pos);
+            }
+            b']' => {
+                pos += 1;
+                skip_ws(&mut pos);
+                return if pos == bytes.len() { Ok(out) } else { Err(()) };
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
+fn parse_json_hex4(bytes: &[u8], pos: &mut usize) -> Result<u16, ()> {
+    if *pos + 4 > bytes.len() {
+        return Err(());
+    }
+    let mut val: u16 = 0;
+    for &b in &bytes[*pos..*pos + 4] {
+        let digit = match b {
+            b'0'..=b'9' => u16::from(b - b'0'),
+            b'a'..=b'f' => u16::from(b - b'a' + 10),
+            b'A'..=b'F' => u16::from(b - b'A' + 10),
+            _ => return Err(()),
+        };
+        val = (val << 4) | digit;
+    }
+    *pos += 4;
+    Ok(val)
+}
+
+fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, ()> {
+    if *pos >= bytes.len() || bytes[*pos] != b'"' {
+        return Err(());
+    }
+    *pos += 1;
+    let mut out = String::new();
+    let mut chunk_start = *pos;
+
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if b < 0x20 {
+            return Err(());
+        }
+        if b == b'"' {
+            if chunk_start < *pos {
+                let s = std::str::from_utf8(&bytes[chunk_start..*pos]).map_err(|_| ())?;
+                out.push_str(s);
+            }
+            *pos += 1;
+            return Ok(out);
+        }
+        if b == b'\\' {
+            if chunk_start < *pos {
+                let s = std::str::from_utf8(&bytes[chunk_start..*pos]).map_err(|_| ())?;
+                out.push_str(s);
+            }
+            *pos += 1;
+            if *pos >= bytes.len() {
+                return Err(());
+            }
+            let esc = bytes[*pos];
+            *pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let code = parse_json_hex4(bytes, pos)?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if *pos + 2 > bytes.len() || bytes[*pos] != b'\\' || bytes[*pos + 1] != b'u'
+                        {
+                            return Err(());
+                        }
+                        *pos += 2;
+                        let low = parse_json_hex4(bytes, pos)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(());
+                        }
+                        let scalar =
+                            0x10000 + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                        let ch = char::from_u32(scalar).ok_or(())?;
+                        out.push(ch);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return Err(());
+                    } else {
+                        let ch = char::from_u32(u32::from(code)).ok_or(())?;
+                        out.push(ch);
+                    }
+                }
+                _ => return Err(()),
+            }
+            chunk_start = *pos;
+        } else {
+            *pos += 1;
+        }
+    }
+    Err(())
 }

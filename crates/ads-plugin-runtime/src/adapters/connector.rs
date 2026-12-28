@@ -14,16 +14,23 @@ use ads_flow::{
 };
 use ads_plugin::{
     ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_CURSOR_RESUME,
-    ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
-    ADS_CONNECTOR_CAP_RECORD_STREAM, ADS_CONNECTOR_CAP_TEST_CONNECTION,
-    ADS_CONNECTOR_CAP_WRITE_BACK, ADS_CONNECTOR_OPEN_RANDOM_ACCESS, ADS_CONNECTOR_OPEN_READ,
-    ADS_CONNECTOR_OPEN_RECORD_STREAM, ADS_ERR_ABI_VERSION, ADS_ERR_ALREADY_EXISTS,
-    ADS_ERR_AUTH_FAILED, ADS_ERR_CANCELLED, ADS_ERR_CURSOR_INVALID, ADS_ERR_INVALID_ARGUMENT,
-    ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_LOCKED, ADS_ERR_NOT_FOUND, ADS_ERR_PERMISSION_DENIED,
-    ADS_ERR_PRECONDITION_FAILED, ADS_ERR_RESOURCE_LIMIT, ADS_ERR_UNSUPPORTED,
+    ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, ADS_CONNECTOR_CAP_LIST_CHILDREN,
+    ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RANDOM_ACCESS, ADS_CONNECTOR_CAP_RECORD_STREAM,
+    ADS_CONNECTOR_CAP_TEST_CONNECTION, ADS_CONNECTOR_CAP_WRITE_BACK,
+    ADS_CONNECTOR_CHILD_KIND_BUCKET, ADS_CONNECTOR_CHILD_KIND_COLLECTION,
+    ADS_CONNECTOR_CHILD_KIND_DATABASE, ADS_CONNECTOR_CHILD_KIND_DIR, ADS_CONNECTOR_CHILD_KIND_FILE,
+    ADS_CONNECTOR_CHILD_KIND_PREFIX, ADS_CONNECTOR_CHILD_KIND_SCHEMA,
+    ADS_CONNECTOR_CHILD_KIND_TABLE, ADS_CONNECTOR_HAS_CHILDREN_FALSE,
+    ADS_CONNECTOR_HAS_CHILDREN_TRUE, ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN,
+    ADS_CONNECTOR_OPEN_RANDOM_ACCESS, ADS_CONNECTOR_OPEN_READ, ADS_CONNECTOR_OPEN_RECORD_STREAM,
+    ADS_ERR_ABI_VERSION, ADS_ERR_ALREADY_EXISTS, ADS_ERR_AUTH_FAILED, ADS_ERR_CANCELLED,
+    ADS_ERR_CURSOR_INVALID, ADS_ERR_INVALID_ARGUMENT, ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_LOCKED,
+    ADS_ERR_NOT_FOUND, ADS_ERR_PERMISSION_DENIED, ADS_ERR_PRECONDITION_FAILED,
+    ADS_ERR_RESOURCE_LIMIT, ADS_ERR_UNSUPPORTED,
 };
 use ads_reveal::{SourceLocatorProvider, SourceProviderError, SourceSlice};
 use ads_types::{Locator, LocatorSegment, ReadPlan};
+use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // Typed Connector DTOs & Error
@@ -83,6 +90,18 @@ impl ConnectorCapabilities {
         (self.cap_flags & ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN) != 0
     }
 
+    /// Returns `true` when `ADS_CONNECTOR_CAP_LIST_CHILDREN` is advertised.
+    #[must_use]
+    pub const fn supports_list_children(&self) -> bool {
+        (self.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN) != 0
+    }
+
+    /// Returns `true` when `ADS_CONNECTOR_CAP_MULTI_ROOT` is advertised.
+    #[must_use]
+    pub const fn supports_multi_root(&self) -> bool {
+        (self.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT) != 0
+    }
+
     /// Returns `true` if `uri` has a scheme matching one of `self.uri_schemes` (ASCII case-insensitive).
     #[must_use]
     pub fn matches_uri_scheme(&self, uri: &str) -> bool {
@@ -93,6 +112,139 @@ impl ConnectorCapabilities {
             .iter()
             .any(|s| s.eq_ignore_ascii_case(scheme))
     }
+}
+
+/// Maximum number of selected roots permitted in `discover_v2`.
+pub const MAX_SELECTED_ROOTS: usize = 256;
+/// Maximum serialized byte size of `selected_roots_json` in `discover_v2` (64 KiB).
+pub const MAX_SELECTED_ROOTS_JSON_BYTES: usize = 64 * 1024;
+/// Default page size used when `ConnectorListRequest::page_size == 0`.
+pub const DEFAULT_LIST_PAGE_SIZE: u32 = 200;
+/// Maximum page size permitted for `list_children`.
+pub const MAX_LIST_PAGE_SIZE: u32 = 1000;
+/// Maximum cursor byte length permitted for `list_children` (4 KiB).
+pub const MAX_LIST_CURSOR_BYTES: usize = 4096;
+
+/// Hierarchy child entry kind returned by `list_children` (`ADS_CONNECTOR_CHILD_KIND_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum ConnectorChildKind {
+    /// Directory (`ADS_CONNECTOR_CHILD_KIND_DIR = 1`).
+    Dir = ADS_CONNECTOR_CHILD_KIND_DIR,
+    /// Object-storage prefix (`ADS_CONNECTOR_CHILD_KIND_PREFIX = 2`).
+    Prefix = ADS_CONNECTOR_CHILD_KIND_PREFIX,
+    /// Object-storage bucket (`ADS_CONNECTOR_CHILD_KIND_BUCKET = 3`).
+    Bucket = ADS_CONNECTOR_CHILD_KIND_BUCKET,
+    /// Database schema (`ADS_CONNECTOR_CHILD_KIND_SCHEMA = 4`).
+    Schema = ADS_CONNECTOR_CHILD_KIND_SCHEMA,
+    /// Database table (`ADS_CONNECTOR_CHILD_KIND_TABLE = 5`).
+    Table = ADS_CONNECTOR_CHILD_KIND_TABLE,
+    /// Document/NoSQL collection (`ADS_CONNECTOR_CHILD_KIND_COLLECTION = 6`).
+    Collection = ADS_CONNECTOR_CHILD_KIND_COLLECTION,
+    /// Leaf file or object (`ADS_CONNECTOR_CHILD_KIND_FILE = 7`).
+    File = ADS_CONNECTOR_CHILD_KIND_FILE,
+    /// Database or catalog (`ADS_CONNECTOR_CHILD_KIND_DATABASE = 8`).
+    Database = ADS_CONNECTOR_CHILD_KIND_DATABASE,
+}
+
+impl ConnectorChildKind {
+    /// Converts a raw `ADS_CONNECTOR_CHILD_KIND_*` `u32` into [`ConnectorChildKind`].
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            ADS_CONNECTOR_CHILD_KIND_DIR => Some(Self::Dir),
+            ADS_CONNECTOR_CHILD_KIND_PREFIX => Some(Self::Prefix),
+            ADS_CONNECTOR_CHILD_KIND_BUCKET => Some(Self::Bucket),
+            ADS_CONNECTOR_CHILD_KIND_SCHEMA => Some(Self::Schema),
+            ADS_CONNECTOR_CHILD_KIND_TABLE => Some(Self::Table),
+            ADS_CONNECTOR_CHILD_KIND_COLLECTION => Some(Self::Collection),
+            ADS_CONNECTOR_CHILD_KIND_FILE => Some(Self::File),
+            ADS_CONNECTOR_CHILD_KIND_DATABASE => Some(Self::Database),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric `ADS_CONNECTOR_CHILD_KIND_*` value.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Hint indicating whether a [`ConnectorChildEntry`] may have nested children
+/// (`ADS_CONNECTOR_HAS_CHILDREN_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ConnectorHasChildrenHint {
+    /// Unknown whether the node has children (`ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN = 0`).
+    #[default]
+    Unknown = ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN,
+    /// Node is known to have no children (`ADS_CONNECTOR_HAS_CHILDREN_FALSE = 1`).
+    False = ADS_CONNECTOR_HAS_CHILDREN_FALSE,
+    /// Node is known to have children (`ADS_CONNECTOR_HAS_CHILDREN_TRUE = 2`).
+    True = ADS_CONNECTOR_HAS_CHILDREN_TRUE,
+}
+
+impl ConnectorHasChildrenHint {
+    /// Converts a raw `ADS_CONNECTOR_HAS_CHILDREN_*` `u8` into [`ConnectorHasChildrenHint`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN => Some(Self::Unknown),
+            ADS_CONNECTOR_HAS_CHILDREN_FALSE => Some(Self::False),
+            ADS_CONNECTOR_HAS_CHILDREN_TRUE => Some(Self::True),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric `ADS_CONNECTOR_HAS_CHILDREN_*` value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Hierarchy listing request passed to `list_children` (`ads_connector_list_req_v1_5_t`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConnectorListRequest {
+    /// Optional parent node opaque key (`None` lists top-level roots).
+    pub parent_key: Option<String>,
+    /// Optional prefix filter for child names/keys.
+    pub prefix_filter: Option<String>,
+    /// Optional pagination cursor (max 4 KiB).
+    pub cursor: Option<String>,
+    /// Maximum entries per page (`0` = default 200; `> 1000` is rejected).
+    pub page_size: u32,
+}
+
+/// Single child node entry returned by `list_children` (`ads_connector_child_entry_v1_5_t`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorChildEntry {
+    /// Structural kind of this child node.
+    pub kind: ConnectorChildKind,
+    /// Hint indicating whether this node has children.
+    pub has_children_hint: ConnectorHasChildrenHint,
+    /// Optional approximate child/item count.
+    pub item_count_hint: Option<u64>,
+    /// Optional byte size for file/object entries.
+    pub size_bytes: Option<u64>,
+    /// Opaque key passed back to `list_children` or `discover_v2` (`selected_roots`).
+    pub opaque_key: String,
+    /// Human-readable display name for UI/CLI presentation.
+    pub display_name: String,
+}
+
+/// Single page of hierarchy entries returned by `list_children`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConnectorListPage {
+    /// Entries in this page.
+    pub entries: Vec<ConnectorChildEntry>,
+    /// Optional pagination cursor for fetching the next page.
+    pub next_cursor: Option<String>,
+    /// `true` when additional entries exist beyond this page.
+    pub truncated: bool,
 }
 
 /// Discovery pushdown context passed to `discover_v2`.
@@ -106,6 +258,8 @@ pub struct ConnectorDiscoverContext {
     pub include_globs: Vec<String>,
     /// Optional exclude glob patterns.
     pub exclude_globs: Vec<String>,
+    /// v1.5: Optional selected root opaque keys restricting discovery scope (empty = full source).
+    pub selected_roots: Vec<String>,
 }
 
 impl Default for ConnectorDiscoverContext {
@@ -115,8 +269,226 @@ impl Default for ConnectorDiscoverContext {
             max_file_size_bytes: 0,
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
+            selected_roots: Vec::new(),
         }
     }
+}
+
+fn decode_percent_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_json_object_key(key: &str) -> bool {
+    key.starts_with('{')
+        && serde_json::from_str::<serde_json::Value>(key).is_ok_and(|v| v.is_object())
+}
+
+fn check_path_key_safe(key: &str, field_name: &str) -> Result<(), ConnectorOpError> {
+    if key.contains('\0') || key.contains('\r') || key.contains('\n') {
+        return Err(ConnectorOpError::InvalidArgument(format!(
+            "{field_name} contains forbidden control character (NUL/CR/LF)"
+        )));
+    }
+    // Structured DB/NoSQL JSON object keys are validated only for NUL/CRLF.
+    if is_json_object_key(key) {
+        return Ok(());
+    }
+
+    let check_variant = |candidate: &str| -> Result<(), ConnectorOpError> {
+        if candidate.contains('\0') || candidate.contains('\r') || candidate.contains('\n') {
+            return Err(ConnectorOpError::InvalidArgument(format!(
+                "{field_name} contains encoded NUL/CR/LF"
+            )));
+        }
+        if candidate.contains('\\') {
+            return Err(ConnectorOpError::InvalidArgument(format!(
+                "{field_name} contains forbidden backslash"
+            )));
+        }
+        if candidate.starts_with("//") {
+            return Err(ConnectorOpError::InvalidArgument(format!(
+                "{field_name} contains forbidden UNC/scheme-relative prefix"
+            )));
+        }
+        if candidate.len() >= 2
+            && candidate.as_bytes()[0].is_ascii_alphabetic()
+            && candidate.as_bytes()[1] == b':'
+        {
+            return Err(ConnectorOpError::InvalidArgument(format!(
+                "{field_name} contains forbidden drive prefix"
+            )));
+        }
+        if candidate.contains("://") {
+            return Err(ConnectorOpError::InvalidArgument(format!(
+                "{field_name} contains forbidden URI scheme"
+            )));
+        }
+        if candidate.split('/').any(|seg| seg == "..") {
+            return Err(ConnectorOpError::InvalidArgument(format!(
+                "{field_name} contains forbidden path traversal segment '..'"
+            )));
+        }
+        let lower = candidate.to_ascii_lowercase();
+        for forbidden in ["%2e", "%2f", "%5c", "%00", "%0a", "%0d"] {
+            if lower.contains(forbidden) {
+                return Err(ConnectorOpError::InvalidArgument(format!(
+                    "{field_name} contains forbidden percent-encoded sequence '{forbidden}'"
+                )));
+            }
+        }
+        Ok(())
+    };
+
+    // Decode percent-encoding to a fixed point (each `%XX` replacement strictly shrinks length).
+    let mut current = key.to_owned();
+    loop {
+        check_variant(&current)?;
+        let next = decode_percent_once(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    Ok(())
+}
+
+fn path_subsumes(parent: &str, child: &str) -> bool {
+    if is_json_object_key(parent) || is_json_object_key(child) {
+        return false;
+    }
+    let parent_trimmed = parent.trim_end_matches('/');
+    let child_trimmed = child.trim_end_matches('/');
+    if parent_trimmed.is_empty() {
+        return parent == "/" && child.starts_with('/');
+    }
+    if child_trimmed == parent_trimmed {
+        return true;
+    }
+    child_trimmed.starts_with(parent_trimmed)
+        && child_trimmed.as_bytes().get(parent_trimmed.len()) == Some(&b'/')
+}
+
+pub(crate) fn validate_and_normalize_selected_roots_with_json(
+    roots: &[String],
+) -> Result<(Vec<String>, String), ConnectorOpError> {
+    if roots.is_empty() {
+        return Ok((Vec::new(), String::from("[]")));
+    }
+    if roots.len() > MAX_SELECTED_ROOTS {
+        return Err(ConnectorOpError::InvalidArgument(format!(
+            "selected_roots count {} exceeds maximum {MAX_SELECTED_ROOTS}",
+            roots.len()
+        )));
+    }
+
+    let mut deduped: Vec<String> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if root.is_empty() {
+            return Err(ConnectorOpError::InvalidArgument(String::from(
+                "selected_roots must not contain empty strings",
+            )));
+        }
+        check_path_key_safe(root, "selected_roots")?;
+        if !deduped.contains(root) {
+            deduped.push(root.clone());
+        }
+    }
+
+    let mut normalized: Vec<String> = Vec::with_capacity(deduped.len());
+    for (idx, candidate) in deduped.iter().enumerate() {
+        let subsumed_by_other = deduped.iter().enumerate().any(|(other_idx, other)| {
+            if other_idx == idx {
+                return false;
+            }
+            if !path_subsumes(other, candidate) {
+                return false;
+            }
+            let other_trimmed = other.trim_end_matches('/');
+            let cand_trimmed = candidate.trim_end_matches('/');
+            // Strictly shorter parent always subsumes child; for equivalent trimmed paths
+            // (e.g. "hr/" and "hr"), keep the earlier entry.
+            other_trimmed != cand_trimmed || other_idx < idx
+        });
+        if !subsumed_by_other {
+            normalized.push(candidate.clone());
+        }
+    }
+
+    let json = serde_json::to_string(&normalized)
+        .map_err(|e| ConnectorOpError::InvalidArgument(format!("serialize selected_roots: {e}")))?;
+    if json.len() > MAX_SELECTED_ROOTS_JSON_BYTES {
+        return Err(ConnectorOpError::InvalidArgument(format!(
+            "serialized selected_roots_json size {} exceeds maximum {MAX_SELECTED_ROOTS_JSON_BYTES}",
+            json.len()
+        )));
+    }
+
+    Ok((normalized, json))
+}
+
+/// Validates and normalizes `selected_roots` for `discover_v2`:
+/// - enforces `<= 256` roots, non-empty items, no NUL/CRLF, path traversal/URI/UNC/drive rejection
+///   for path-like keys, segment-boundary subsumption (`["hr/", "hr/2026/"] -> ["hr/"]`, while
+///   preserving `["corp/hr", "corp/hr2"]`), and serialized JSON `<= 64 KiB`.
+pub fn validate_and_normalize_selected_roots(
+    roots: &[String],
+) -> Result<Vec<String>, ConnectorOpError> {
+    validate_and_normalize_selected_roots_with_json(roots).map(|(normalized, _)| normalized)
+}
+
+/// Validates a [`ConnectorListRequest`] and returns the effective page size (`0 -> 200`,
+/// `1..=1000` ok, `> 1000` rejected).
+pub fn validate_and_normalize_list_request(
+    req: &ConnectorListRequest,
+) -> Result<u32, ConnectorOpError> {
+    if req.page_size > MAX_LIST_PAGE_SIZE {
+        return Err(ConnectorOpError::InvalidArgument(format!(
+            "list_children page_size {} exceeds maximum {MAX_LIST_PAGE_SIZE}",
+            req.page_size
+        )));
+    }
+    if let Some(cursor) = req.cursor.as_deref()
+        && cursor.len() > MAX_LIST_CURSOR_BYTES
+    {
+        return Err(ConnectorOpError::InvalidArgument(format!(
+            "list_children cursor length {} exceeds maximum {MAX_LIST_CURSOR_BYTES}",
+            cursor.len()
+        )));
+    }
+    if let Some(parent_key) = req.parent_key.as_deref()
+        && !parent_key.is_empty()
+    {
+        check_path_key_safe(parent_key, "parent_key")?;
+    }
+    Ok(if req.page_size == 0 {
+        DEFAULT_LIST_PAGE_SIZE
+    } else {
+        req.page_size
+    })
 }
 
 /// Open mode for `open_object_v2` matching `ADS_CONNECTOR_OPEN_*`.
@@ -431,6 +803,18 @@ pub trait ConnectorRuntimeBackend: Send + Sync {
 
     /// Resolves a canonical URI back to this connector's `opaque_key` (`resolve_uri_to_key`).
     fn resolve_uri_to_key(&self, uri: &str) -> Result<String, ConnectorOpError>;
+
+    /// Lists direct children of a container node (or top-level roots when `req.parent_key` is
+    /// `None`). Defaults to `Unsupported` for backwards compatibility with v1.4/mock backends.
+    fn list_children(
+        &self,
+        _req: &ConnectorListRequest,
+        _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<ConnectorListPage, ConnectorOpError> {
+        Err(ConnectorOpError::Unsupported(String::from(
+            "list_children is not supported",
+        )))
+    }
 }
 
 /// Typed write-back interface for remote connector masking (`MaskService`).
@@ -516,6 +900,27 @@ impl PluginConnectorAdapter {
         self.backend.resolve_uri_to_key(uri)
     }
 
+    /// Lists direct children of a container node (or top-level roots when `req.parent_key` is `None`).
+    pub fn list_children(
+        &self,
+        req: &ConnectorListRequest,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<ConnectorListPage, ConnectorOpError> {
+        if !self.backend.capabilities().supports_list_children() {
+            return Err(ConnectorOpError::Unsupported(String::from(
+                "connector does not advertise LIST_CHILDREN capability",
+            )));
+        }
+        let page_size = validate_and_normalize_list_request(req)?;
+        let normalized_req = ConnectorListRequest {
+            parent_key: req.parent_key.clone(),
+            prefix_filter: req.prefix_filter.clone(),
+            cursor: req.cursor.clone(),
+            page_size,
+        };
+        self.backend.list_children(&normalized_req, cancel)
+    }
+
     /// Atomically opens `opaque_key` in `READ` mode and captures `get_object_meta` from the same
     /// handle before returning `(meta, sequential_reader)`.
     pub fn open_for_meta_and_read(
@@ -594,6 +999,24 @@ impl DataSource for PluginConnectorAdapter {
         cancel: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
     ) -> Result<(), DataSourceError> {
+        let mut effective_ctx;
+        let ctx_ref = if self.discover_ctx.selected_roots.is_empty() {
+            &self.discover_ctx
+        } else {
+            if !self.backend.capabilities().supports_multi_root() {
+                return Err(ConnectorOpError::Unsupported(String::from(
+                    "connector does not advertise MULTI_ROOT capability for selected_roots",
+                ))
+                .into_data_source_error());
+            }
+            let normalized =
+                validate_and_normalize_selected_roots(&self.discover_ctx.selected_roots)
+                    .map_err(ConnectorOpError::into_data_source_error)?;
+            effective_ctx = self.discover_ctx.clone();
+            effective_ctx.selected_roots = normalized;
+            &effective_ctx
+        };
+
         let mut wrapped_emit = |mut event: DiscoveryEvent| {
             match &mut event {
                 DiscoveryEvent::Error { source_id, .. } if source_id.is_empty() => {
@@ -607,7 +1030,7 @@ impl DataSource for PluginConnectorAdapter {
             emit(event)
         };
         self.backend
-            .discover(&self.discover_ctx, cancel, &mut wrapped_emit)
+            .discover(ctx_ref, cancel, &mut wrapped_emit)
             .map_err(ConnectorOpError::into_data_source_error)
     }
 

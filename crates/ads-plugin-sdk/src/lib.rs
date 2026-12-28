@@ -17,14 +17,22 @@ pub mod host;
 pub mod traits;
 
 pub use ads_plugin::native_abi::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_MINOR_V1_4, ADS_ABI_V1,
-    ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_CURSOR_RESUME,
-    ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, ADS_CONNECTOR_CAP_RANDOM_ACCESS,
-    ADS_CONNECTOR_CAP_RECORD_STREAM, ADS_CONNECTOR_CAP_TEST_CONNECTION,
-    ADS_CONNECTOR_CAP_WRITE_BACK, ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE,
-    ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE,
-    ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
-    ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE, ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_2, ADS_ABI_MINOR_V1_3, ADS_ABI_MINOR_V1_4,
+    ADS_ABI_MINOR_V1_5, ADS_ABI_V1, ADS_CONNECTOR_CAP_BYTE_READ, ADS_CONNECTOR_CAP_CURSOR_RESUME,
+    ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN, ADS_CONNECTOR_CAP_LIST_CHILDREN,
+    ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CAP_RANDOM_ACCESS, ADS_CONNECTOR_CAP_RECORD_STREAM,
+    ADS_CONNECTOR_CAP_TEST_CONNECTION, ADS_CONNECTOR_CAP_WRITE_BACK,
+    ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE,
+    ADS_CONNECTOR_CHILD_KIND_BUCKET, ADS_CONNECTOR_CHILD_KIND_COLLECTION,
+    ADS_CONNECTOR_CHILD_KIND_DATABASE, ADS_CONNECTOR_CHILD_KIND_DIR, ADS_CONNECTOR_CHILD_KIND_FILE,
+    ADS_CONNECTOR_CHILD_KIND_PREFIX, ADS_CONNECTOR_CHILD_KIND_SCHEMA,
+    ADS_CONNECTOR_CHILD_KIND_TABLE, ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE, ADS_CONNECTOR_HAS_CHILDREN_FALSE,
+    ADS_CONNECTOR_HAS_CHILDREN_TRUE, ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN,
+    ADS_CONNECTOR_LIST_CALLBACKS_V1_5_STRUCT_SIZE, ADS_CONNECTOR_LIST_REQ_V1_5_STRUCT_SIZE,
+    ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE, ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE,
     ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE, ADS_ENGINE_MATCH_END_ONLY,
     ADS_ENGINE_OPS_V1_3_STRUCT_SIZE, ADS_ENGINE_PROGRAM_INFO_V1_STRUCT_SIZE,
     ADS_ENGINE_RULE_STATUS_END_ONLY, ADS_ENGINE_RULE_STATUS_REJECTED,
@@ -32,7 +40,8 @@ pub use ads_plugin::native_abi::{
     ADS_PLUGIN_KIND_ANALYZER, ADS_PLUGIN_KIND_CONNECTOR, ADS_PLUGIN_KIND_ENGINE,
     ADS_PLUGIN_KIND_EXPORTER, ADS_PLUGIN_KIND_EXTRACTOR, ADS_PLUGIN_KIND_VALIDATOR,
     ADS_PLUGIN_MIN_V1_STRUCT_SIZE, ADS_RECORD_ROW_V1_4_STRUCT_SIZE, AdsAnalyzerOpsV1,
-    AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4, AdsConnectorObjectMetaV1_4,
+    AdsConnectorCapabilitiesV1_4, AdsConnectorChildEntryV1_5, AdsConnectorDiscoverCtxV1_4,
+    AdsConnectorListCallbacksV1_5, AdsConnectorListReqV1_5, AdsConnectorObjectMetaV1_4,
     AdsConnectorOpenOptsV1_4, AdsConnectorOpsV1, AdsConnectorWriteReqV1_4,
     AdsConnectorWriteResultV1_4, AdsEngineOpsV1, AdsEngineProgramInfoV1, AdsExporterOpsV1,
     AdsExtractorOpsV1, AdsHostApiV1, AdsPluginDescriptorV1, AdsRecordRowV1_4, AdsValidatorOpsV1,
@@ -53,15 +62,17 @@ pub use ffi::connector::{ConnectorCallCancel, ConnectorCancelToken};
 pub use host::{HostAllocator, HostBuffer, HostContext, HostLogger, LogLevel};
 pub use traits::{
     AnalyzerPlugin, AntiBombLimits, ChildStream, ChunkInput, ConnectorCapabilities,
-    ConnectorDiscoverContext, ConnectorObjectMeta, ConnectorOpenMode, ConnectorOpenOptions,
-    ConnectorPlugin, ConnectorRowBatchV2, ConnectorWriteReader, ConnectorWriteRequest,
-    ConnectorWriteResult, DiscoverCallbacks, DiscoveredObject, EngineMatch, EnginePlugin,
-    EngineProgramInfo, EngineRuleStatus, ExportDistinct, ExportDistinctV2, ExportFinding,
-    ExportFindingV2, ExportObject, ExportObjectStatus, ExportObjectV2, ExportSink, ExporterPlugin,
-    ExtractContext, ExtractOutcome, ExtractorCapabilities, ExtractorPlugin, ExtractorSink,
-    ExtractorSource, ExtractorTierScore, LocatorSegment, MutableSlice, NativePlugin, OffsetMap,
-    OffsetRun, OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow, ProbeInfo, ProbeMatch,
-    ReadPlan, RecordField, RecordFieldV2, ResolvedLocatorText, SpanFinding, ValidatorPlugin,
+    ConnectorChildEntry, ConnectorChildKind, ConnectorDiscoverContext, ConnectorHasChildrenHint,
+    ConnectorListPage, ConnectorListRequest, ConnectorObjectMeta, ConnectorOpenMode,
+    ConnectorOpenOptions, ConnectorPlugin, ConnectorRowBatchV2, ConnectorWriteReader,
+    ConnectorWriteRequest, ConnectorWriteResult, DiscoverCallbacks, DiscoveredObject, EngineMatch,
+    EnginePlugin, EngineProgramInfo, EngineRuleStatus, ExportDistinct, ExportDistinctV2,
+    ExportFinding, ExportFindingV2, ExportObject, ExportObjectStatus, ExportObjectV2, ExportSink,
+    ExporterPlugin, ExtractContext, ExtractOutcome, ExtractorCapabilities, ExtractorPlugin,
+    ExtractorSink, ExtractorSource, ExtractorTierScore, LocatorSegment, MutableSlice, NativePlugin,
+    OffsetMap, OffsetRun, OwnedLocatorSegment, OwnedRecordField, OwnedRecordRow, ProbeInfo,
+    ProbeMatch, ReadPlan, RecordField, RecordFieldV2, ResolvedLocatorText, SpanFinding,
+    ValidatorPlugin,
 };
 
 #[doc(hidden)]
@@ -157,6 +168,36 @@ macro_rules! __ads_export_native_plugin_impl {
 #[macro_export]
 macro_rules! export_native_plugin {
     (
+        kind: connector,
+        plugin: $plugin:ty,
+        id: $id:expr,
+        version: $version:expr $(,)?
+    ) => {
+        $crate::export_native_plugin!(
+            entry: ads_plugin_entry_v1,
+            kind: connector,
+            plugin: $plugin,
+            id: $id,
+            version: $version,
+            flags: $crate::ADS_ABI_MINOR_V1_5,
+        );
+    };
+    (
+        kind: Connector,
+        plugin: $plugin:ty,
+        id: $id:expr,
+        version: $version:expr $(,)?
+    ) => {
+        $crate::export_native_plugin!(
+            entry: ads_plugin_entry_v1,
+            kind: connector,
+            plugin: $plugin,
+            id: $id,
+            version: $version,
+            flags: $crate::ADS_ABI_MINOR_V1_5,
+        );
+    };
+    (
         kind: $kind:ident,
         plugin: $plugin:ty,
         id: $id:expr,
@@ -185,6 +226,38 @@ macro_rules! export_native_plugin {
             id: $id,
             version: $version,
             flags: $flags,
+        );
+    };
+    (
+        entry: $entry_fn:ident,
+        kind: connector,
+        plugin: $plugin:ty,
+        id: $id:expr,
+        version: $version:expr $(,)?
+    ) => {
+        $crate::export_native_plugin!(
+            entry: $entry_fn,
+            kind: connector,
+            plugin: $plugin,
+            id: $id,
+            version: $version,
+            flags: $crate::ADS_ABI_MINOR_V1_5,
+        );
+    };
+    (
+        entry: $entry_fn:ident,
+        kind: Connector,
+        plugin: $plugin:ty,
+        id: $id:expr,
+        version: $version:expr $(,)?
+    ) => {
+        $crate::export_native_plugin!(
+            entry: $entry_fn,
+            kind: connector,
+            plugin: $plugin,
+            id: $id,
+            version: $version,
+            flags: $crate::ADS_ABI_MINOR_V1_5,
         );
     };
     (

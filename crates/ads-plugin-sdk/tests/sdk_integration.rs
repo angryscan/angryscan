@@ -569,7 +569,12 @@ fn validates_all_six_exported_plugin_descriptors_v1_1() {
         #[allow(unsafe_code)]
         let status = unsafe { entry(&raw const host_table, &raw mut desc) };
         assert_eq!(status, ADS_OK);
-        assert_eq!(desc.flags, ADS_ABI_MINOR_V1_1);
+        let expected_flags = if kind == PluginKind::Connector {
+            ads_plugin_sdk::ADS_ABI_MINOR_V1_5
+        } else {
+            ADS_ABI_MINOR_V1_1
+        };
+        assert_eq!(desc.flags, expected_flags);
 
         #[allow(unsafe_code)]
         let id = unsafe { cstr_to_str(desc.id_utf8) };
@@ -5213,12 +5218,11 @@ fn connector_v1_4_ffi_trampolines_end_to_end_and_catch_unwind() {
     use ads_plugin::native_abi::{
         ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
         ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE,
-        ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE, ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE,
-        ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE, ADS_ERR_CANCELLED, ADS_ERR_CURSOR_INVALID,
-        ADS_ERR_PRECONDITION_FAILED, ADS_READ_PLAN_FULL, AdsConnectorCapabilitiesV1_4,
-        AdsConnectorDiscoverCtxV1_4, AdsConnectorObjectMetaV1_4, AdsConnectorOpenOptsV1_4,
-        AdsConnectorWriteReqV1_4, AdsConnectorWriteResultV1_4, AdsRecordRowV1_4,
-        validate_connector_ops_for_capabilities, validate_plugin_descriptor_v1_4,
+        ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE, ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE,
+        ADS_ERR_CANCELLED, ADS_ERR_CURSOR_INVALID, ADS_ERR_PRECONDITION_FAILED, ADS_READ_PLAN_FULL,
+        AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4, AdsConnectorObjectMetaV1_4,
+        AdsConnectorOpenOptsV1_4, AdsConnectorWriteReqV1_4, AdsConnectorWriteResultV1_4,
+        AdsRecordRowV1_4, validate_connector_ops_for_capabilities, validate_plugin_descriptor_v1_4,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -5238,7 +5242,10 @@ fn connector_v1_4_ffi_trampolines_end_to_end_and_catch_unwind() {
     else {
         panic!("expected connector ops");
     };
-    assert_eq!(ops.struct_size, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE);
+    assert_eq!(
+        ops.struct_size,
+        ads_plugin_sdk::ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE
+    );
 
     let mut state = ptr::null_mut();
     #[allow(unsafe_code)]
@@ -6256,6 +6263,707 @@ fn extractor_v1_2_decodes_ocr_available_flag_from_extract_context() {
         assert_eq!(st, ADS_OK);
         assert_eq!(chunks, vec![String::from(expected)]);
     }
+
+    #[allow(unsafe_code)]
+    unsafe {
+        desc.shutdown.unwrap()(state);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connector ABI v1.5 Tests (list_children + selected_roots_json)
+// ---------------------------------------------------------------------------
+
+static LAST_V15_PAGE_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct V15ConnectorState {
+    last_selected_roots: std::sync::Mutex<Vec<String>>,
+}
+
+impl NativePlugin for V15ConnectorState {
+    fn init(_host: &HostContext<'_>, _cfg_json: &[u8]) -> SdkResult<Self> {
+        Ok(Self {
+            last_selected_roots: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ConnectorPlugin for V15ConnectorState {
+    type ObjectHandle = ();
+
+    fn discover(&self, _callbacks: &mut DiscoverCallbacks<'_>) -> SdkResult<()> {
+        Ok(())
+    }
+
+    fn open_object(&self, _opaque_key: &str, _mode: ConnectorOpenMode) -> SdkResult<()> {
+        Ok(())
+    }
+
+    fn next_row_batch(&self, _handle: &mut ()) -> SdkResult<Option<Vec<OwnedRecordRow>>> {
+        Ok(None)
+    }
+
+    fn fetch_locator_slice(
+        &self,
+        _uri: &str,
+        _segments_json: &[u8],
+        _out_buf: &mut MutableSlice<'_>,
+    ) -> SdkResult<()> {
+        Err(SdkError::unsupported("not used"))
+    }
+
+    fn capabilities(&self) -> ads_plugin_sdk::ConnectorCapabilities {
+        ads_plugin_sdk::ConnectorCapabilities::default()
+            .with_list_children(true)
+            .with_multi_root(true)
+    }
+
+    fn discover_v2(
+        &self,
+        _host: &HostContext<'_>,
+        ctx: &ads_plugin_sdk::ConnectorDiscoverContext<'_>,
+        callbacks: &mut DiscoverCallbacks<'_>,
+    ) -> SdkResult<()> {
+        (*self.last_selected_roots.lock().unwrap()).clone_from(&ctx.selected_roots);
+        for root in &ctx.selected_roots {
+            callbacks.emit_object(&DiscoveredObject {
+                uri: root,
+                source_id: "src-v15",
+                total_bytes: 10,
+                mtime_ns: None,
+                file_name: None,
+                extension: None,
+                mime_hint: None,
+                opaque_key: root,
+                etag_or_inode: None,
+                content_sha256: None,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        req: &ads_plugin_sdk::ConnectorListRequest<'_>,
+        cancel: &ads_plugin_sdk::ConnectorCallCancel<'_>,
+    ) -> SdkResult<ads_plugin_sdk::ConnectorListPage> {
+        LAST_V15_PAGE_SIZE.store(req.page_size, Ordering::SeqCst);
+        assert!(req.parent_key != Some("panic_now"), "boom list_children");
+        if cancel.is_cancelled() {
+            return Err(SdkError::cancelled("list_children cancelled"));
+        }
+
+        let all = vec![
+            ads_plugin_sdk::ConnectorChildEntry {
+                kind: ads_plugin_sdk::ConnectorChildKind::Dir,
+                has_children_hint: ads_plugin_sdk::ConnectorHasChildrenHint::True,
+                item_count_hint: Some(12),
+                size_bytes: None,
+                opaque_key: String::from("hr/"),
+                display_name: String::from("hr"),
+            },
+            ads_plugin_sdk::ConnectorChildEntry {
+                kind: ads_plugin_sdk::ConnectorChildKind::Dir,
+                has_children_hint: ads_plugin_sdk::ConnectorHasChildrenHint::True,
+                item_count_hint: Some(5),
+                size_bytes: None,
+                opaque_key: String::from("finance/"),
+                display_name: String::from("finance"),
+            },
+            ads_plugin_sdk::ConnectorChildEntry {
+                kind: ads_plugin_sdk::ConnectorChildKind::File,
+                has_children_hint: ads_plugin_sdk::ConnectorHasChildrenHint::False,
+                item_count_hint: None,
+                size_bytes: Some(4096),
+                opaque_key: String::from("readme.txt"),
+                display_name: String::from("readme.txt"),
+            },
+        ];
+
+        let filtered: Vec<_> = all
+            .into_iter()
+            .filter(|e| {
+                req.prefix_filter
+                    .is_none_or(|pfx| e.display_name.starts_with(pfx))
+            })
+            .collect();
+
+        let start = req
+            .cursor
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(0);
+        let limit = req.page_size as usize;
+        let end = (start + limit).min(filtered.len());
+        let entries = if start < filtered.len() {
+            filtered[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+        let truncated = end < filtered.len();
+        let next_cursor = truncated.then(|| end.to_string());
+
+        Ok(ads_plugin_sdk::ConnectorListPage {
+            entries,
+            next_cursor,
+            truncated,
+        })
+    }
+}
+
+ads_plugin_sdk::export_native_plugin!(
+    entry: v15_connector_entry_v1,
+    kind: connector,
+    plugin: V15ConnectorState,
+    id: "test.v15.sdk.connector",
+    version: "1.5.0",
+);
+
+#[test]
+#[allow(
+    unsafe_code,
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::similar_names
+)]
+fn connector_v1_5_list_children_and_selected_roots_end_to_end() {
+    use ads_plugin::native_abi::{
+        ADS_ABI_MINOR_V1_5, ADS_CONNECTOR_CAP_LIST_CHILDREN, ADS_CONNECTOR_CAP_MULTI_ROOT,
+        ADS_CONNECTOR_CHILD_KIND_DIR, ADS_CONNECTOR_CHILD_KIND_FILE,
+        ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE,
+        ADS_CONNECTOR_HAS_CHILDREN_FALSE, ADS_CONNECTOR_HAS_CHILDREN_TRUE,
+        ADS_CONNECTOR_LIST_CALLBACKS_V1_5_STRUCT_SIZE, ADS_CONNECTOR_LIST_REQ_V1_5_STRUCT_SIZE,
+        ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE, ADS_ERR_CANCELLED, AdsConnectorCapabilitiesV1_4,
+        AdsConnectorChildEntryV1_5, AdsConnectorDiscoverCtxV1_4, AdsConnectorListCallbacksV1_5,
+        AdsConnectorListReqV1_5, validate_connector_ops_for_capabilities,
+        validate_plugin_descriptor_v1_5,
+    };
+
+    type CapturedEntry = (u32, u8, Option<u64>, Option<u64>, String, String);
+
+    struct ListCapture {
+        entries: Vec<CapturedEntry>,
+        next_cursor: Option<String>,
+        truncated: bool,
+        stop_after: Option<usize>,
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn on_entry_cb(
+        ctx: *mut c_void,
+        entry: *const AdsConnectorChildEntryV1_5,
+    ) -> u8 {
+        let cap = unsafe { &mut *ctx.cast::<ListCapture>() };
+        let e = unsafe { &*entry };
+        let key = unsafe { slice_to_str(e.opaque_key_utf8, e.opaque_key_len) }.to_owned();
+        let name = unsafe { slice_to_str(e.display_name_utf8, e.display_name_len) }.to_owned();
+        let count = (e.has_item_count_hint != 0).then_some(e.item_count_hint);
+        let size = (e.has_size_bytes != 0).then_some(e.size_bytes);
+        cap.entries
+            .push((e.entry_kind, e.has_children_hint, count, size, key, name));
+        u8::from(cap.stop_after.is_none_or(|n| cap.entries.len() < n))
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn on_page_end_cb(
+        ctx: *mut c_void,
+        next_cursor_utf8: *const c_char,
+        next_cursor_len: usize,
+        truncated: u8,
+    ) {
+        let cap = unsafe { &mut *ctx.cast::<ListCapture>() };
+        cap.next_cursor = if next_cursor_utf8.is_null() || next_cursor_len == 0 {
+            None
+        } else {
+            Some(unsafe { slice_to_str(next_cursor_utf8, next_cursor_len) }.to_owned())
+        };
+        cap.truncated = truncated != 0;
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn cancel_cb(ctx: *mut c_void) -> u8 {
+        let flag = unsafe { &*ctx.cast::<AtomicBool>() };
+        u8::from(flag.load(Ordering::SeqCst))
+    }
+
+    let host = AdsHostApi::for_kind(governor_with_1mib_compute_scratch(), PluginKind::Connector);
+    let host_table = host.v1_table();
+
+    let mut desc = AdsPluginDescriptorV1::pre_populated();
+    #[allow(unsafe_code)]
+    let entry_st = unsafe { v15_connector_entry_v1(&raw const host_table, &raw mut desc) };
+    assert_eq!(entry_st, ADS_OK);
+    assert_eq!(desc.flags, ADS_ABI_MINOR_V1_5);
+
+    #[allow(unsafe_code)]
+    let AdsPluginOpsV1::Connector(ops) =
+        (unsafe { validate_plugin_descriptor_v1_5(&desc, PluginKind::Connector) })
+            .expect("v1.5 descriptor must validate")
+    else {
+        panic!("expected connector ops");
+    };
+    assert_eq!(ops.struct_size, ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE);
+    assert!(ops.list_children.is_some());
+
+    let mut state = ptr::null_mut();
+    #[allow(unsafe_code)]
+    let init_st =
+        unsafe { desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut state) };
+    assert_eq!(init_st, ADS_OK);
+
+    // Capabilities include LIST_CHILDREN and MULTI_ROOT
+    let mut caps = AdsConnectorCapabilitiesV1_4 {
+        struct_size: 0,
+        cap_flags: 0,
+        max_concurrent_opens: 0,
+        reserved: 0,
+        uri_schemes_utf8: ptr::null(),
+        uri_schemes_len: 0,
+    };
+    assert_eq!(
+        unsafe { ops.get_capabilities.unwrap()(state, &raw mut caps) },
+        ADS_OK
+    );
+    assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN, 0);
+    assert_ne!(caps.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT, 0);
+    validate_connector_ops_for_capabilities(&ops, caps.cap_flags).expect("v1.5 caps must validate");
+
+    let list_fn = ops.list_children.unwrap();
+
+    // 1. page_size = 0 normalizes to 200 and returns all 3 entries
+    let mut cap = ListCapture {
+        entries: Vec::new(),
+        next_cursor: None,
+        truncated: false,
+        stop_after: None,
+    };
+    let req = AdsConnectorListReqV1_5 {
+        struct_size: ADS_CONNECTOR_LIST_REQ_V1_5_STRUCT_SIZE,
+        page_size: 0,
+        parent_key_utf8: ptr::null(),
+        parent_key_len: 0,
+        prefix_filter_utf8: ptr::null(),
+        prefix_filter_len: 0,
+        cursor_utf8: ptr::null(),
+        cursor_len: 0,
+        cancel_ctx: ptr::null_mut(),
+        check_cancelled: None,
+    };
+    let cb = AdsConnectorListCallbacksV1_5 {
+        struct_size: ADS_CONNECTOR_LIST_CALLBACKS_V1_5_STRUCT_SIZE,
+        _reserved: 0,
+        ctx: (&raw mut cap).cast::<c_void>(),
+        on_entry: Some(on_entry_cb),
+        on_page_end: Some(on_page_end_cb),
+    };
+    LAST_V15_PAGE_SIZE.store(0, Ordering::SeqCst);
+    assert_eq!(
+        unsafe { list_fn(state, &raw const host_table, &raw const req, &raw const cb) },
+        ADS_OK
+    );
+    assert_eq!(LAST_V15_PAGE_SIZE.load(Ordering::SeqCst), 200);
+    assert_eq!(cap.entries.len(), 3);
+    assert_eq!(cap.entries[0].0, ADS_CONNECTOR_CHILD_KIND_DIR);
+    assert_eq!(cap.entries[0].1, ADS_CONNECTOR_HAS_CHILDREN_TRUE);
+    assert_eq!(cap.entries[0].2, Some(12));
+    assert_eq!(cap.entries[0].4, "hr/");
+    assert_eq!(cap.entries[2].0, ADS_CONNECTOR_CHILD_KIND_FILE);
+    assert_eq!(cap.entries[2].1, ADS_CONNECTOR_HAS_CHILDREN_FALSE);
+    assert_eq!(cap.entries[2].3, Some(4096));
+    assert!(!cap.truncated);
+    assert!(cap.next_cursor.is_none());
+
+    // 2. Pagination: page_size = 2 -> first 2 entries + next_cursor "2" -> second page returns 1
+    let mut cap1 = ListCapture {
+        entries: Vec::new(),
+        next_cursor: None,
+        truncated: false,
+        stop_after: None,
+    };
+    let req1 = AdsConnectorListReqV1_5 {
+        page_size: 2,
+        ..req
+    };
+    let cb1 = AdsConnectorListCallbacksV1_5 {
+        ctx: (&raw mut cap1).cast::<c_void>(),
+        ..cb
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req1,
+                &raw const cb1,
+            )
+        },
+        ADS_OK
+    );
+    assert_eq!(cap1.entries.len(), 2);
+    assert!(cap1.truncated);
+    assert_eq!(cap1.next_cursor.as_deref(), Some("2"));
+
+    let cursor_str = cap1.next_cursor.as_deref().unwrap();
+    let mut cap2 = ListCapture {
+        entries: Vec::new(),
+        next_cursor: None,
+        truncated: false,
+        stop_after: None,
+    };
+    let req2 = AdsConnectorListReqV1_5 {
+        page_size: 2,
+        cursor_utf8: cursor_str.as_ptr().cast::<c_char>(),
+        cursor_len: cursor_str.len(),
+        ..req
+    };
+    let cb2 = AdsConnectorListCallbacksV1_5 {
+        ctx: (&raw mut cap2).cast::<c_void>(),
+        ..cb
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req2,
+                &raw const cb2,
+            )
+        },
+        ADS_OK
+    );
+    assert_eq!(cap2.entries.len(), 1);
+    assert_eq!(cap2.entries[0].4, "readme.txt");
+    assert!(!cap2.truncated);
+
+    // 3. prefix_filter
+    let pfx = "fin";
+    let mut cap_pfx = ListCapture {
+        entries: Vec::new(),
+        next_cursor: None,
+        truncated: false,
+        stop_after: None,
+    };
+    let req_pfx = AdsConnectorListReqV1_5 {
+        prefix_filter_utf8: pfx.as_ptr().cast::<c_char>(),
+        prefix_filter_len: pfx.len(),
+        ..req
+    };
+    let cb_pfx = AdsConnectorListCallbacksV1_5 {
+        ctx: (&raw mut cap_pfx).cast::<c_void>(),
+        ..cb
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req_pfx,
+                &raw const cb_pfx,
+            )
+        },
+        ADS_OK
+    );
+    assert_eq!(cap_pfx.entries.len(), 1);
+    assert_eq!(cap_pfx.entries[0].4, "finance/");
+
+    // 4. Early stop when on_entry returns 0 (even when plugin page has next_cursor, cursor is cleared)
+    let mut cap_early = ListCapture {
+        entries: Vec::new(),
+        next_cursor: None,
+        truncated: false,
+        stop_after: Some(1),
+    };
+    let req_early = AdsConnectorListReqV1_5 {
+        page_size: 2,
+        ..req
+    };
+    let cb_early = AdsConnectorListCallbacksV1_5 {
+        ctx: (&raw mut cap_early).cast::<c_void>(),
+        ..cb
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req_early,
+                &raw const cb_early,
+            )
+        },
+        ADS_OK
+    );
+    assert_eq!(cap_early.entries.len(), 1);
+    assert!(cap_early.truncated);
+    assert!(
+        cap_early.next_cursor.is_none(),
+        "early stop must clear next_cursor so host does not skip un-emitted entries"
+    );
+
+    // 5. Validation errors: page_size = 1001, cursor > 4096, null callbacks, bad struct_size
+    let req_big_page = AdsConnectorListReqV1_5 {
+        page_size: 1001,
+        ..req
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req_big_page,
+                &raw const cb,
+            )
+        },
+        ADS_ERR_INVALID_ARGUMENT
+    );
+
+    let big_cursor = "c".repeat(4097);
+    let req_big_cursor = AdsConnectorListReqV1_5 {
+        cursor_utf8: big_cursor.as_ptr().cast::<c_char>(),
+        cursor_len: big_cursor.len(),
+        ..req
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req_big_cursor,
+                &raw const cb,
+            )
+        },
+        ADS_ERR_INVALID_ARGUMENT
+    );
+
+    let cb_null_entry = AdsConnectorListCallbacksV1_5 {
+        on_entry: None,
+        ..cb
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req,
+                &raw const cb_null_entry,
+            )
+        },
+        ADS_ERR_INVALID_ARGUMENT
+    );
+
+    let req_bad_size = AdsConnectorListReqV1_5 {
+        struct_size: 8,
+        ..req
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req_bad_size,
+                &raw const cb,
+            )
+        },
+        ADS_ERR_INVALID_STRUCT_SIZE
+    );
+
+    // 6. Cancellation -> ADS_ERR_CANCELLED
+    let cancelled = AtomicBool::new(true);
+    let req_cancel = AdsConnectorListReqV1_5 {
+        cancel_ctx: (&raw const cancelled).cast_mut().cast::<c_void>(),
+        check_cancelled: Some(cancel_cb),
+        ..req
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req_cancel,
+                &raw const cb,
+            )
+        },
+        ADS_ERR_CANCELLED
+    );
+
+    // 7. catch_unwind on panic -> ADS_ERR_INTERNAL_PANIC
+    let panic_key = "panic_now";
+    let req_panic = AdsConnectorListReqV1_5 {
+        parent_key_utf8: panic_key.as_ptr().cast::<c_char>(),
+        parent_key_len: panic_key.len(),
+        ..req
+    };
+    assert_eq!(
+        unsafe {
+            list_fn(
+                state,
+                &raw const host_table,
+                &raw const req_panic,
+                &raw const cb,
+            )
+        },
+        ADS_ERR_INTERNAL_PANIC
+    );
+
+    // 8. Default list_children on V14ConnectorState -> ADS_ERR_UNSUPPORTED
+    let mut v14_desc = AdsPluginDescriptorV1::pre_populated();
+    assert_eq!(
+        unsafe { v14_connector_entry_v1(&raw const host_table, &raw mut v14_desc) },
+        ADS_OK
+    );
+    let AdsPluginOpsV1::Connector(v14_ops) =
+        (unsafe { validate_plugin_descriptor_v1_5(&v14_desc, PluginKind::Connector) }).unwrap()
+    else {
+        panic!("expected connector ops");
+    };
+    let mut v14_state = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            v14_desc.init.unwrap()(&raw const host_table, ptr::null(), 0, &raw mut v14_state)
+        },
+        ADS_OK
+    );
+    assert_eq!(
+        unsafe {
+            v14_ops.list_children.unwrap()(
+                v14_state,
+                &raw const host_table,
+                &raw const req,
+                &raw const cb,
+            )
+        },
+        ADS_ERR_UNSUPPORTED
+    );
+    unsafe {
+        v14_desc.shutdown.unwrap()(v14_state);
+    }
+
+    // 9. discover_v2 reading selected_roots_json (v1.4 host vs v1.5 host vs invalid JSON/limits)
+    let mut emitted_roots: Vec<String> = Vec::new();
+    unsafe extern "C" fn capture_root_obj(
+        ctx: *mut c_void,
+        obj: *const AdsDiscoveredObjectV1,
+    ) -> i32 {
+        let out = unsafe { &mut *ctx.cast::<Vec<String>>() };
+        let o = unsafe { &*obj };
+        out.push(unsafe { slice_to_str(o.opaque_key_utf8, o.opaque_key_len) }.to_owned());
+        ADS_OK
+    }
+    let discover_cb = AdsDiscoverCallbacksV1 {
+        struct_size: u32::try_from(size_of::<AdsDiscoverCallbacksV1>()).unwrap(),
+        reserved: 0,
+        ctx: (&raw mut emitted_roots).cast::<c_void>(),
+        on_object: Some(capture_root_obj),
+        on_skipped: None,
+        on_error: None,
+        check_cancelled: None,
+    };
+
+    // 9a. v1.4 host (struct_size == V1_4): ignores tail even if non-null garbage
+    let roots_json = r#"["hr/","finance/2026","dir\"quoted"]"#;
+    let ctx_v14 = AdsConnectorDiscoverCtxV1_4 {
+        struct_size: ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
+        read_plan_kind: ADS_READ_PLAN_FULL,
+        max_file_size_bytes: 0,
+        include_globs_json_utf8: ptr::null(),
+        include_globs_json_len: 0,
+        exclude_globs_json_utf8: ptr::null(),
+        exclude_globs_json_len: 0,
+        selected_roots_json_utf8: roots_json.as_ptr().cast::<c_char>(),
+        selected_roots_json_len: roots_json.len(),
+    };
+    assert_eq!(
+        unsafe {
+            ops.discover_v2.unwrap()(
+                state,
+                &raw const host_table,
+                &raw const ctx_v14,
+                &raw const discover_cb,
+            )
+        },
+        ADS_OK
+    );
+    assert_eq!(emitted_roots, Vec::<String>::new());
+
+    // 9b. v1.5 host (struct_size == V1_5): parses selected_roots_json
+    let ctx_v15 = AdsConnectorDiscoverCtxV1_4 {
+        struct_size: ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE,
+        ..ctx_v14
+    };
+    assert_eq!(
+        unsafe {
+            ops.discover_v2.unwrap()(
+                state,
+                &raw const host_table,
+                &raw const ctx_v15,
+                &raw const discover_cb,
+            )
+        },
+        ADS_OK
+    );
+    assert_eq!(emitted_roots, vec!["hr/", "finance/2026", "dir\"quoted"]);
+
+    // 9c. Invalid JSON -> ADS_ERR_INVALID_ARGUMENT
+    let bad_json = r#"{"not":"an array"}"#;
+    let ctx_bad_json = AdsConnectorDiscoverCtxV1_4 {
+        selected_roots_json_utf8: bad_json.as_ptr().cast::<c_char>(),
+        selected_roots_json_len: bad_json.len(),
+        ..ctx_v15
+    };
+    assert_eq!(
+        unsafe {
+            ops.discover_v2.unwrap()(
+                state,
+                &raw const host_table,
+                &raw const ctx_bad_json,
+                &raw const discover_cb,
+            )
+        },
+        ADS_ERR_INVALID_ARGUMENT
+    );
+
+    // 9d. > 256 roots -> ADS_ERR_INVALID_ARGUMENT
+    let too_many_roots = format!(
+        "[{}]",
+        (0..257)
+            .map(|i| format!("\"r{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let ctx_too_many = AdsConnectorDiscoverCtxV1_4 {
+        selected_roots_json_utf8: too_many_roots.as_ptr().cast::<c_char>(),
+        selected_roots_json_len: too_many_roots.len(),
+        ..ctx_v15
+    };
+    assert_eq!(
+        unsafe {
+            ops.discover_v2.unwrap()(
+                state,
+                &raw const host_table,
+                &raw const ctx_too_many,
+                &raw const discover_cb,
+            )
+        },
+        ADS_ERR_INVALID_ARGUMENT
+    );
+
+    // 9e. > 64 KiB JSON -> ADS_ERR_INVALID_ARGUMENT
+    let huge_json = format!("[\"{}\"]", "a".repeat(65 * 1024));
+    let ctx_huge = AdsConnectorDiscoverCtxV1_4 {
+        selected_roots_json_utf8: huge_json.as_ptr().cast::<c_char>(),
+        selected_roots_json_len: huge_json.len(),
+        ..ctx_v15
+    };
+    assert_eq!(
+        unsafe {
+            ops.discover_v2.unwrap()(
+                state,
+                &raw const host_table,
+                &raw const ctx_huge,
+                &raw const discover_cb,
+            )
+        },
+        ADS_ERR_INVALID_ARGUMENT
+    );
 
     #[allow(unsafe_code)]
     unsafe {

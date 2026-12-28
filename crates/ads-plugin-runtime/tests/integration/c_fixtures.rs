@@ -19,6 +19,7 @@ struct CompiledFixtures {
     connector_v1_4_missing_req_so: PathBuf,
     connector_v1_4_bad_caps_so: PathBuf,
     connector_v1_4_full_so: PathBuf,
+    connector_v1_5_full_so: PathBuf,
 }
 
 static FIXTURES: OnceLock<CompiledFixtures> = OnceLock::new();
@@ -178,6 +179,8 @@ fn fixtures() -> &'static CompiledFixtures {
         );
         let connector_v1_4_full_so =
             compile_c_cdylib(&dir, "test_connector_v1_4_full", CONNECTOR_V1_4_FULL_C);
+        let connector_v1_5_full_so =
+            compile_c_cdylib(&dir, "test_connector_v1_5_full", CONNECTOR_V1_5_FULL_C);
         CompiledFixtures {
             extractor_so,
             exporter_so,
@@ -191,6 +194,7 @@ fn fixtures() -> &'static CompiledFixtures {
             connector_v1_4_missing_req_so,
             connector_v1_4_bad_caps_so,
             connector_v1_4_full_so,
+            connector_v1_5_full_so,
         }
     })
 }
@@ -233,6 +237,10 @@ pub fn connector_v1_4_bad_caps_cdylib_path() -> &'static Path {
 
 pub fn connector_v1_4_full_cdylib_path() -> &'static Path {
     &fixtures().connector_v1_4_full_so
+}
+
+pub fn connector_v1_5_full_cdylib_path() -> &'static Path {
+    &fixtures().connector_v1_5_full_so
 }
 
 pub fn engine_v1_3_null_info_cdylib_path() -> &'static Path {
@@ -2534,6 +2542,229 @@ ads_status_t ads_plugin_entry_v1(const ads_host_api_v1_t* host, ads_plugin_descr
     out_desc->init = conn_init;
     out_desc->shutdown = conn_shutdown;
     out_desc->ops = &CONN_FULL_OPS;
+    return ADS_OK;
+}
+"#;
+
+const CONNECTOR_V1_5_FULL_C: &str = r#"
+#include "ads_plugin.h"
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    int disable_multi_root;
+} conn15_state_t;
+
+static ads_status_t conn15_init(
+    const ads_host_api_v1_t* host,
+    const uint8_t* cfg_json,
+    size_t cfg_len,
+    void** out_state
+) {
+    (void)host;
+    conn15_state_t* st = (conn15_state_t*)calloc(1, sizeof(conn15_state_t));
+    if (!st) return ADS_ERR_RESOURCE_LIMIT;
+    if (cfg_json && cfg_len > 0) {
+        const char* needle = "no_multi_root";
+        size_t nlen = strlen(needle);
+        for (size_t i = 0; i + nlen <= cfg_len; ++i) {
+            if (memcmp(cfg_json + i, needle, nlen) == 0) {
+                st->disable_multi_root = 1;
+                break;
+            }
+        }
+    }
+    *out_state = st;
+    return ADS_OK;
+}
+
+static void conn15_shutdown(void* state) {
+    free(state);
+}
+
+static ads_status_t conn15_get_caps(void* state, ads_connector_capabilities_v1_4_t* out_caps) {
+    conn15_state_t* st = (conn15_state_t*)state;
+    out_caps->struct_size = ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE;
+    out_caps->cap_flags = ADS_CONNECTOR_CAP_BYTE_READ | ADS_CONNECTOR_CAP_LIST_CHILDREN;
+    if (!st->disable_multi_root) {
+        out_caps->cap_flags |= ADS_CONNECTOR_CAP_MULTI_ROOT;
+    }
+    out_caps->max_concurrent_opens = 4;
+    out_caps->reserved = 0;
+    out_caps->uri_schemes_utf8 = "mock15";
+    out_caps->uri_schemes_len = 6;
+    return ADS_OK;
+}
+
+static ads_status_t conn15_discover_v2(
+    void* state,
+    const ads_host_api_v1_t* host,
+    const ads_connector_discover_ctx_v1_4_t* ctx,
+    const ads_discover_callbacks_v1_t* cb
+) {
+    (void)state;
+    (void)host;
+    if (!ctx || !cb || !cb->on_object) return ADS_ERR_INVALID_ARGUMENT;
+    /* Emit the received selected_roots_json as the opaque_key so tests can assert exact normalization */
+    const char* key = "FULL_SCAN";
+    size_t key_len = 9;
+    if (ctx->struct_size >= ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE &&
+        ctx->selected_roots_json_utf8 && ctx->selected_roots_json_len > 0) {
+        key = ctx->selected_roots_json_utf8;
+        key_len = ctx->selected_roots_json_len;
+    }
+    ads_discovered_object_v1_t obj;
+    memset(&obj, 0, sizeof(obj));
+    obj.struct_size = (uint32_t)sizeof(obj);
+    obj.uri_utf8 = "mock15://root";
+    obj.uri_len = 13;
+    obj.source_id_utf8 = "src15";
+    obj.source_id_len = 5;
+    obj.opaque_key_utf8 = key;
+    obj.opaque_key_len = key_len;
+    return cb->on_object(cb->ctx, &obj);
+}
+
+static ads_status_t conn15_open_v2(
+    void* state,
+    const ads_host_api_v1_t* host,
+    const char* key,
+    size_t key_len,
+    const ads_connector_open_opts_v1_4_t* opts,
+    void** out_handle
+) {
+    (void)state; (void)host; (void)key; (void)key_len; (void)opts;
+    *out_handle = (void*)0x1;
+    return ADS_OK;
+}
+
+static void conn15_close(void* state, void* handle) {
+    (void)state; (void)handle;
+}
+
+static ads_status_t conn15_get_meta(
+    void* state,
+    void* handle,
+    ads_connector_object_meta_v1_4_t* out_meta
+) {
+    (void)state; (void)handle;
+    memset(out_meta, 0, sizeof(*out_meta));
+    out_meta->struct_size = ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE;
+    return ADS_OK;
+}
+
+static ads_status_t conn15_read_bytes(
+    void* state,
+    void* handle,
+    uint8_t* out_buf,
+    size_t max_bytes,
+    size_t* out_read
+) {
+    (void)state; (void)handle; (void)out_buf; (void)max_bytes;
+    *out_read = 0;
+    return ADS_OK;
+}
+
+static ads_status_t conn15_resolve_uri(
+    void* state,
+    const char* uri,
+    size_t uri_len,
+    ads_mutable_slice_v1_t* out_key
+) {
+    (void)state; (void)uri; (void)uri_len; (void)out_key;
+    return ADS_ERR_UNSUPPORTED;
+}
+
+static ads_status_t conn15_list_children(
+    void* state,
+    const ads_host_api_v1_t* host,
+    const ads_connector_list_req_v1_5_t* req,
+    const ads_connector_list_callbacks_v1_5_t* cb
+) {
+    (void)state;
+    (void)host;
+    if (!req || !cb || !cb->on_entry || !cb->on_page_end) {
+        return ADS_ERR_INVALID_ARGUMENT;
+    }
+    if (req->check_cancelled && req->check_cancelled(req->cancel_ctx)) {
+        return ADS_ERR_CANCELLED;
+    }
+
+    /* Emit 3 entries unless cursor == "page2" */
+    if (req->cursor_utf8 && req->cursor_len == 5 && memcmp(req->cursor_utf8, "page2", 5) == 0) {
+        ads_connector_child_entry_v1_5_t e;
+        memset(&e, 0, sizeof(e));
+        e.struct_size = ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE;
+        e.entry_kind = ADS_CONNECTOR_CHILD_KIND_FILE;
+        e.has_children_hint = ADS_CONNECTOR_HAS_CHILDREN_FALSE;
+        e.has_size_bytes = 1;
+        e.size_bytes = 1234;
+        e.opaque_key_utf8 = "notes.txt";
+        e.opaque_key_len = 9;
+        e.display_name_utf8 = "notes.txt";
+        e.display_name_len = 9;
+        cb->on_entry(cb->ctx, &e);
+        cb->on_page_end(cb->ctx, NULL, 0, 0);
+        return ADS_OK;
+    }
+
+    const char* keys[2] = { "hr/", "finance/" };
+    const char* names[2] = { "hr", "finance" };
+    for (int i = 0; i < 2; ++i) {
+        if (req->check_cancelled && req->check_cancelled(req->cancel_ctx)) {
+            return ADS_ERR_CANCELLED;
+        }
+        ads_connector_child_entry_v1_5_t e;
+        memset(&e, 0, sizeof(e));
+        e.struct_size = ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE;
+        e.entry_kind = ADS_CONNECTOR_CHILD_KIND_DIR;
+        e.has_children_hint = ADS_CONNECTOR_HAS_CHILDREN_TRUE;
+        e.has_item_count_hint = 1;
+        e.item_count_hint = (uint64_t)(10 + i);
+        e.opaque_key_utf8 = keys[i];
+        e.opaque_key_len = strlen(keys[i]);
+        e.display_name_utf8 = names[i];
+        e.display_name_len = strlen(names[i]);
+        if (cb->on_entry(cb->ctx, &e) == 0) {
+            cb->on_page_end(cb->ctx, "page2", 5, 1);
+            return ADS_OK;
+        }
+    }
+    cb->on_page_end(cb->ctx, "page2", 5, 1);
+    return ADS_OK;
+}
+
+static const ads_connector_ops_v1_t CONN15_FULL_OPS = {
+    .struct_size = ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE,
+    .discover = NULL,
+    .open_object = NULL,
+    .next_row_batch = NULL,
+    .close_object = conn15_close,
+    .fetch_locator_slice = NULL,
+    .get_capabilities = conn15_get_caps,
+    .test_connection = NULL,
+    .discover_v2 = conn15_discover_v2,
+    .open_object_v2 = conn15_open_v2,
+    .get_object_meta = conn15_get_meta,
+    .read_bytes = conn15_read_bytes,
+    .read_bytes_at = NULL,
+    .next_row_batch_v2 = NULL,
+    .write_object = NULL,
+    .resolve_uri_to_key = conn15_resolve_uri,
+    .list_children = conn15_list_children,
+};
+
+ads_status_t ads_plugin_entry_v1(const ads_host_api_v1_t* host, ads_plugin_descriptor_v1_t* out_desc) {
+    (void)host;
+    out_desc->abi_version = ADS_ABI_V1;
+    out_desc->struct_size = ADS_PLUGIN_MIN_V1_STRUCT_SIZE;
+    out_desc->kind = ADS_PLUGIN_KIND_CONNECTOR;
+    out_desc->flags = ADS_ABI_MINOR_V1_5;
+    out_desc->id_utf8 = "test.connector.v15";
+    out_desc->version_utf8 = "1.5.0";
+    out_desc->init = conn15_init;
+    out_desc->shutdown = conn15_shutdown;
+    out_desc->ops = &CONN15_FULL_OPS;
     return ADS_OK;
 }
 "#;

@@ -50,11 +50,15 @@ pub use analyzer::{
     MIN_CONCURRENT_INFERENCES, MIN_EXTERNAL_LLR, PluginAnalyzerAdapter, PluginAnalyzerBackend,
     PluginAnalyzerConfig, parse_max_concurrent_inferences_from_json,
 };
+pub(crate) use connector::validate_and_normalize_selected_roots_with_json;
 pub use connector::{
-    ConnectorCapabilities, ConnectorDiscoverContext, ConnectorObjectMeta, ConnectorOpError,
-    ConnectorOpenMode, ConnectorOpenOptions, ConnectorRecordBatch, ConnectorRuntimeBackend,
-    ConnectorRuntimeHandle, ConnectorWriteRequest, ConnectorWriteResult, PluginConnectorAdapter,
-    RemoteObjectWriteBackend,
+    ConnectorCapabilities, ConnectorChildEntry, ConnectorChildKind, ConnectorDiscoverContext,
+    ConnectorHasChildrenHint, ConnectorListPage, ConnectorListRequest, ConnectorObjectMeta,
+    ConnectorOpError, ConnectorOpenMode, ConnectorOpenOptions, ConnectorRecordBatch,
+    ConnectorRuntimeBackend, ConnectorRuntimeHandle, ConnectorWriteRequest, ConnectorWriteResult,
+    DEFAULT_LIST_PAGE_SIZE, MAX_LIST_CURSOR_BYTES, MAX_LIST_PAGE_SIZE, MAX_SELECTED_ROOTS,
+    MAX_SELECTED_ROOTS_JSON_BYTES, PluginConnectorAdapter, RemoteObjectWriteBackend,
+    validate_and_normalize_list_request, validate_and_normalize_selected_roots,
 };
 pub use engine::PluginEngineAdapter;
 pub use exporter::PluginExporterAdapter;
