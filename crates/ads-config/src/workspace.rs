@@ -146,6 +146,17 @@ impl WorkspaceStore {
         Ok(profiles)
     }
 
+    /// Deletes `profiles/<id>.toml`, returning `Ok(true)` if removed or `Ok(false)` if absent.
+    pub fn delete_profile(&self, id: &str) -> Result<bool, ConfigError> {
+        validate_safe_id(id)?;
+        let path = self.paths.profiles_dir().join(format!("{id}.toml"));
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(ConfigError::io(&path, err)),
+        }
+    }
+
     /// Loads a [`JobConfig`] by safe `<id>` (`<workspace>/jobs/<id>.toml`) or explicit file path.
     pub fn load_job(&self, id_or_path: &str) -> Result<JobConfig, ConfigError> {
         let path = resolve_id_or_path(&self.paths.jobs_dir(), id_or_path)?;
@@ -172,6 +183,17 @@ impl WorkspaceStore {
         }
         jobs.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(jobs)
+    }
+
+    /// Deletes `jobs/<id>.toml`, returning `Ok(true)` if removed or `Ok(false)` if absent.
+    pub fn delete_job(&self, id: &str) -> Result<bool, ConfigError> {
+        validate_safe_id(id)?;
+        let path = self.paths.jobs_dir().join(format!("{id}.toml"));
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(ConfigError::io(&path, err)),
+        }
     }
 
     /// Loads a [`ConnectionConfig`] by safe `<id>` (`<workspace>/connections/<id>.toml`) or explicit file path.

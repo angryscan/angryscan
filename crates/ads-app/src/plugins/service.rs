@@ -340,6 +340,84 @@ impl<'a> PluginService<'a> {
         Ok(removed)
     }
 
+    /// Uninstalls a plugin module from `plugins/modules/<id>`, cleans its entries from
+    /// `plugins/state.toml`, and optionally deletes `plugins/config/<id>.toml` when
+    /// `purge_config == true`.
+    ///
+    /// Returns `Ok(true)` if `plugins/modules/<id>` existed and was removed, or `Ok(false)`
+    /// when the module directory was already absent (still cleaning any stale state/config).
+    /// Refuses symlinked module or config paths.
+    pub fn uninstall(&self, id: &str, purge_config: bool) -> Result<bool, AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        let module_exists = match fs::symlink_metadata(&module_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::InvalidInput(format!(
+                        "refusing to uninstall symlinked plugin module '{id}'"
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(AppError::InvalidInput(format!(
+                        "plugin module path '{id}' is not a directory"
+                    )));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(AppError::Io(err)),
+        };
+
+        let config_path = if purge_config {
+            let path = self.store.paths().plugin_config_path(id)?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(AppError::InvalidInput(format!(
+                            "refusing to remove symlinked plugin config for '{id}'"
+                        )));
+                    }
+                    Some(path)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(AppError::Io(err)),
+            }
+        } else {
+            None
+        };
+
+        // Clean plugins/state.toml before removing files so an interrupted uninstall never
+        // leaves an enabled/overridden dangling reference.
+        let mut state = self.store.load_plugin_state()?;
+        let enabled_before = state.enabled.len();
+        state.enabled.retain(|existing| existing != id);
+        let disabled_before = state.disabled_extractors.len();
+        state.disabled_extractors.retain(|existing| existing != id);
+        let removed_iso = state.isolation_overrides.remove(id).is_some();
+        let removed_tier = state.extractor_tier_overrides.remove(id).is_some();
+        if state.enabled.len() < enabled_before
+            || state.disabled_extractors.len() < disabled_before
+            || removed_iso
+            || removed_tier
+        {
+            self.store.save_plugin_state(&state)?;
+        }
+
+        if module_exists {
+            fs::remove_dir_all(&module_dir)?;
+        }
+
+        if let Some(path) = config_path {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(AppError::Io(err)),
+            }
+        }
+
+        Ok(module_exists)
+    }
+
     /// Updates `isolation_overrides` for an installed plugin in `plugins/state.toml`,
     /// rejecting attempts to downgrade an `Untrusted` native module to `in-process`.
     pub fn set_isolation_override(
@@ -1445,5 +1523,147 @@ category = "file_object"
         assert_eq!(spec.description.as_deref(), Some("S3 connector"));
         assert_eq!(spec.current_config, json!({}));
         assert_eq!(spec.plaintext_secret_fields, Vec::<String>::new());
+    }
+
+    #[test]
+    fn uninstall_removes_module_cleans_state_and_respects_purge_config() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+
+        let manifest = br#"
+id = "ads-extractor-removable"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["extract:demo"]
+description = "Removable extractor"
+
+[extractor]
+format_name = "demo"
+is_container = false
+supports_fast_scan = true
+requires_random_access = false
+"#;
+        install_test_plugin(
+            &store,
+            &sk,
+            "ads-extractor-removable",
+            "extractor",
+            manifest,
+            b"{}",
+            b"plugin-name = Removable\n",
+        );
+
+        let mut state = store.load_plugin_state().expect("load state");
+        state.enabled.push(String::from("ads-extractor-removable"));
+        state.enabled.push(String::from("other-plugin"));
+        state.isolation_overrides.insert(
+            String::from("ads-extractor-removable"),
+            IsolationOverride::OutOfProcess,
+        );
+        state
+            .disabled_extractors
+            .push(String::from("ads-extractor-removable"));
+        state.extractor_tier_overrides.insert(
+            String::from("ads-extractor-removable"),
+            ads_config::ExtractorTierSetting::PluginNative,
+        );
+        store.save_plugin_state(&state).expect("save state");
+        store
+            .save_plugin_config_raw("ads-extractor-removable", "threads = 2\n")
+            .expect("save config");
+
+        let service = PluginService::new(&store);
+        // Uninstall without purging config removes module and cleans state.toml, keeps config.
+        assert!(
+            service
+                .uninstall("ads-extractor-removable", false)
+                .expect("uninstall keep config")
+        );
+        assert!(
+            !store
+                .paths()
+                .plugins_modules_dir()
+                .join("ads-extractor-removable")
+                .exists()
+        );
+        let state_after = store.load_plugin_state().expect("state after uninstall");
+        assert_eq!(state_after.enabled, vec![String::from("other-plugin")]);
+        assert!(
+            !state_after
+                .isolation_overrides
+                .contains_key("ads-extractor-removable")
+        );
+        assert_eq!(state_after.disabled_extractors, Vec::<String>::new());
+        assert!(
+            !state_after
+                .extractor_tier_overrides
+                .contains_key("ads-extractor-removable")
+        );
+        assert!(
+            store
+                .load_plugin_config_raw("ads-extractor-removable")
+                .expect("load kept config")
+                .is_some()
+        );
+
+        // Second uninstall with purge_config == true returns Ok(false) (module already absent)
+        // and deletes the leftover config file.
+        assert!(
+            !service
+                .uninstall("ads-extractor-removable", true)
+                .expect("idempotent uninstall purge config")
+        );
+        assert!(
+            store
+                .load_plugin_config_raw("ads-extractor-removable")
+                .expect("load purged config")
+                .is_none()
+        );
+
+        // Invalid plugin ID rejected.
+        assert!(matches!(
+            service.uninstall("../escape", true),
+            Err(AppError::Config(ConfigError::InvalidId { .. }))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_refuses_symlinked_module_dir_or_config_file() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+        let outside_dir = tmp.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        fs::write(outside_dir.join("keep.txt"), b"important").expect("write outside file");
+
+        let link_module = store.paths().plugins_modules_dir().join("evil-mod");
+        symlink(&outside_dir, &link_module).expect("symlink module dir");
+
+        let service = PluginService::new(&store);
+        let err = service
+            .uninstall("evil-mod", false)
+            .expect_err("must reject symlinked module dir");
+        assert!(matches!(err, AppError::InvalidInput(_)));
+        assert!(outside_dir.join("keep.txt").is_file());
+
+        let outside_cfg = tmp.path().join("outside.toml");
+        fs::write(&outside_cfg, b"key = 1\n").expect("write outside cfg");
+        let cfg_dir = store.paths().plugins_module_config_dir();
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        symlink(&outside_cfg, cfg_dir.join("evil-cfg.toml")).expect("symlink cfg");
+
+        let err2 = service
+            .uninstall("evil-cfg", true)
+            .expect_err("must reject symlinked config file");
+        assert!(matches!(err2, AppError::InvalidInput(_)));
+        assert!(outside_cfg.is_file());
     }
 }

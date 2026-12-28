@@ -1974,3 +1974,63 @@ fn mask_stage_dir_lives_under_data_dir_and_cleanup_respects_lock_and_grace_windo
         "unlocked run-* must be removed on subsequent cleanup"
     );
 }
+
+#[test]
+fn delete_profile_and_delete_job_remove_existing_ignore_missing_and_reject_invalid_ids() {
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let profile = ScanProfileConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("audit-profile"),
+        ..Default::default()
+    };
+    store.save_profile(&profile).expect("save profile");
+    assert_eq!(store.list_profiles().expect("list profiles").len(), 1);
+    assert!(
+        store
+            .delete_profile("audit-profile")
+            .expect("delete existing profile")
+    );
+    assert!(
+        !store
+            .delete_profile("audit-profile")
+            .expect("delete absent profile returns false")
+    );
+    assert_eq!(
+        store.list_profiles().expect("list profiles empty"),
+        Vec::<ScanProfileConfig>::new()
+    );
+    assert!(matches!(
+        store.delete_profile("../escape"),
+        Err(ConfigError::InvalidId { .. })
+    ));
+
+    let job = JobConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("nightly-job"),
+        targets: vec![PathBuf::from("/tmp/data")],
+        ..Default::default()
+    };
+    store.save_job(&job).expect("save job");
+    assert_eq!(store.list_jobs().expect("list jobs").len(), 1);
+    assert!(
+        store
+            .delete_job("nightly-job")
+            .expect("delete existing job")
+    );
+    assert!(
+        !store
+            .delete_job("nightly-job")
+            .expect("delete absent job returns false")
+    );
+    assert_eq!(
+        store.list_jobs().expect("list jobs empty"),
+        Vec::<JobConfig>::new()
+    );
+    assert!(matches!(
+        store.delete_job("../escape"),
+        Err(ConfigError::InvalidId { .. })
+    ));
+}
