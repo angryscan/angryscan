@@ -782,6 +782,7 @@ fn source_checkpoint_persists_in_wal_and_restores_across_resume() {
         occurrence_count: 3,
         detector_ids: vec![DetectorId(0)],
         max_severity: Some(Severity::High),
+        ..SourceCheckpoint::default()
     };
     let cp2 = SourceCheckpoint {
         object_id: 11,
@@ -832,6 +833,7 @@ fn source_checkpoint_persists_in_wal_and_restores_across_resume() {
             occurrence_count: 3,
             detector_ids,
             max_severity: Some(Severity::High),
+            has_unverified_findings: false,
             occ_refs: _,
         } if source_uri == "s3://bucket/a"
             && cursor == "cursor-2"
@@ -1053,6 +1055,7 @@ fn record_and_verify_checkpoints(
                 total_bytes: 10_000_000,
                 findings_count: 4,
                 epoch: 0,
+                ..GiantFileCheckpoint::default()
             })
             .expect("record giant checkpoint");
     }
@@ -1534,6 +1537,7 @@ fn source_checkpoint_records_occ_refs_and_cleans_up_on_commit_and_discard_includ
         occurrence_count: 1,
         detector_ids: vec![DetectorId(0)],
         max_severity: Some(Severity::High),
+        ..SourceCheckpoint::default()
     };
     let cp20 = SourceCheckpoint {
         object_id: 20,
@@ -1545,6 +1549,7 @@ fn source_checkpoint_records_occ_refs_and_cleans_up_on_commit_and_discard_includ
         occurrence_count: 1,
         detector_ids: vec![DetectorId(0)],
         max_severity: Some(Severity::High),
+        ..SourceCheckpoint::default()
     };
     store.record_source_checkpoint(&cp10).expect("cp10");
     store.record_source_checkpoint(&cp20).expect("cp20");
@@ -1643,6 +1648,7 @@ fn source_checkpoint_crash_recovers_runs_under_discard_gen_and_recounts_distinct
             occurrence_count: 2,
             detector_ids: vec![DetectorId(0)],
             max_severity: Some(Severity::High),
+            ..SourceCheckpoint::default()
         })
         .expect("cp5");
     store
@@ -1656,6 +1662,7 @@ fn source_checkpoint_crash_recovers_runs_under_discard_gen_and_recounts_distinct
             occurrence_count: 1,
             detector_ids: vec![DetectorId(0)],
             max_severity: Some(Severity::High),
+            ..SourceCheckpoint::default()
         })
         .expect("cp6");
 
@@ -1797,6 +1804,7 @@ fn resumed_object_exact_distinct_recount_spills_with_small_threshold_and_cleans_
                 occurrence_count: 180,
                 detector_ids: vec![DetectorId(0)],
                 max_severity: Some(Severity::High),
+                ..SourceCheckpoint::default()
             })
             .expect("record source checkpoint");
         store

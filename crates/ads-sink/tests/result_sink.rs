@@ -876,6 +876,7 @@ fn canonical_dtos_and_default_result_sink_methods_work() {
         total_bytes: 2 * GIB,
         findings_count: 17,
         epoch: 1,
+        has_unverified_findings: false,
     };
 
     let mut resume = ResumeState {
@@ -1433,8 +1434,8 @@ impl serde::Serializer for TestSer {
     type SerializeStruct = TestMapSer;
     type SerializeStructVariant = TestStructVariantSer;
 
-    fn serialize_bool(self, _v: bool) -> Result<TestDeVal, Self::Error> {
-        Err(serde::ser::Error::custom("unused"))
+    fn serialize_bool(self, v: bool) -> Result<TestDeVal, Self::Error> {
+        Ok(TestDeVal::Bool(v))
     }
     fn serialize_i8(self, _v: i8) -> Result<TestDeVal, Self::Error> {
         Err(serde::ser::Error::custom("unused"))
@@ -1761,6 +1762,7 @@ fn interrupted_trigger_source_checkpoint_and_resume_state_serde_contracts() {
         occurrence_count: 14,
         detector_ids: vec![DetectorId(1), DetectorId(3)],
         max_severity: Some(Severity::High),
+        has_unverified_findings: true,
     };
     let cp_val = cp.serialize(TestSer).expect("serialize SourceCheckpoint");
     let cp_back = SourceCheckpoint::deserialize(cp_val).expect("deserialize SourceCheckpoint");
@@ -1790,6 +1792,7 @@ fn interrupted_trigger_source_checkpoint_and_resume_state_serde_contracts() {
             occurrence_count: 0,
             detector_ids: Vec::new(),
             max_severity: None,
+            has_unverified_findings: false,
         }
     );
 

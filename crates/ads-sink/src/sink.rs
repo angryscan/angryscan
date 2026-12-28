@@ -37,6 +37,9 @@ pub struct GiantFileCheckpoint {
     /// Store epoch in which this checkpoint was written.
     #[serde(default)]
     pub epoch: u32,
+    /// Whether any finding emitted up to `watermark_byte` had `UNVERIFIED_PLUGIN_ERROR`.
+    #[serde(default)]
+    pub has_unverified_findings: bool,
 }
 
 /// Origin trigger that initiated a scan run.
@@ -85,6 +88,9 @@ pub struct SourceCheckpoint {
     /// Highest finding severity observed up to `cursor`.
     #[serde(default)]
     pub max_severity: Option<Severity>,
+    /// Whether any finding emitted up to `cursor` had `UNVERIFIED_PLUGIN_ERROR`.
+    #[serde(default)]
+    pub has_unverified_findings: bool,
 }
 
 /// Lifecycle state transitions persisted or emitted across a scan run.

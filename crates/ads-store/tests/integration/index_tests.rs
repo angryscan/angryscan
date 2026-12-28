@@ -2152,6 +2152,7 @@ fn lazy_readonly_paused_giant_file_reads_occ_refs_and_findings() {
             total_bytes: 4 * 1024 * 1024,
             findings_count: 2,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         })
         .expect("giant checkpoint");
     store

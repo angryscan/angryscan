@@ -167,6 +167,7 @@ fn build_source_checkpoint(
         occurrence_count: accum.occurrence_count,
         detector_ids: accum.detector_ids.iter().copied().collect(),
         max_severity: accum.max_severity,
+        has_unverified_findings: accum.has_unverified_findings,
     }
 }
 
@@ -250,6 +251,7 @@ pub(super) fn process_record_stream_object(
         accum.occurrence_count = cp.occurrence_count;
         accum.detector_ids = cp.detector_ids.into_iter().collect();
         accum.max_severity = cp.max_severity;
+        accum.has_unverified_findings = cp.has_unverified_findings;
         row_count = cp.row_count;
         last_cursor = Some(cp.cursor);
         if let Some(handle) = &active_handle {

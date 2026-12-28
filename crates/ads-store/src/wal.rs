@@ -116,6 +116,9 @@ pub enum WalRecord {
         /// Highest finding severity observed up to `cursor`.
         #[serde(default)]
         max_severity: Option<Severity>,
+        /// Whether any finding emitted up to `cursor` had `UNVERIFIED_PLUGIN_ERROR`.
+        #[serde(default)]
+        has_unverified_findings: bool,
         /// Cumulative `occ` frame references accumulated up to `cursor`.
         #[serde(default)]
         occ_refs: Vec<OccFrameRef>,
@@ -202,6 +205,8 @@ pub enum WalRecordRef<'a> {
         detector_ids: &'a [DetectorId],
         /// Highest finding severity observed up to `cursor`.
         max_severity: Option<Severity>,
+        /// Whether any finding emitted up to `cursor` had `UNVERIFIED_PLUGIN_ERROR`.
+        has_unverified_findings: bool,
         /// Cumulative `occ` frame references accumulated up to `cursor`.
         occ_refs: &'a [OccFrameRef],
     },
@@ -265,6 +270,7 @@ impl<'a> From<&'a WalRecord> for WalRecordRef<'a> {
                 occurrence_count,
                 detector_ids,
                 max_severity,
+                has_unverified_findings,
                 occ_refs,
             } => Self::SourceCheckpoint {
                 object_id: *object_id,
@@ -276,6 +282,7 @@ impl<'a> From<&'a WalRecord> for WalRecordRef<'a> {
                 occurrence_count: *occurrence_count,
                 detector_ids: detector_ids.as_slice(),
                 max_severity: *max_severity,
+                has_unverified_findings: *has_unverified_findings,
                 occ_refs: occ_refs.as_slice(),
             },
             WalRecord::EngineMetrics {
@@ -1190,6 +1197,22 @@ mod tests {
                 cursor: String,
             },
         }
+        #[derive(Serialize)]
+        struct LegacyGiantFileCheckpoint {
+            object_id: u64,
+            source_uri: String,
+            watermark_byte: u64,
+            total_bytes: u64,
+            findings_count: u64,
+            epoch: u32,
+        }
+        #[derive(Serialize)]
+        enum LegacyGiantWalRecord {
+            GiantFileCheckpoint {
+                checkpoint: LegacyGiantFileCheckpoint,
+                occ_refs: Vec<OccFrameRef>,
+            },
+        }
 
         let legacy = LegacyWalRecord::SourceCheckpoint {
             object_id: 42,
@@ -1213,6 +1236,41 @@ mod tests {
                 occurrence_count: 0,
                 detector_ids: Vec::new(),
                 max_severity: None,
+                has_unverified_findings: false,
+                occ_refs: Vec::new(),
+            }
+        );
+
+        // Legacy GiantFileCheckpoint without `has_unverified_findings` also defaults to `false`.
+        let legacy_giant = LegacyGiantWalRecord::GiantFileCheckpoint {
+            checkpoint: LegacyGiantFileCheckpoint {
+                object_id: 99,
+                source_uri: String::from("file:///legacy_giant.log"),
+                watermark_byte: 4096,
+                total_bytes: 8192,
+                findings_count: 2,
+                epoch: 0,
+            },
+            occ_refs: Vec::new(),
+        };
+        let mut giant_bytes = Vec::new();
+        ciborium::into_writer(&legacy_giant, &mut giant_bytes)
+            .expect("encode legacy giant wal record");
+        let decoded_giant: WalRecord = ciborium::from_reader(giant_bytes.as_slice())
+            .expect("decode legacy GiantFileCheckpoint");
+        assert_eq!(
+            decoded_giant,
+            WalRecord::GiantFileCheckpoint {
+                checkpoint: GiantFileCheckpoint {
+                    object_id: 99,
+                    source_uri: String::from("file:///legacy_giant.log"),
+                    source_fingerprint: None,
+                    watermark_byte: 4096,
+                    total_bytes: 8192,
+                    findings_count: 2,
+                    epoch: 0,
+                    has_unverified_findings: false,
+                },
                 occ_refs: Vec::new(),
             }
         );
@@ -1248,6 +1306,7 @@ mod tests {
                     total_bytes: 8192,
                     findings_count: 3,
                     epoch: 1,
+                    has_unverified_findings: true,
                 },
                 occ_refs: vec![occ_ref],
             },
@@ -1292,6 +1351,7 @@ mod tests {
                 occurrence_count: 1,
                 detector_ids: vec![DetectorId(1)],
                 max_severity: Some(Severity::Critical),
+                has_unverified_findings: true,
                 occ_refs: vec![occ_ref],
             },
             WalRecord::EngineMetrics {

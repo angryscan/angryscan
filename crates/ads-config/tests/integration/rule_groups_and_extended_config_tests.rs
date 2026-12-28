@@ -993,3 +993,187 @@ fn negative_validation_edge_cases_for_groups_profiles_jobs_and_index() {
     assert_eq!(rebuilt.len(), 1);
     assert_eq!(rebuilt[0].scan_ulid, good_ulid);
 }
+
+#[test]
+fn gate1_selected_roots_display_name_and_profiles_cleanup_lock_invariants() {
+    let temp = TempDir::new().expect("tempdir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init_dirs");
+
+    // 1. F4 (1): job.selected_roots rejects \r, \n, and serialized JSON > 64 KiB (65_536 bytes).
+    for bad_root in ["bad\rroot", "bad\nroot", "bad\r\nroot"] {
+        let j = JobConfig {
+            id: String::from("bad-crlf-root"),
+            connection_id: Some(String::from("s3")),
+            selected_roots: vec![bad_root.to_owned()],
+            ..JobConfig::default()
+        };
+        assert!(
+            matches!(store.save_job(&j), Err(ConfigError::InvalidConfig { .. })),
+            "expected InvalidConfig for selected_roots entry {bad_root:?}"
+        );
+    }
+
+    let oversized_roots_job = JobConfig {
+        id: String::from("oversized-roots"),
+        connection_id: Some(String::from("s3")),
+        // Serialized JSON: `["aaa..."]` = 4 + 65_533 = 65_537 > 65_536
+        selected_roots: vec!["a".repeat(65_533)],
+        ..JobConfig::default()
+    };
+    assert!(
+        matches!(
+            store.save_job(&oversized_roots_job),
+            Err(ConfigError::InvalidConfig { .. })
+        ),
+        "expected InvalidConfig for serialized selected_roots JSON > 64 KiB"
+    );
+
+    let max_ok_roots_job = JobConfig {
+        id: String::from("max-ok-roots"),
+        connection_id: Some(String::from("s3")),
+        // Serialized JSON: `["aaa..."]` = 4 + 65_532 = 65_536 == 64 KiB
+        selected_roots: vec!["a".repeat(65_532)],
+        ..JobConfig::default()
+    };
+    store
+        .save_job(&max_ok_roots_job)
+        .expect("serialized selected_roots JSON == 64 KiB must succeed");
+
+    // 2. F4 (2) / F10: display_name validated in from_meta_file, upsert_scan_entry, read_valid_index.
+    let bad_meta_ulid = "01ARZ3NDEKTSV4RRFFQ69G5DM1";
+    let bad_meta_dir = store.paths().scans_dir().join(bad_meta_ulid);
+    fs::create_dir_all(&bad_meta_dir).expect("mkdir bad meta");
+    let bad_meta_path = bad_meta_dir.join("meta.json");
+    fs::write(
+        &bad_meta_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "scan_ulid": bad_meta_ulid,
+            "started_at_ns": 100,
+            "status": ScanLifecycleState::Completed,
+            "epoch": 0,
+            "scan_profile": "default",
+            "read_plan": ReadPlan::Full,
+            "include_raw_values": false,
+            "display_name": "bad\nname"
+        }))
+        .unwrap(),
+    )
+    .expect("write bad meta");
+    assert!(
+        matches!(
+            ScanIndexEntry::from_meta_file(&bad_meta_path),
+            Err(ConfigError::InvalidConfig { .. })
+        ),
+        "from_meta_file must reject invalid display_name"
+    );
+    fs::remove_dir_all(&bad_meta_dir).expect("remove bad meta dir");
+
+    for bad_name in ["   ", "bad\0name", "bad\nname", &"x".repeat(257)] {
+        let bad_entry = ScanIndexEntry {
+            scan_ulid: String::from("01ARZ3NDEKTSV4RRFFQ69G5DM2"),
+            started_at_ns: 100,
+            finished_at_ns: None,
+            status: ScanLifecycleState::Completed,
+            epoch: 0,
+            scan_profile: String::from("default"),
+            read_plan: ReadPlan::Full,
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            include_raw_values: false,
+            targets: Vec::new(),
+            display_name: Some(bad_name.to_owned()),
+            retry_of_scan_ulid: None,
+        };
+        assert!(
+            matches!(
+                store.upsert_scan(bad_entry),
+                Err(ConfigError::InvalidConfig { .. })
+            ),
+            "upsert_scan must reject invalid display_name {bad_name:?}"
+        );
+    }
+
+    // Poison index.json with invalid display_name -> read_valid_index rejects and rebuilds from valid meta.json
+    let valid_ulid = "01ARZ3NDEKTSV4RRFFQ69G5DM3";
+    let valid_dir = store.paths().scans_dir().join(valid_ulid);
+    fs::create_dir_all(&valid_dir).expect("mkdir valid scan");
+    fs::write(
+        valid_dir.join("meta.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "scan_ulid": valid_ulid,
+            "started_at_ns": 555,
+            "status": ScanLifecycleState::Completed,
+            "epoch": 0,
+            "scan_profile": "default",
+            "read_plan": ReadPlan::Full,
+            "include_raw_values": false,
+            "display_name": "Valid Scan"
+        }))
+        .unwrap(),
+    )
+    .expect("write valid meta");
+    fs::write(
+        store.paths().scan_index_file(),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "entries": [{
+                "scan_ulid": "01ARZ3NDEKTSV4RRFFQ69G5DM4",
+                "started_at_ns": 999,
+                "status": ScanLifecycleState::Completed,
+                "epoch": 0,
+                "scan_profile": "default",
+                "read_plan": ReadPlan::Full,
+                "include_raw_values": false,
+                "display_name": "poison\u{0007}name"
+            }]
+        }))
+        .unwrap(),
+    )
+    .expect("write poisoned index.json");
+    let rebuilt = store
+        .list_scans()
+        .expect("list_scans rebuilds index with invalid display_name");
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(rebuilt[0].scan_ulid, valid_ulid);
+    assert_eq!(rebuilt[0].display_name.as_deref(), Some("Valid Scan"));
+
+    // 3. F6: cleanup_orphaned_temp_files skips profiles_dir when rules_dir is missing or symlinked
+    //        (never cleans profiles_dir without holding .rules.lock).
+    let orphan_profile_tmp = store.paths().profiles_dir().join(".tmp-orphan-profile");
+    fs::write(&orphan_profile_tmp, "tmp").expect("write orphan profile tmp");
+    fs::remove_dir_all(store.paths().rules_dir()).expect("remove rules_dir");
+    store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup without rules_dir");
+    assert!(
+        orphan_profile_tmp.exists(),
+        "profiles_dir must not be cleaned without acquiring .rules.lock when rules_dir is missing"
+    );
+
+    #[cfg(unix)]
+    {
+        let external_rules = temp.path().join("external_rules");
+        fs::create_dir_all(&external_rules).expect("mkdir external_rules");
+        std::os::unix::fs::symlink(&external_rules, store.paths().rules_dir())
+            .expect("symlink rules_dir");
+        store
+            .cleanup_orphaned_temp_files()
+            .expect("cleanup with symlinked rules_dir");
+        assert!(
+            orphan_profile_tmp.exists(),
+            "profiles_dir must not be cleaned without acquiring .rules.lock when rules_dir is a symlink"
+        );
+        fs::remove_file(store.paths().rules_dir()).expect("remove symlink rules_dir");
+    }
+
+    // Once rules_dir is a real directory again, cleanup acquires .rules.lock and removes the orphan.
+    fs::create_dir_all(store.paths().rules_dir()).expect("recreate rules_dir");
+    let report = store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup with real rules_dir");
+    assert!(!orphan_profile_tmp.exists());
+    assert!(report.removed_temp_files >= 1);
+}

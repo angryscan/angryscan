@@ -159,6 +159,7 @@ impl RuntimeState {
                 occurrence_count,
                 detector_ids,
                 max_severity,
+                has_unverified_findings,
                 occ_refs,
             } => {
                 self.next_object_id = self.next_object_id.max(object_id.saturating_add(1));
@@ -175,6 +176,7 @@ impl RuntimeState {
                             occurrence_count,
                             detector_ids,
                             max_severity,
+                            has_unverified_findings,
                         },
                         occ_refs,
                     },

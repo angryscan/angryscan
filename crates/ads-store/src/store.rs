@@ -164,6 +164,7 @@ fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta
                 occurrence_count,
                 detector_ids,
                 max_severity,
+                has_unverified_findings,
                 ..
             } => {
                 next_object_id = next_object_id.max(object_id.saturating_add(1));
@@ -179,6 +180,7 @@ fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta
                         occurrence_count,
                         detector_ids,
                         max_severity,
+                        has_unverified_findings,
                     },
                 );
             }
@@ -1674,6 +1676,7 @@ impl ResultSink for ScanStore {
             occurrence_count: checkpoint.occurrence_count,
             detector_ids: &checkpoint.detector_ids,
             max_severity: checkpoint.max_severity,
+            has_unverified_findings: checkpoint.has_unverified_findings,
             occ_refs: &occ_refs,
         })?;
         wal.sync()?;
@@ -1963,6 +1966,7 @@ mod tests {
                 total_bytes: 8192,
                 findings_count: 1,
                 epoch: 0,
+                has_unverified_findings: false,
             })
             .unwrap();
         store

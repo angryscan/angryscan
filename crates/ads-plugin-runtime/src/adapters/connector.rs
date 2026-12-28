@@ -302,20 +302,39 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn is_json_object_key(key: &str) -> bool {
-    key.starts_with('{')
-        && serde_json::from_str::<serde_json::Value>(key).is_ok_and(|v| v.is_object())
+fn json_value_has_forbidden_control(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.contains('\0') || s.contains('\r') || s.contains('\n'),
+        serde_json::Value::Array(items) => items.iter().any(json_value_has_forbidden_control),
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
+            k.contains('\0')
+                || k.contains('\r')
+                || k.contains('\n')
+                || json_value_has_forbidden_control(v)
+        }),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
+    }
 }
 
-fn check_path_key_safe(key: &str, field_name: &str) -> Result<(), ConnectorOpError> {
+fn check_path_key_safe(key: &str, field_name: &str) -> Result<bool, ConnectorOpError> {
     if key.contains('\0') || key.contains('\r') || key.contains('\n') {
         return Err(ConnectorOpError::InvalidArgument(format!(
             "{field_name} contains forbidden control character (NUL/CR/LF)"
         )));
     }
-    // Structured DB/NoSQL JSON object keys are validated only for NUL/CRLF.
-    if is_json_object_key(key) {
-        return Ok(());
+    // Structured DB/NoSQL JSON object keys are validated for raw and JSON-escaped NUL/CRLF.
+    if key.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(key)
+        && val.is_object()
+    {
+        if json_value_has_forbidden_control(&val) {
+            return Err(ConnectorOpError::InvalidArgument(format!(
+                "{field_name} JSON object contains forbidden control character (NUL/CR/LF)"
+            )));
+        }
+        return Ok(true);
     }
 
     let check_variant = |candidate: &str| -> Result<(), ConnectorOpError> {
@@ -373,11 +392,11 @@ fn check_path_key_safe(key: &str, field_name: &str) -> Result<(), ConnectorOpErr
         }
         current = next;
     }
-    Ok(())
+    Ok(false)
 }
 
-fn path_subsumes(parent: &str, child: &str) -> bool {
-    if is_json_object_key(parent) || is_json_object_key(child) {
+fn path_subsumes(parent: &str, parent_is_json: bool, child: &str, child_is_json: bool) -> bool {
+    if parent_is_json || child_is_json {
         return false;
     }
     let parent_trimmed = parent.trim_end_matches('/');
@@ -405,34 +424,46 @@ pub(crate) fn validate_and_normalize_selected_roots_with_json(
         )));
     }
 
-    let mut deduped: Vec<String> = Vec::with_capacity(roots.len());
+    let total_input_bytes: usize = roots.iter().map(String::len).sum();
+    if total_input_bytes > MAX_SELECTED_ROOTS_JSON_BYTES {
+        return Err(ConnectorOpError::InvalidArgument(format!(
+            "selected_roots total byte size {total_input_bytes} exceeds maximum {MAX_SELECTED_ROOTS_JSON_BYTES}"
+        )));
+    }
+
+    let mut deduped: Vec<(String, bool)> = Vec::with_capacity(roots.len());
     for root in roots {
         if root.is_empty() {
             return Err(ConnectorOpError::InvalidArgument(String::from(
                 "selected_roots must not contain empty strings",
             )));
         }
-        check_path_key_safe(root, "selected_roots")?;
-        if !deduped.contains(root) {
-            deduped.push(root.clone());
+        if deduped.iter().any(|(existing, _)| existing == root) {
+            continue;
         }
+        let is_json = check_path_key_safe(root, "selected_roots")?;
+        deduped.push((root.clone(), is_json));
     }
 
     let mut normalized: Vec<String> = Vec::with_capacity(deduped.len());
-    for (idx, candidate) in deduped.iter().enumerate() {
-        let subsumed_by_other = deduped.iter().enumerate().any(|(other_idx, other)| {
-            if other_idx == idx {
-                return false;
-            }
-            if !path_subsumes(other, candidate) {
-                return false;
-            }
-            let other_trimmed = other.trim_end_matches('/');
-            let cand_trimmed = candidate.trim_end_matches('/');
-            // Strictly shorter parent always subsumes child; for equivalent trimmed paths
-            // (e.g. "hr/" and "hr"), keep the earlier entry.
-            other_trimmed != cand_trimmed || other_idx < idx
-        });
+    for (idx, (candidate, cand_is_json)) in deduped.iter().enumerate() {
+        let subsumed_by_other =
+            deduped
+                .iter()
+                .enumerate()
+                .any(|(other_idx, (other, other_is_json))| {
+                    if other_idx == idx {
+                        return false;
+                    }
+                    if !path_subsumes(other, *other_is_json, candidate, *cand_is_json) {
+                        return false;
+                    }
+                    let other_trimmed = other.trim_end_matches('/');
+                    let cand_trimmed = candidate.trim_end_matches('/');
+                    // Strictly shorter parent always subsumes child; for equivalent trimmed paths
+                    // (e.g. "hr/" and "hr"), keep the earlier entry.
+                    other_trimmed != cand_trimmed || other_idx < idx
+                });
         if !subsumed_by_other {
             normalized.push(candidate.clone());
         }
@@ -482,7 +513,7 @@ pub fn validate_and_normalize_list_request(
     if let Some(parent_key) = req.parent_key.as_deref()
         && !parent_key.is_empty()
     {
-        check_path_key_safe(parent_key, "parent_key")?;
+        let _ = check_path_key_safe(parent_key, "parent_key")?;
     }
     Ok(if req.page_size == 0 {
         DEFAULT_LIST_PAGE_SIZE

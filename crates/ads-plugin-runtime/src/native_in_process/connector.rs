@@ -1235,10 +1235,12 @@ unsafe extern "C" fn list_children_on_entry_cb(
         if state.entries.len() >= state.max_entries {
             state.truncated = true;
             state.overflowed = true;
+            state.next_cursor = None;
             return 0;
         }
-        // SAFETY: `raw_entry` is non-null with validated `struct_size`.
-        let entry = unsafe { &*raw_entry };
+        // SAFETY: `raw_entry` is non-null with validated `struct_size`; read unaligned in case
+        // the C plugin placed the entry inside a packed or unaligned buffer.
+        let entry = unsafe { ptr::read_unaligned(raw_entry) };
         let Some(kind) = ConnectorChildKind::from_u32(entry.entry_kind) else {
             state.error = Some(ConnectorOpError::InvalidArgument(format!(
                 "list_children entry has invalid entry_kind {}",
@@ -1600,4 +1602,93 @@ unsafe extern "C" fn write_reader_cancel_cb(reader_ctx: *mut c_void) -> u8 {
         u8::from(state.cancel.is_some_and(|cb| cb()))
     }))
     .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, size_of};
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn list_children_on_entry_handles_unaligned_struct_and_clears_next_cursor_on_overflow() {
+        let key = b"hr/2026";
+        let name = b"2026";
+        let entry = AdsConnectorChildEntryV1_5 {
+            struct_size: ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE,
+            entry_kind: ads_plugin::ADS_CONNECTOR_CHILD_KIND_DIR,
+            has_children_hint: ads_plugin::ADS_CONNECTOR_HAS_CHILDREN_TRUE,
+            has_item_count_hint: 1,
+            has_size_bytes: 1,
+            _reserved0: 0,
+            _reserved1: 0,
+            item_count_hint: 42,
+            size_bytes: 1024,
+            opaque_key_utf8: key.as_ptr().cast::<c_char>(),
+            opaque_key_len: key.len(),
+            display_name_utf8: name.as_ptr().cast::<c_char>(),
+            display_name_len: name.len(),
+        };
+
+        // Place AdsConnectorChildEntryV1_5 at an intentionally unaligned address (+1 byte).
+        let mut raw_buf = vec![
+            0u8;
+            size_of::<AdsConnectorChildEntryV1_5>()
+                + align_of::<AdsConnectorChildEntryV1_5>()
+        ];
+        let base_addr = raw_buf.as_ptr() as usize;
+        let offset =
+            usize::from(base_addr.is_multiple_of(align_of::<AdsConnectorChildEntryV1_5>()));
+        #[allow(clippy::cast_ptr_alignment)]
+        let unaligned_ptr = unsafe {
+            raw_buf
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<AdsConnectorChildEntryV1_5>()
+        };
+        assert_ne!(
+            (unaligned_ptr as usize) % align_of::<AdsConnectorChildEntryV1_5>(),
+            0,
+            "pointer must be unaligned"
+        );
+        unsafe { ptr::write_unaligned(unaligned_ptr, entry) };
+
+        let mut state = ListChildrenCallbackState {
+            entries: Vec::new(),
+            max_entries: 1,
+            next_cursor: None,
+            truncated: false,
+            overflowed: false,
+            cancel: None,
+            error: None,
+        };
+        let ctx = (&raw mut state).cast::<c_void>();
+
+        // 1. First entry succeeds from an unaligned buffer.
+        let keep_going = unsafe { list_children_on_entry_cb(ctx, unaligned_ptr) };
+        assert_eq!(keep_going, 1);
+        assert!(state.error.is_none());
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].opaque_key, "hr/2026");
+        assert_eq!(state.entries[0].display_name, "2026");
+        assert_eq!(state.entries[0].item_count_hint, Some(42));
+        assert_eq!(state.entries[0].size_bytes, Some(1024));
+
+        // 2. Plugin calls on_page_end with a cursor BEFORE overflowing on_entry.
+        let cursor = b"cursor-page-2";
+        unsafe {
+            list_children_on_page_end_cb(ctx, cursor.as_ptr().cast::<c_char>(), cursor.len(), 0);
+        }
+        assert_eq!(state.next_cursor.as_deref(), Some("cursor-page-2"));
+
+        // 3. Overflowing on_entry must clear previously set next_cursor and mark truncated/overflowed.
+        let keep_going_overflow = unsafe { list_children_on_entry_cb(ctx, unaligned_ptr) };
+        assert_eq!(keep_going_overflow, 0);
+        assert!(state.truncated);
+        assert!(state.overflowed);
+        assert_eq!(
+            state.next_cursor, None,
+            "overflowing on_entry must clear any previously recorded next_cursor"
+        );
+    }
 }

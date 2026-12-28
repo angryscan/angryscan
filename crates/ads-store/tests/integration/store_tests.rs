@@ -273,6 +273,7 @@ fn multithreaded_resume_giant_file_remediation_and_corrupt_wal_tail() {
         total_bytes: 16 * MIB,
         findings_count: 4,
         epoch: 0,
+        ..GiantFileCheckpoint::default()
     };
     store
         .record_giant_file_checkpoint(&cp0)
@@ -458,6 +459,7 @@ fn crash_recovery_ignores_unpaused_giant_file_checkpoint_and_keeps_committed_obj
         total_bytes: 10 * MIB,
         findings_count: 1,
         epoch: 0,
+        ..GiantFileCheckpoint::default()
     };
     store
         .record_giant_file_checkpoint(&crashed_cp)
@@ -505,6 +507,7 @@ fn multi_epoch_crash_rolls_back_to_prior_cleanly_paused_giant_checkpoint() {
         total_bytes: 10 * MIB,
         findings_count: 1,
         epoch: 0,
+        ..GiantFileCheckpoint::default()
     };
     store
         .record_giant_file_checkpoint(&clean_cp)
@@ -532,6 +535,7 @@ fn multi_epoch_crash_rolls_back_to_prior_cleanly_paused_giant_checkpoint() {
         total_bytes: 10 * MIB,
         findings_count: 2,
         epoch: epoch1.epoch(),
+        ..GiantFileCheckpoint::default()
     };
     epoch1
         .record_giant_file_checkpoint(&crashed_cp2)
@@ -656,6 +660,7 @@ fn export_resume_state_and_incremental_baseline_contracts() {
         total_bytes: 10 * MIB,
         findings_count: 0,
         epoch: 0,
+        ..GiantFileCheckpoint::default()
     };
     store
         .record_giant_file_checkpoint(&cp)
@@ -915,6 +920,7 @@ fn mismatched_paused_epoch_does_not_commit_giant_checkpoint() {
         total_bytes: 8 * MIB,
         findings_count: 0,
         epoch: 0,
+        ..GiantFileCheckpoint::default()
     };
     store
         .record_giant_file_checkpoint(&cp)
@@ -1190,6 +1196,7 @@ fn open_for_resume_fsm_matrix_enforces_allowed_and_terminal_states() {
                         total_bytes: 8 * MIB,
                         findings_count: 1,
                         epoch: 0,
+                        ..GiantFileCheckpoint::default()
                     })
                     .expect("record giant cp");
                 store
@@ -1227,6 +1234,7 @@ fn open_for_resume_fsm_matrix_enforces_allowed_and_terminal_states() {
                     total_bytes: 8 * MIB,
                     findings_count: 1,
                     epoch: 1,
+                    ..GiantFileCheckpoint::default()
                 })
                 .expect("record uncommitted giant cp in e1");
                 drop(ep1);

@@ -47,7 +47,7 @@ fn build_plan_options_base(
         profile
             .user_signatures
             .iter()
-            .filter(|sig| profile.min_severity.is_none_or(|min| sig.severity >= min))
+            .filter(|sig| sig.enabled && profile.min_severity.is_none_or(|min| sig.severity >= min))
             .map(UserSignatureConfig::to_user_signature)
             .collect()
     };
@@ -61,7 +61,9 @@ fn build_plan_options_base(
         profile
             .user_regexes
             .iter()
-            .filter(|rule| profile.min_severity.is_none_or(|min| rule.severity >= min))
+            .filter(|rule| {
+                rule.enabled && profile.min_severity.is_none_or(|min| rule.severity >= min)
+            })
             .map(UserRegexConfig::to_user_regex_rule)
             .collect()
     };
@@ -96,7 +98,9 @@ pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
             .user_dictionaries
             .iter()
             .filter(|dict| {
-                dict.path.is_none() && profile.min_severity.is_none_or(|min| dict.severity >= min)
+                dict.enabled
+                    && dict.path.is_none()
+                    && profile.min_severity.is_none_or(|min| dict.severity >= min)
             })
             .filter_map(|dict| {
                 dict.entries.as_ref().map(|entries| UserDictionaryRule {
@@ -132,7 +136,7 @@ pub fn plan_options_for_sources_in_dir(
     let mut resolved_dicts = Vec::new();
     if !user_dicts_disabled {
         for dict in &profile.user_dictionaries {
-            if profile.min_severity.is_some_and(|min| dict.severity < min) {
+            if !dict.enabled || profile.min_severity.is_some_and(|min| dict.severity < min) {
                 continue;
             }
             resolved_dicts.push(resolve_user_dictionary_rule(dict, config_dir)?);

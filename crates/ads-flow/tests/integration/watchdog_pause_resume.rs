@@ -1430,6 +1430,7 @@ fn resume_resets_modified_giant_file_and_incremental_handles_zero_mtime_and_fast
             total_bytes: total_bytes as u64,
             findings_count: 2,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         },
     );
 
@@ -1780,6 +1781,7 @@ fn incompatible_checkpoint_stripe_size_resets_scan_without_duplicates() {
             total_bytes: total_bytes as u64,
             findings_count: 1,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         },
     );
 
@@ -2092,6 +2094,7 @@ fn single_thread_giant_resume_with_tight_pool_b_and_trailing_small_files_avoids_
             total_bytes: total_bytes as u64,
             findings_count: 1,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         },
     );
 
@@ -2455,6 +2458,7 @@ fn resume_rejects_giant_checkpoint_when_opened_len_differs_from_checkpoint_total
             total_bytes: discovered_bytes,
             findings_count: 2,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         },
     );
 

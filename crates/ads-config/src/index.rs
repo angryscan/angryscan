@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_json_atomic;
 use crate::error::ConfigError;
+use crate::model::validate_optional_display_name;
 use crate::paths::{WorkspacePaths, validate_safe_id};
 
 /// Current schema version for `scans/index.json`.
@@ -144,6 +145,7 @@ impl ScanIndexEntry {
         if let Some(ref retry_ulid) = meta.retry_of_scan_ulid {
             validate_safe_id(retry_ulid)?;
         }
+        validate_optional_display_name("scan.display_name", meta.display_name.as_deref())?;
         sanitize_targets(&mut meta.targets);
         Ok(Self {
             scan_ulid: meta.scan_ulid,
@@ -198,6 +200,7 @@ pub(crate) fn upsert_scan_entry(
     if let Some(ref retry_ulid) = entry.retry_of_scan_ulid {
         validate_safe_id(retry_ulid)?;
     }
+    validate_optional_display_name("scan.display_name", entry.display_name.as_deref())?;
     sanitize_targets(&mut entry.targets);
     let lock_path = paths.scan_index_lock_file();
     let index_path = paths.scan_index_file();
@@ -269,14 +272,11 @@ pub(crate) fn cleanup_orphaned_temp_files(
 
     let rules_dir = paths.rules_dir();
     let rules_lock = paths.rules_lock_file();
-    if is_real_dir(&rules_dir) {
-        if let Some(_exclusive) = FileLockGuard::try_acquire_exclusive(&rules_lock)
+    if is_real_dir(&rules_dir)
+        && let Some(_exclusive) = FileLockGuard::try_acquire_exclusive(&rules_lock)
             .map_err(|err| ConfigError::io(&rules_lock, err))?
-        {
-            report.removed_temp_files += remove_temp_files_in_dir(&rules_dir)?;
-            report.removed_temp_files += remove_temp_files_in_dir(&paths.profiles_dir())?;
-        }
-    } else {
+    {
+        report.removed_temp_files += remove_temp_files_in_dir(&rules_dir)?;
         report.removed_temp_files += remove_temp_files_in_dir(&paths.profiles_dir())?;
     }
 
@@ -406,6 +406,8 @@ fn read_valid_index(index_path: &Path) -> Option<ScanIndex> {
             && e.retry_of_scan_ulid
                 .as_deref()
                 .is_none_or(|id| validate_safe_id(id).is_ok())
+            && validate_optional_display_name("scan.display_name", e.display_name.as_deref())
+                .is_ok()
     }) {
         return None;
     }

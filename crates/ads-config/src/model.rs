@@ -36,6 +36,7 @@ pub const MAX_RULES_PER_GROUP: usize = 256;
 pub const MAX_RULE_GROUPS: usize = 128;
 
 const MAX_JOB_SELECTED_ROOTS: usize = 256;
+const MAX_JOB_SELECTED_ROOTS_JSON_BYTES: usize = 65_536;
 const MAX_DISPLAY_NAME_LEN: usize = 256;
 
 const fn default_schema_version() -> u32 {
@@ -763,7 +764,10 @@ pub fn validate_trust_config(trust: &TrustConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_optional_display_name(field: &str, name: Option<&str>) -> Result<(), ConfigError> {
+pub(crate) fn validate_optional_display_name(
+    field: &str,
+    name: Option<&str>,
+) -> Result<(), ConfigError> {
     if let Some(raw) = name {
         if raw.trim().is_empty() {
             return Err(ConfigError::InvalidConfig {
@@ -1197,13 +1201,29 @@ pub(crate) fn validate_job_config(job: &JobConfig, strict_id: bool) -> Result<()
             });
         }
         for (idx, root) in job.selected_roots.iter().enumerate() {
-            if root.trim().is_empty() || root.contains('\0') {
+            if root.trim().is_empty()
+                || root.contains('\0')
+                || root.contains('\r')
+                || root.contains('\n')
+            {
                 return Err(ConfigError::InvalidConfig {
                     reason: format!(
-                        "job.selected_roots[{idx}] must not be empty or contain NUL bytes"
+                        "job.selected_roots[{idx}] must not be empty or contain NUL/CR/LF bytes"
                     ),
                 });
             }
+        }
+        let serialized_len = serde_json::to_string(&job.selected_roots)
+            .map_err(|err| ConfigError::InvalidConfig {
+                reason: format!("failed to serialize job.selected_roots: {err}"),
+            })?
+            .len();
+        if serialized_len > MAX_JOB_SELECTED_ROOTS_JSON_BYTES {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "serialized job.selected_roots JSON size {serialized_len} exceeds max {MAX_JOB_SELECTED_ROOTS_JSON_BYTES} bytes"
+                ),
+            });
         }
     }
     if let Some(depth) = job.archive_max_depth
