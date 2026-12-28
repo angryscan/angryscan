@@ -164,6 +164,11 @@ impl ObjectFlags {
     pub const LOCATORS_TRUNCATED: Self = Self(1 << 0);
     /// Object was scanned in `FastScan` sampling mode (`estimated = true`).
     pub const FAST_SCANNED: Self = Self(1 << 1);
+    /// At least one final finding on this object carries [`FindingFlags::UNVERIFIED_PLUGIN_ERROR`].
+    pub const HAS_UNVERIFIED_FINDINGS: Self = Self(1 << 2);
+    /// Root OOXML container carries a digital signature (`_xmlsignatures/` or
+    /// digital-signature relationships/content-types).
+    pub const DIGITALLY_SIGNED: Self = Self(1 << 3);
 
     /// Constructs flags from a raw `u32` bitmask, preserving all bits.
     #[must_use]
@@ -174,7 +179,10 @@ impl ObjectFlags {
     /// Constructs flags from a raw `u32` bitmask if only known flags are set.
     #[must_use]
     pub const fn from_bits(bits: u32) -> Option<Self> {
-        let known = Self::LOCATORS_TRUNCATED.0 | Self::FAST_SCANNED.0;
+        let known = Self::LOCATORS_TRUNCATED.0
+            | Self::FAST_SCANNED.0
+            | Self::HAS_UNVERIFIED_FINDINGS.0
+            | Self::DIGITALLY_SIGNED.0;
         if bits & !known == 0 {
             Some(Self(bits))
         } else {

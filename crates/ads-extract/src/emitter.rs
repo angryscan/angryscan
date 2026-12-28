@@ -3,6 +3,7 @@
 use std::fmt;
 
 use ads_sink::{ActiveObjectHandle, StructuralUnit};
+use ads_types::ObjectFlags;
 
 use crate::contracts::{ExtractError, ExtractEvent, OwnedRecordField};
 
@@ -23,6 +24,11 @@ pub trait ExtractSink {
     /// Rolls back staged findings/state for the current object when an escalation occurs
     /// after [`AttemptEmitter::mark_committed`] was already called.
     fn on_discard_committed(&mut self) -> Result<(), ExtractError> {
+        Ok(())
+    }
+
+    /// Receives per-object [`ObjectFlags`] emitted for the current extraction attempt.
+    fn on_object_flags(&mut self, _flags: ObjectFlags) -> Result<(), ExtractError> {
         Ok(())
     }
 
@@ -51,6 +57,7 @@ pub struct AttemptEmitter<'a> {
     buffered_events: Vec<ExtractEvent<'static>>,
     buffered_scanned_bytes: u64,
     buffered_structural: Option<(StructuralUnit, u64, Option<u64>)>,
+    buffered_object_flags: ObjectFlags,
     committed_event_count: u64,
     had_sink_error: bool,
 }
@@ -66,6 +73,7 @@ impl<'a> AttemptEmitter<'a> {
             buffered_events: Vec::new(),
             buffered_scanned_bytes: 0,
             buffered_structural: None,
+            buffered_object_flags: ObjectFlags::EMPTY,
             committed_event_count: 0,
             had_sink_error: false,
         }
@@ -146,6 +154,23 @@ impl<'a> AttemptEmitter<'a> {
         Ok(())
     }
 
+    /// Emits per-object [`ObjectFlags`], buffering locally prior to
+    /// [`AttemptEmitter::mark_committed`] and delivering immediately once committed.
+    pub fn emit_object_flags(&mut self, flags: ObjectFlags) -> Result<(), ExtractError> {
+        if flags.is_empty() {
+            return Ok(());
+        }
+        if !self.committed {
+            self.buffered_object_flags.insert(flags);
+            return Ok(());
+        }
+        if let Err(err) = self.sink.on_object_flags(flags) {
+            self.had_sink_error = true;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Commits the active extraction attempt, flushing buffered progress and events downstream.
     ///
     /// Idempotent if already committed.
@@ -154,6 +179,15 @@ impl<'a> AttemptEmitter<'a> {
             return Ok(());
         }
         self.committed = true;
+
+        let flags = self.buffered_object_flags;
+        self.buffered_object_flags = ObjectFlags::EMPTY;
+        if !flags.is_empty()
+            && let Err(err) = self.sink.on_object_flags(flags)
+        {
+            self.had_sink_error = true;
+            return Err(err);
+        }
 
         let scanned_bytes_delta = self.buffered_scanned_bytes;
         let structural = self.buffered_structural.take();
@@ -197,6 +231,7 @@ impl<'a> AttemptEmitter<'a> {
         self.buffered_events.clear();
         self.buffered_scanned_bytes = 0;
         self.buffered_structural = None;
+        self.buffered_object_flags = ObjectFlags::EMPTY;
     }
 
     fn dispatch_committed(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
@@ -233,6 +268,7 @@ impl fmt::Debug for AttemptEmitter<'_> {
             .field("buffered_events", &self.buffered_events.len())
             .field("buffered_scanned_bytes", &self.buffered_scanned_bytes)
             .field("buffered_structural", &self.buffered_structural)
+            .field("buffered_object_flags", &self.buffered_object_flags)
             .field("committed_event_count", &self.committed_event_count)
             .field("had_sink_error", &self.had_sink_error)
             .field("has_active_handle", &self.active_handle.is_some())

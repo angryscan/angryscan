@@ -24,9 +24,10 @@ use crate::contracts::{
 use crate::emitter::AttemptEmitter;
 use crate::office::{
     ByteCountingReader, CanonicalTextSink, CanonicalTextStreamEmitter, FastScanConfig,
-    MAX_XML_DEPTH, OoxmlKind, decode_attr_value, emit_zip_embeddings, emit_zip_raster_media,
-    find_zip_entry, is_supported_zip_entry, map_xml_error, natural_entry_cmp, open_office_zip,
-    probe_ooxml_kind, resolve_xml_text_event, select_fast_scan_indices,
+    MAX_XML_DEPTH, OoxmlKind, decode_attr_value, emit_ooxml_root_flags, emit_zip_embeddings,
+    emit_zip_raster_media, find_zip_entry, is_supported_zip_entry, map_xml_error,
+    natural_entry_cmp, open_office_zip, probe_ooxml_kind, resolve_xml_text_event,
+    select_fast_scan_indices,
 };
 use crate::source::{ExtractInput, ProbeInfo};
 use crate::structured::looks_like_header_row;
@@ -604,6 +605,7 @@ impl FormatExtractor for XlsxExtractor {
         let sst = load_xlsx_shared_strings(archive, quota, ctx)?;
         let sheets = resolve_xlsx_sheets(archive, quota, ctx)?;
 
+        emit_ooxml_root_flags(archive, quota, ctx, emitter)?;
         emitter.mark_committed()?;
 
         let total_sheets = sheets.len();

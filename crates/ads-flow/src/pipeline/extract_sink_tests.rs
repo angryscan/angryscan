@@ -1960,3 +1960,61 @@ fn pending_tail_sanitized_all_findings_masks_standalone_ml_neighbors_across_core
         "right finding sanitized_context must contain masked left neighbor: {right_ctx}"
     );
 }
+
+#[test]
+fn object_scan_accum_flags_summary_and_reset() {
+    use ads_types::ObjectFlags;
+    let mut accum = ObjectScanAccum::default();
+    accum.extracted_flags.insert(ObjectFlags::DIGITALLY_SIGNED);
+    accum.record_finding(
+        DetectorId(0),
+        synth_hmac(1),
+        Severity::High,
+        FindingFlags::UNVERIFIED_PLUGIN_ERROR,
+    );
+
+    let obj = DiscoveredObject {
+        uri: String::from("mem://signed.docx"),
+        source_id: String::from("mem"),
+        file_name: Some(String::from("signed.docx")),
+        extension: Some(String::from("docx")),
+        mime_hint: None,
+        total_bytes: 512,
+        source_fingerprint: None,
+        opaque_key: String::from("k_flags"),
+    };
+
+    let (_, completed) = build_completed_summary(
+        1,
+        obj.clone(),
+        &accum,
+        String::from("docx"),
+        true,
+        Some(String::from("UTF-8")),
+    );
+    assert!(completed.object_flags.contains(ObjectFlags::FAST_SCANNED));
+    assert!(
+        completed
+            .object_flags
+            .contains(ObjectFlags::DIGITALLY_SIGNED)
+    );
+    assert!(
+        completed
+            .object_flags
+            .contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS)
+    );
+
+    let errored = build_errored_summary(2, obj.clone(), &accum, ErrorKind::Io, String::from("err"));
+    assert!(!errored.object_flags.contains(ObjectFlags::FAST_SCANNED));
+    assert!(errored.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED));
+    assert!(
+        errored
+            .object_flags
+            .contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS)
+    );
+
+    accum.reset();
+    let (_, after_reset) =
+        build_completed_summary(3, obj, &accum, String::from("docx"), false, None);
+    assert_eq!(after_reset.object_flags, ObjectFlags::EMPTY);
+}

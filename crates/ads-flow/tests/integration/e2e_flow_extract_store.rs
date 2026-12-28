@@ -2230,3 +2230,323 @@ fn e2e_optional_real_angryscan_detectors_pack_corpus() {
     assert!(page.total_matches >= 1);
     assert!(page.facets.is_some());
 }
+
+#[test]
+fn e2e_object_flags_digitally_signed_unverified_and_post_commit_discard() {
+    use ads_extract::{
+        AttemptEmitter, EscalateReason, ExtractContext, ExtractError, ExtractEvent, ExtractInput,
+        ExtractOutcome, ExtractorCapabilities, ExtractorTier, FormatExtractor, ProbeInfo,
+        ProbeMatch,
+    };
+    use ads_validate::{CustomValidator, Verdict};
+    use std::borrow::Cow;
+
+    struct CustomTestValidator;
+    impl CustomValidator for CustomTestValidator {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            candidates: &[&[u8]],
+            out_verdicts: &mut [Verdict],
+        ) {
+            for (cand, out) in candidates.iter().zip(out_verdicts.iter_mut()) {
+                if cand.starts_with(b"CORP-1") {
+                    *out = Verdict::Pass;
+                } else {
+                    *out = Verdict::Unknown;
+                }
+            }
+        }
+    }
+
+    // Custom extractors to test post-commit discard/escalation clearing both flags.
+    struct PostCommitEscalatingExtractor;
+    impl FormatExtractor for PostCommitEscalatingExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new("test.escalate.fast", "esc", ExtractorTier::BuiltinFast)
+                .with_priority(10)
+                .with_extensions(["esc"])
+        }
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.effective_extension() == Some("esc") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.emit_object_flags(ObjectFlags::DIGITALLY_SIGNED)?;
+            emitter.mark_committed()?;
+            // Emit as an Isolated chunk (DocumentPage + base_offset: None) so detection runs
+            // immediately and records `UNVERIFIED_PLUGIN_ERROR` into `ObjectScanAccum` *before*
+            // `Escalate` triggers `on_discard_committed()`.
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed("CORP-299999"),
+                locator_segments: vec![LocatorSegment::DocumentPage { page: 1 }],
+                base_offset: None,
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Escalate(EscalateReason::CorruptStructure(
+                String::from("post-commit rollback test"),
+            )))
+        }
+    }
+
+    struct CleanFallbackExtractor;
+    impl FormatExtractor for CleanFallbackExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            ExtractorCapabilities::new(
+                "test.escalate.fallback",
+                "esc",
+                ExtractorTier::BuiltinStandard,
+            )
+            .with_priority(20)
+            .with_extensions(["esc"])
+        }
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.effective_extension() == Some("esc") {
+                ProbeMatch::ExtensionOnly
+            } else {
+                ProbeMatch::None
+            }
+        }
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            emitter.mark_committed()?;
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed("CORP-100002"),
+                locator_segments: vec![LocatorSegment::FileByteRange { start: 0, end: 11 }],
+                base_offset: Some(0),
+                encoding: Some(String::from("UTF-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("UTF-8")),
+                detected_format: None,
+            })
+        }
+    }
+
+    // Build a plan with a CustomValidator detector (`CORP-[0-9]{6}`).
+    let scoring = ScoringConfig {
+        prior: 0.0,
+        report_threshold: 0.70,
+        pattern_llr: 2.0,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+        external_llr_weight: 1.0,
+    };
+    let boundary = BoundaryRule::symmetric(BoundarySpec::Alnum);
+    let normalizer = Normalizer::Raw;
+    let validators = vec![
+        ValidatorSpec::NotDegenerate,
+        ValidatorSpec::CustomValidator {
+            plugin_id: String::from("val.corp"),
+        },
+    ];
+    let recognizer = RecognizerSpec::Regex;
+    let det = cbor!({
+        "key" => "corp.token",
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => "secret",
+        "jurisdiction" => "global",
+        "pattern" => r"CORP-[0-9]{6}",
+        "capabilities_required" => [],
+        "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+        "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+        "normalizer_version" => 1u64,
+        "validators" => ciborium::Value::serialized(&validators).unwrap(),
+        "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+        "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
+        "mask_default" => ciborium::Value::serialized(&MaskConfig {
+            strategy: MaskStrategy::KeepFirst,
+            keep_first: 5,
+            keep_last: 2,
+            mask_char: '*',
+        }).unwrap(),
+        "tags" => ["secret"],
+    })
+    .unwrap();
+    let pack = load_pack(&build_signed_pack_bytes(&[det]));
+    let plan = Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap());
+
+    let docx_xml_unverified = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Token CORP-200001 inside signed docx</w:t></w:r></w:p></w:body>
+</w:document>"#;
+    let docx_xml_verified = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Token CORP-100001 inside unsigned docx</w:t></w:r></w:p></w:body>
+</w:document>"#;
+
+    let signed_docx = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>", true),
+        ("word/document.xml", docx_xml_unverified, true),
+        ("_xmlsignatures/sig1.xml", b"<Signature/>", true),
+    ]);
+    let unsigned_docx = build_zip(&[
+        ("[Content_Types].xml", b"<Types/>", true),
+        ("word/document.xml", docx_xml_verified, true),
+    ]);
+    let outer_zip_with_signed_docx = build_zip(&[("nested/signed.docx", &signed_docx, true)]);
+
+    let tmp = TempDir::new().unwrap();
+    let corpus = tmp.path().join("corpus");
+    let store_root = tmp.path().join("store");
+    fs::create_dir_all(&corpus).unwrap();
+    fs::create_dir_all(&store_root).unwrap();
+
+    fs::write(corpus.join("signed_unverified.docx"), &signed_docx).unwrap();
+    fs::write(corpus.join("unsigned_verified.docx"), &unsigned_docx).unwrap();
+    fs::write(
+        corpus.join("bundle_with_signed_docx.zip"),
+        &outer_zip_with_signed_docx,
+    )
+    .unwrap();
+    fs::write(corpus.join("escalated.esc"), b"trigger").unwrap();
+
+    let mut registry = ExtractorRegistry::with_builtin_extractors();
+    registry.register(Arc::new(PostCommitEscalatingExtractor));
+    registry.register(Arc::new(CleanFallbackExtractor));
+
+    let master_key = [0x49u8; 32];
+    let governor = make_balanced_governor();
+    let telemetry = Arc::new(TelemetryTracker::new());
+    let store = Arc::new(
+        ScanStore::create_with_telemetry(
+            &store_root,
+            make_store_config(
+                &plan,
+                &master_key,
+                [0x72; 32],
+                1_750_000_000_000_000_000,
+                ReadPlan::Full,
+                64 * 1024,
+            ),
+            Arc::clone(&governor),
+            Arc::clone(&telemetry),
+        )
+        .unwrap(),
+    );
+
+    let source = FsDataSource::new(FsDiscoveryConfig::new(vec![corpus])).unwrap();
+    let report = ScanPipeline::new(PipelineConfig {
+        io_threads: 1,
+        cpu_threads: 2,
+        master_key,
+        custom_validator: Some(Arc::new(CustomTestValidator)),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &source,
+        plan,
+        Arc::new(registry),
+        governor,
+        Arc::clone(&store) as Arc<dyn ResultSink>,
+        telemetry,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(report.lifecycle_state, ScanLifecycleState::Completed);
+
+    let _summary = store.finalize().unwrap();
+    let scan_dir = store.scan_dir().to_path_buf();
+    store.close();
+
+    let ro = ScanStore::open_readonly(scan_dir).unwrap();
+    let page = ro.query_objects(&ObjectPageRequest {
+        filter: ObjectFilter::default(),
+        sort: ObjectSort::FindingsDesc,
+        offset: 0,
+        limit: 20,
+        anchor_object_id: None,
+        include_facets: false,
+    });
+    assert_eq!(page.total_matches, 4);
+
+    let row_for = |suffix: &str| {
+        page.rows
+            .iter()
+            .find(|r| r.uri.ends_with(suffix))
+            .unwrap_or_else(|| panic!("missing object {suffix}"))
+    };
+
+    // 1. Root signed DOCX with Verdict::Unknown finding -> DIGITALLY_SIGNED | HAS_UNVERIFIED_FINDINGS.
+    let r_signed = row_for("signed_unverified.docx");
+    assert_eq!(r_signed.status, ObjectStatus::Affected);
+    assert_eq!(r_signed.finding_count, 1);
+    assert!(
+        r_signed
+            .object_flags
+            .contains(ObjectFlags::DIGITALLY_SIGNED)
+    );
+    assert!(
+        r_signed
+            .object_flags
+            .contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS)
+    );
+
+    // 2. Root unsigned DOCX with Verdict::Pass finding -> neither flag set.
+    let r_unsigned = row_for("unsigned_verified.docx");
+    assert_eq!(r_unsigned.status, ObjectStatus::Affected);
+    assert_eq!(r_unsigned.finding_count, 1);
+    assert!(
+        !r_unsigned
+            .object_flags
+            .contains(ObjectFlags::DIGITALLY_SIGNED)
+    );
+    assert!(
+        !r_unsigned
+            .object_flags
+            .contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS)
+    );
+
+    // 3. Outer ZIP containing signed DOCX with Verdict::Unknown -> HAS_UNVERIFIED_FINDINGS set, DIGITALLY_SIGNED NOT set.
+    let r_zip = row_for("bundle_with_signed_docx.zip");
+    assert_eq!(r_zip.status, ObjectStatus::Affected);
+    assert_eq!(r_zip.finding_count, 1);
+    assert!(
+        !r_zip.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED),
+        "DIGITALLY_SIGNED must not bubble from nested DOCX to outer ZIP"
+    );
+    assert!(
+        r_zip
+            .object_flags
+            .contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS),
+        "committed child finding with UNVERIFIED_PLUGIN_ERROR must set HAS_UNVERIFIED_FINDINGS on outer ZIP"
+    );
+
+    // 4. Escalated post-commit object -> on_discard_committed cleared both DIGITALLY_SIGNED and HAS_UNVERIFIED_FINDINGS.
+    let r_esc = row_for("escalated.esc");
+    assert_eq!(r_esc.status, ObjectStatus::Affected);
+    assert_eq!(r_esc.finding_count, 1);
+    assert!(
+        !r_esc.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED),
+        "post-commit discard must clear DIGITALLY_SIGNED"
+    );
+    assert!(
+        !r_esc
+            .object_flags
+            .contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS),
+        "post-commit discard must clear HAS_UNVERIFIED_FINDINGS"
+    );
+}

@@ -150,7 +150,12 @@ pub(super) fn record_scan_output_for_fields(
 }
 
 pub(crate) fn update_accum(stats: &mut ObjectScanAccum, record: &FindingRecord) {
-    stats.record_finding(record.detector_id, record.value_hmac, record.severity);
+    stats.record_finding(
+        record.detector_id,
+        record.value_hmac,
+        record.severity,
+        record.flags,
+    );
 }
 
 pub(crate) fn is_utf8_span_leaf(seg: Option<&LocatorSegment>) -> bool {
