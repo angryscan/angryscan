@@ -5358,6 +5358,8 @@ fn connector_v1_4_ffi_trampolines_end_to_end_and_catch_unwind() {
         include_globs_json_len: 0,
         exclude_globs_json_utf8: ptr::null(),
         exclude_globs_json_len: 0,
+        selected_roots_json_utf8: ptr::null(),
+        selected_roots_json_len: 0,
     };
     let dcb = AdsDiscoverCallbacksV1 {
         struct_size: std::mem::size_of::<AdsDiscoverCallbacksV1>() as u32,

@@ -14,6 +14,8 @@ pub const ADS_ABI_MINOR_V1_2: u32 = 2;
 pub const ADS_ABI_MINOR_V1_3: u32 = 3;
 /// Native Plugin ABI minor version 1.4 (`ADS_ABI_MINOR_V1_4 = 4` in `spec/c/ads_plugin.h`).
 pub const ADS_ABI_MINOR_V1_4: u32 = 4;
+/// Native Plugin ABI minor version 1.5 (`ADS_ABI_MINOR_V1_5 = 5` in `spec/c/ads_plugin.h`).
+pub const ADS_ABI_MINOR_V1_5: u32 = 5;
 
 /// `ADS_PLUGIN_KIND_VALIDATOR = 1`
 pub const ADS_PLUGIN_KIND_VALIDATOR: u32 = 1;

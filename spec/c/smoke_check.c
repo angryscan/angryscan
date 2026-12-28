@@ -98,6 +98,7 @@ _Static_assert(ADS_ABI_MINOR_V1_1 == 1, "ADS_ABI_MINOR_V1_1 must be 1");
 _Static_assert(ADS_ABI_MINOR_V1_2 == 2, "ADS_ABI_MINOR_V1_2 must be 2");
 _Static_assert(ADS_ABI_MINOR_V1_3 == 3, "ADS_ABI_MINOR_V1_3 must be 3");
 _Static_assert(ADS_ABI_MINOR_V1_4 == 4, "ADS_ABI_MINOR_V1_4 must be 4");
+_Static_assert(ADS_ABI_MINOR_V1_5 == 5, "ADS_ABI_MINOR_V1_5 must be 5");
 _Static_assert(ADS_PLUGIN_KIND_VALIDATOR == 1, "ADS_PLUGIN_KIND_VALIDATOR must be 1");
 _Static_assert(ADS_PLUGIN_KIND_ANALYZER == 2, "ADS_PLUGIN_KIND_ANALYZER must be 2");
 _Static_assert(ADS_PLUGIN_KIND_ENGINE == 3, "ADS_PLUGIN_KIND_ENGINE must be 3");
@@ -149,18 +150,37 @@ _Static_assert(ADS_CONNECTOR_CAP_WRITE_BACK == (1u << 3), "ADS_CONNECTOR_CAP_WRI
 _Static_assert(ADS_CONNECTOR_CAP_CURSOR_RESUME == (1u << 4), "ADS_CONNECTOR_CAP_CURSOR_RESUME mismatch");
 _Static_assert(ADS_CONNECTOR_CAP_TEST_CONNECTION == (1u << 5), "ADS_CONNECTOR_CAP_TEST_CONNECTION mismatch");
 _Static_assert(ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN == (1u << 6), "ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN mismatch");
+_Static_assert(ADS_CONNECTOR_CAP_LIST_CHILDREN == (1u << 7), "ADS_CONNECTOR_CAP_LIST_CHILDREN mismatch");
+_Static_assert(ADS_CONNECTOR_CAP_MULTI_ROOT == (1u << 8), "ADS_CONNECTOR_CAP_MULTI_ROOT mismatch");
+
+_Static_assert(ADS_CONNECTOR_CHILD_KIND_DIR == 1, "ADS_CONNECTOR_CHILD_KIND_DIR must be 1");
+_Static_assert(ADS_CONNECTOR_CHILD_KIND_PREFIX == 2, "ADS_CONNECTOR_CHILD_KIND_PREFIX must be 2");
+_Static_assert(ADS_CONNECTOR_CHILD_KIND_BUCKET == 3, "ADS_CONNECTOR_CHILD_KIND_BUCKET must be 3");
+_Static_assert(ADS_CONNECTOR_CHILD_KIND_SCHEMA == 4, "ADS_CONNECTOR_CHILD_KIND_SCHEMA must be 4");
+_Static_assert(ADS_CONNECTOR_CHILD_KIND_TABLE == 5, "ADS_CONNECTOR_CHILD_KIND_TABLE must be 5");
+_Static_assert(ADS_CONNECTOR_CHILD_KIND_COLLECTION == 6, "ADS_CONNECTOR_CHILD_KIND_COLLECTION must be 6");
+_Static_assert(ADS_CONNECTOR_CHILD_KIND_FILE == 7, "ADS_CONNECTOR_CHILD_KIND_FILE must be 7");
+_Static_assert(ADS_CONNECTOR_CHILD_KIND_DATABASE == 8, "ADS_CONNECTOR_CHILD_KIND_DATABASE must be 8");
+_Static_assert(ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN == 0, "ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN must be 0");
+_Static_assert(ADS_CONNECTOR_HAS_CHILDREN_FALSE == 1, "ADS_CONNECTOR_HAS_CHILDREN_FALSE must be 1");
+_Static_assert(ADS_CONNECTOR_HAS_CHILDREN_TRUE == 2, "ADS_CONNECTOR_HAS_CHILDREN_TRUE must be 2");
 
 _Static_assert(ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE <= sizeof(ads_connector_ops_v1_t), "ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE must fit inside ads_connector_ops_v1_t");
 _Static_assert(ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE < ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE, "ads_connector_ops_v1_t v1.4 must extend v1.1");
-_Static_assert(ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE == sizeof(ads_connector_ops_v1_t), "ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE mismatch");
+_Static_assert(ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE < ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE, "ads_connector_ops_v1_t v1.5 must extend v1.4");
+_Static_assert(ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE == sizeof(ads_connector_ops_v1_t), "ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE mismatch");
 
 _Static_assert(ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE == sizeof(ads_connector_capabilities_v1_4_t), "ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE mismatch");
-_Static_assert(ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE == sizeof(ads_connector_discover_ctx_v1_4_t), "ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE mismatch");
+_Static_assert(ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE < ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE, "ads_connector_discover_ctx_v1_4_t v1.5 must extend v1.4");
+_Static_assert(ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE == sizeof(ads_connector_discover_ctx_v1_4_t), "ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE mismatch");
 _Static_assert(ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE == sizeof(ads_connector_open_opts_v1_4_t), "ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE mismatch");
 _Static_assert(ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE == sizeof(ads_connector_object_meta_v1_4_t), "ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE mismatch");
 _Static_assert(ADS_RECORD_ROW_V1_4_STRUCT_SIZE == sizeof(ads_record_row_v1_4_t), "ADS_RECORD_ROW_V1_4_STRUCT_SIZE mismatch");
 _Static_assert(ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE == sizeof(ads_connector_write_req_v1_4_t), "ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE mismatch");
 _Static_assert(ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE == sizeof(ads_connector_write_result_v1_4_t), "ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE mismatch");
+_Static_assert(ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE == sizeof(ads_connector_child_entry_v1_5_t), "ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE mismatch");
+_Static_assert(ADS_CONNECTOR_LIST_REQ_V1_5_STRUCT_SIZE == sizeof(ads_connector_list_req_v1_5_t), "ADS_CONNECTOR_LIST_REQ_V1_5_STRUCT_SIZE mismatch");
+_Static_assert(ADS_CONNECTOR_LIST_CALLBACKS_V1_5_STRUCT_SIZE == sizeof(ads_connector_list_callbacks_v1_5_t), "ADS_CONNECTOR_LIST_CALLBACKS_V1_5_STRUCT_SIZE mismatch");
 
 _Static_assert(offsetof(ads_connector_capabilities_v1_4_t, struct_size) == 0, "ads_connector_capabilities_v1_4_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_connector_capabilities_v1_4_t, uri_schemes_utf8) == 16, "ads_connector_capabilities_v1_4_t must have 0 implicit padding");
@@ -169,8 +189,33 @@ _Static_assert(sizeof(size_t) != 8 || sizeof(ads_connector_capabilities_v1_4_t) 
 
 _Static_assert(offsetof(ads_connector_discover_ctx_v1_4_t, struct_size) == 0, "ads_connector_discover_ctx_v1_4_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_connector_discover_ctx_v1_4_t, max_file_size_bytes) == 8, "ads_connector_discover_ctx_v1_4_t must have 0 implicit padding");
-_Static_assert(offsetof(ads_connector_discover_ctx_v1_4_t, exclude_globs_json_len) + sizeof(size_t) == sizeof(ads_connector_discover_ctx_v1_4_t), "ads_connector_discover_ctx_v1_4_t tail padding mismatch");
-_Static_assert(sizeof(size_t) != 8 || sizeof(ads_connector_discover_ctx_v1_4_t) == 48, "ads_connector_discover_ctx_v1_4_t must be 48 bytes on 64-bit");
+_Static_assert(sizeof(size_t) != 8 || ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE == 48, "ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE must be 48 bytes on 64-bit");
+_Static_assert(offsetof(ads_connector_discover_ctx_v1_4_t, selected_roots_json_utf8) == ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE, "ads_connector_discover_ctx_v1_4_t v1.5 tail must start at v1.4 boundary");
+_Static_assert(offsetof(ads_connector_discover_ctx_v1_4_t, selected_roots_json_len) + sizeof(size_t) == sizeof(ads_connector_discover_ctx_v1_4_t), "ads_connector_discover_ctx_v1_4_t tail padding mismatch");
+_Static_assert(sizeof(size_t) != 8 || ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE == 64, "ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE must be 64 bytes on 64-bit");
+
+/* v1.5 connector list_children layout invariants (zero implicit padding on 64-bit) */
+_Static_assert(offsetof(ads_connector_child_entry_v1_5_t, struct_size) == 0, "ads_connector_child_entry_v1_5_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_connector_child_entry_v1_5_t, entry_kind) == 4, "ads_connector_child_entry_v1_5_t.entry_kind offset mismatch");
+_Static_assert(offsetof(ads_connector_child_entry_v1_5_t, has_children_hint) == 8, "ads_connector_child_entry_v1_5_t.has_children_hint offset mismatch");
+_Static_assert(offsetof(ads_connector_child_entry_v1_5_t, _reserved1) == 12, "ads_connector_child_entry_v1_5_t._reserved1 offset mismatch");
+_Static_assert(offsetof(ads_connector_child_entry_v1_5_t, item_count_hint) == 16, "ads_connector_child_entry_v1_5_t must have 0 implicit padding before item_count_hint");
+_Static_assert(offsetof(ads_connector_child_entry_v1_5_t, size_bytes) == 24, "ads_connector_child_entry_v1_5_t.size_bytes offset mismatch");
+_Static_assert(offsetof(ads_connector_child_entry_v1_5_t, opaque_key_utf8) == 32, "ads_connector_child_entry_v1_5_t.opaque_key_utf8 offset mismatch");
+_Static_assert(offsetof(ads_connector_child_entry_v1_5_t, display_name_len) + sizeof(size_t) == sizeof(ads_connector_child_entry_v1_5_t), "ads_connector_child_entry_v1_5_t tail padding mismatch");
+_Static_assert(sizeof(size_t) != 8 || sizeof(ads_connector_child_entry_v1_5_t) == 64, "ads_connector_child_entry_v1_5_t must be 64 bytes on 64-bit");
+
+_Static_assert(offsetof(ads_connector_list_req_v1_5_t, struct_size) == 0, "ads_connector_list_req_v1_5_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_connector_list_req_v1_5_t, page_size) == 4, "ads_connector_list_req_v1_5_t.page_size offset mismatch");
+_Static_assert(offsetof(ads_connector_list_req_v1_5_t, parent_key_utf8) == 8, "ads_connector_list_req_v1_5_t must have 0 implicit padding before parent_key_utf8");
+_Static_assert(offsetof(ads_connector_list_req_v1_5_t, check_cancelled) + sizeof(((ads_connector_list_req_v1_5_t*)0)->check_cancelled) == sizeof(ads_connector_list_req_v1_5_t), "ads_connector_list_req_v1_5_t tail padding mismatch");
+_Static_assert(sizeof(size_t) != 8 || sizeof(ads_connector_list_req_v1_5_t) == 72, "ads_connector_list_req_v1_5_t must be 72 bytes on 64-bit");
+
+_Static_assert(offsetof(ads_connector_list_callbacks_v1_5_t, struct_size) == 0, "ads_connector_list_callbacks_v1_5_t.struct_size must be at offset 0");
+_Static_assert(offsetof(ads_connector_list_callbacks_v1_5_t, _reserved) == 4, "ads_connector_list_callbacks_v1_5_t._reserved offset mismatch");
+_Static_assert(offsetof(ads_connector_list_callbacks_v1_5_t, ctx) == 8, "ads_connector_list_callbacks_v1_5_t must have 0 implicit padding before ctx");
+_Static_assert(offsetof(ads_connector_list_callbacks_v1_5_t, on_page_end) + sizeof(((ads_connector_list_callbacks_v1_5_t*)0)->on_page_end) == sizeof(ads_connector_list_callbacks_v1_5_t), "ads_connector_list_callbacks_v1_5_t tail padding mismatch");
+_Static_assert(sizeof(size_t) != 8 || sizeof(ads_connector_list_callbacks_v1_5_t) == 32, "ads_connector_list_callbacks_v1_5_t must be 32 bytes on 64-bit");
 
 _Static_assert(offsetof(ads_connector_open_opts_v1_4_t, struct_size) == 0, "ads_connector_open_opts_v1_4_t.struct_size must be at offset 0");
 _Static_assert(offsetof(ads_connector_open_opts_v1_4_t, fast_scan_max_rows) == 16, "ads_connector_open_opts_v1_4_t must have 0 implicit padding");

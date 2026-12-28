@@ -284,6 +284,8 @@ impl NativeConnectorInstance {
             include_globs_json_len: inc_len,
             exclude_globs_json_utf8: exc_ptr,
             exclude_globs_json_len: exc_len,
+            selected_roots_json_utf8: ptr::null(),
+            selected_roots_json_len: 0,
         };
 
         let mut cb_state = DiscoverCallbackState {

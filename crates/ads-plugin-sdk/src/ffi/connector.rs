@@ -10,7 +10,8 @@ use std::slice;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use ads_plugin::native_abi::{
-    ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
     ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE, ADS_RECORD_FIELD_V1_2_STRUCT_SIZE,
     ADS_RECORD_ROW_V1_4_STRUCT_SIZE, AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4,
     AdsConnectorObjectMetaV1_4, AdsConnectorOpenOptsV1_4, AdsConnectorOpsV1,
@@ -20,9 +21,9 @@ use ads_plugin::native_abi::{
 };
 
 use super::{
-    StaticVtable, err_status, opt_str_to_c, owned_segment_as_borrowed, read_bytes,
-    read_optional_str, read_required_str, read_sized_struct, segment_to_c, segment_to_c_v1_2,
-    str_to_c, u32_size_of,
+    StaticVtable, copy_extensible_struct, err_status, opt_str_to_c, owned_segment_as_borrowed,
+    read_bytes, read_optional_str, read_required_str, read_sized_struct, segment_to_c,
+    segment_to_c_v1_2, str_to_c, u32_size_of,
 };
 use crate::error::{
     ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT,
@@ -294,7 +295,7 @@ impl<H> ConnectorHandleWrapper<H> {
 #[must_use]
 pub const fn connector_vtable<T: ConnectorPlugin>() -> StaticVtable<AdsConnectorOpsV1> {
     StaticVtable::new(AdsConnectorOpsV1 {
-        struct_size: u32_size_of::<AdsConnectorOpsV1>(),
+        struct_size: ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
         discover: Some(connector_discover::<T>),
         open_object: Some(connector_open_object::<T>),
         next_row_batch: Some(connector_next_row_batch::<T>),
@@ -310,6 +311,7 @@ pub const fn connector_vtable<T: ConnectorPlugin>() -> StaticVtable<AdsConnector
         next_row_batch_v2: Some(connector_next_row_batch_v2::<T>),
         write_object: Some(connector_write_object::<T>),
         resolve_uri_to_key: Some(connector_resolve_uri_to_key::<T>),
+        list_children: None,
     })
 }
 
@@ -838,7 +840,9 @@ unsafe extern "C" fn connector_discover_v2<T: ConnectorPlugin>(
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: Caller guarantees `ctx` and `discover_cb` begin with `struct_size`.
-        let raw_ctx = match unsafe { read_sized_struct(ctx) } {
+        let raw_ctx = match unsafe {
+            copy_extensible_struct(ctx, ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE)
+        } {
             Ok(c) => c,
             Err(code) => return code,
         };
