@@ -363,18 +363,16 @@ fn validate_path_string_safe(candidate: &str, field_name: &str) -> Result<(), Ap
     let mut iterations = 0usize;
     loop {
         check_variant(&current)?;
-        if iterations > 0 {
-            let decoded_trimmed = current.trim();
-            if decoded_trimmed.starts_with('{')
-                && matches!(
-                    serde_json::from_str::<Value>(decoded_trimmed),
-                    Ok(Value::Object(_))
-                )
-            {
-                return Err(AppError::InvalidInput(format!(
-                    "{field_name} contains percent-encoded JSON object"
-                )));
-            }
+        let decoded_trimmed = current.trim();
+        if decoded_trimmed.starts_with('{')
+            && matches!(
+                serde_json::from_str::<Value>(decoded_trimmed),
+                Ok(Value::Object(_))
+            )
+        {
+            return Err(AppError::InvalidInput(format!(
+                "{field_name} path key must not be a JSON object"
+            )));
         }
         let next = decode_percent_once(&current, field_name)?;
         if next == current {
@@ -492,29 +490,19 @@ fn validate_smb_key(
     json_obj: Option<&Map<String, Value>>,
     field_name: &str,
 ) -> Result<(), AppError> {
-    let cfg_share = config_str(conn, "share");
-    let cfg_base = config_str(conn, "base_path");
-    let candidate_path = if let Some(obj) = json_obj {
-        if let Some(key_share) = json_optional_str(obj, "share", field_name)?
-            && let Some(expected_share) = cfg_share
-            && !key_share.eq_ignore_ascii_case(expected_share)
-        {
-            return Err(AppError::InvalidInput(format!(
-                "{field_name} share '{key_share}' escapes configured SMB share '{expected_share}'"
-            )));
-        }
-        json_optional_alias_str(obj, "path", "base_path", field_name)?.unwrap_or("")
-    } else {
-        key
-    };
-    validate_path_string_safe(candidate_path, field_name)?;
-    if let Some(base) = cfg_base {
+    if json_obj.is_some() {
+        return Err(AppError::InvalidInput(format!(
+            "{field_name} path key must not be a JSON object"
+        )));
+    }
+    validate_path_string_safe(key, field_name)?;
+    if let Some(base) = config_str(conn, "base_path") {
         // Normalize Windows backslashes ONLY on the trusted configured `base_path`,
-        // never on the untrusted `candidate_path`.
+        // never on the untrusted `key`.
         let normalized_base = base.replace('\\', "/");
-        if !path_within_base(candidate_path, &normalized_base, true) {
+        if !path_within_base(key, &normalized_base, true) {
             return Err(AppError::InvalidInput(format!(
-                "{field_name} '{candidate_path}' escapes configured SMB base_path '{base}'"
+                "{field_name} '{key}' escapes configured SMB base_path '{base}'"
             )));
         }
     }
@@ -527,27 +515,17 @@ fn validate_s3_key(
     json_obj: Option<&Map<String, Value>>,
     field_name: &str,
 ) -> Result<(), AppError> {
-    let cfg_bucket = config_str(conn, "bucket");
-    let cfg_prefix = config_str(conn, "prefix");
-    let candidate_prefix = if let Some(obj) = json_obj {
-        if let Some(key_bucket) = json_optional_str(obj, "bucket", field_name)?
-            && let Some(expected_bucket) = cfg_bucket
-            && key_bucket != expected_bucket
-        {
-            return Err(AppError::InvalidInput(format!(
-                "{field_name} bucket '{key_bucket}' escapes configured S3 bucket '{expected_bucket}'"
-            )));
-        }
-        json_optional_alias_str(obj, "prefix", "path", field_name)?.unwrap_or("")
-    } else {
-        key
-    };
-    validate_path_string_safe(candidate_prefix, field_name)?;
-    if let Some(prefix) = cfg_prefix
-        && !path_within_base(candidate_prefix, prefix, false)
+    if json_obj.is_some() {
+        return Err(AppError::InvalidInput(format!(
+            "{field_name} path key must not be a JSON object"
+        )));
+    }
+    validate_path_string_safe(key, field_name)?;
+    if let Some(prefix) = config_str(conn, "prefix")
+        && !path_within_base(key, prefix, false)
     {
         return Err(AppError::InvalidInput(format!(
-            "{field_name} '{candidate_prefix}' escapes configured S3 prefix '{prefix}'"
+            "{field_name} '{key}' escapes configured S3 prefix '{prefix}'"
         )));
     }
     Ok(())
@@ -559,18 +537,17 @@ fn validate_webdav_key(
     json_obj: Option<&Map<String, Value>>,
     field_name: &str,
 ) -> Result<(), AppError> {
-    let cfg_root = config_str(conn, "root_path");
-    let candidate_path = if let Some(obj) = json_obj {
-        json_optional_alias_str(obj, "path", "root_path", field_name)?.unwrap_or("")
-    } else {
-        key
-    };
-    validate_path_string_safe(candidate_path, field_name)?;
-    if let Some(root_path) = cfg_root
-        && !path_within_base(candidate_path, root_path, false)
+    if json_obj.is_some() {
+        return Err(AppError::InvalidInput(format!(
+            "{field_name} path key must not be a JSON object"
+        )));
+    }
+    validate_path_string_safe(key, field_name)?;
+    if let Some(root_path) = config_str(conn, "root_path")
+        && !path_within_base(key, root_path, false)
     {
         return Err(AppError::InvalidInput(format!(
-            "{field_name} '{candidate_path}' escapes configured WebDAV root_path '{root_path}'"
+            "{field_name} '{key}' escapes configured WebDAV root_path '{root_path}'"
         )));
     }
     Ok(())
@@ -1371,5 +1348,90 @@ schemas = ["public"]
             validate_path_string_safe("%7B%22host%22%3A%22evil%22%7D", "selected_roots"),
             Err(AppError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn path_connectors_and_path_safety_reject_raw_json_objects_and_allow_brace_paths() {
+        let json_payloads = [
+            r#"{"host":"evil"}"#,
+            r#"{"schema":"a","schema":"b"}"#,
+            r#"{"schema":"hr"}"#,
+            r#"{"path":"/corp/hr"}"#,
+        ];
+
+        // Directly in validate_path_string_safe: every JSON object (iteration 0) is rejected.
+        for payload in json_payloads {
+            let err = validate_path_string_safe(payload, "selected_roots")
+                .expect_err(&format!("expected JSON object '{payload}' to be rejected"));
+            assert!(
+                matches!(err, AppError::InvalidInput(ref msg) if msg == "selected_roots path key must not be a JSON object"),
+                "unexpected error for '{payload}': {err:?}"
+            );
+        }
+        // Non-JSON brace strings continue to pass validate_path_string_safe.
+        assert!(validate_path_string_safe("{GUID}", "selected_roots").is_ok());
+        assert!(validate_path_string_safe("{1234-5678}/file.txt", "selected_roots").is_ok());
+
+        // Path-only connectors (both with and without configured base_path/prefix/root_path)
+        // must reject JSON object keys via parent_key and scope_override.
+        let path_conns = [
+            test_conn("ads-connector-smb", r#"share = "corp""#),
+            test_conn(
+                "ads-connector-smb",
+                r#"
+share = "corp"
+base_path = "/corp/hr"
+"#,
+            ),
+            test_conn("ads-connector-s3", r#"bucket = "corp-bucket""#),
+            test_conn(
+                "ads-connector-s3",
+                r#"
+bucket = "corp-bucket"
+prefix = "corp/hr"
+"#,
+            ),
+            test_conn("ads-connector-webdav", ""),
+            test_conn("ads-connector-webdav", r#"root_path = "/corp/hr""#),
+        ];
+
+        for conn in &path_conns {
+            for payload in json_payloads {
+                assert!(
+                    matches!(
+                        validate_parent_key_within_connection(conn, Some(payload)),
+                        Err(AppError::InvalidInput(_))
+                    ),
+                    "expected parent_key '{payload}' to be rejected for {} ({:?})",
+                    conn.plugin_id,
+                    conn.config
+                );
+                assert!(
+                    matches!(
+                        validate_scope_override_for_connection(conn, &scope(&[payload])),
+                        Err(AppError::InvalidInput(_))
+                    ),
+                    "expected selected_roots '{payload}' to be rejected for {} ({:?})",
+                    conn.plugin_id,
+                    conn.config
+                );
+            }
+        }
+
+        // Unscoped SMB/S3/WebDAV connections still accept non-JSON brace paths.
+        for conn in [&path_conns[0], &path_conns[2], &path_conns[4]] {
+            for valid_brace in ["{GUID}", "{1234-5678}/file.txt"] {
+                assert!(
+                    validate_parent_key_within_connection(conn, Some(valid_brace)).is_ok(),
+                    "expected parent_key '{valid_brace}' to pass for {}",
+                    conn.plugin_id
+                );
+                assert!(
+                    validate_scope_override_for_connection(conn, &scope(&[valid_brace])).is_ok(),
+                    "expected selected_roots '{valid_brace}' to pass for {}",
+                    conn.plugin_id
+                );
+            }
+        }
     }
 }
