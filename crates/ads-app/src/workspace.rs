@@ -313,20 +313,142 @@ pub struct DetectorCatalogEntry {
     pub source_kind: PackSourceKind,
 }
 
-/// Effective status of a [`DetectorCatalogEntry`] under a given [`ScanProfileConfig`].
+/// Localized metadata summary for a loaded `.adspack` container in the active workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstalledPackInfo {
+    /// Canonical pack identifier (`pack.pack_id()`).
+    pub pack_id: String,
+    /// Semantic version string (`pack.pack_version().to_string()`).
+    pub version: String,
+    /// Lowercase 64-character hex Ed25519 signing `key_id`.
+    pub key_id_hex: String,
+    /// Optional localized pack display name from FTL key `"pack-name"`.
+    pub display_name: Option<String>,
+    /// Optional localized pack description from FTL key `"pack-description"`.
+    pub description: Option<String>,
+    /// Optional localized pack publisher from FTL key `"pack-publisher"`.
+    pub publisher: Option<String>,
+    /// Filesystem path from which this `.adspack` was loaded.
+    pub file_path: PathBuf,
+    /// File size in bytes on disk (`0` if unavailable).
+    pub size_bytes: u64,
+    /// Pack origin kind (`builtin` or `external`).
+    pub source_kind: PackSourceKind,
+    /// Whether the pack passed Ed25519 trust verification (`!pack.is_untrusted()`).
+    pub trusted: bool,
+    /// Number of detectors defined in this pack.
+    pub detector_count: usize,
+}
+
+/// Kind of user-defined detection rule (`user_signatures`, `user_regexes`, or `user_dictionaries`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRuleKind {
+    /// Literal user signature (`category = "user_signature"`).
+    Signature,
+    /// Linear regex rule (`category = "user_regex"`).
+    Regex,
+    /// Dictionary rule (`category = "user_dictionary"`).
+    Dictionary,
+}
+
+impl UserRuleKind {
+    /// Returns the canonical category string matched against `ScanProfileConfig::disabled_categories`.
+    #[must_use]
+    pub const fn category_name(self) -> &'static str {
+        match self {
+            Self::Signature => "user_signature",
+            Self::Regex => "user_regex",
+            Self::Dictionary => "user_dictionary",
+        }
+    }
+}
+
+/// Profile-independent metadata for a user-defined rule passed to [`evaluate_user_rule_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRuleStatusInput {
+    /// Rule kind (`Signature`, `Regex`, or `Dictionary`).
+    pub kind: UserRuleKind,
+    /// Canonical rule key.
+    pub key: String,
+    /// Configured severity of the rule.
+    pub severity: ads_types::Severity,
+    /// Whether the rule's own `enabled` flag is `true`.
+    pub enabled: bool,
+}
+
+impl UserRuleStatusInput {
+    /// Constructs a [`UserRuleStatusInput`] from a [`ads_config::UserSignatureConfig`].
+    #[must_use]
+    pub fn from_signature(sig: &ads_config::UserSignatureConfig) -> Self {
+        Self {
+            kind: UserRuleKind::Signature,
+            key: sig.key.clone(),
+            severity: sig.severity,
+            enabled: sig.enabled,
+        }
+    }
+
+    /// Constructs a [`UserRuleStatusInput`] from a [`ads_config::UserRegexConfig`].
+    #[must_use]
+    pub fn from_regex(rule: &ads_config::UserRegexConfig) -> Self {
+        Self {
+            kind: UserRuleKind::Regex,
+            key: rule.key.clone(),
+            severity: rule.severity,
+            enabled: rule.enabled,
+        }
+    }
+
+    /// Constructs a [`UserRuleStatusInput`] from a [`ads_config::UserDictionaryConfig`].
+    #[must_use]
+    pub fn from_dictionary(dict: &ads_config::UserDictionaryConfig) -> Self {
+        Self {
+            kind: UserRuleKind::Dictionary,
+            key: dict.key.clone(),
+            severity: dict.severity,
+            enabled: dict.enabled,
+        }
+    }
+}
+
+/// Effective status of a [`DetectorCatalogEntry`] or [`UserRuleStatusInput`] under a [`ScanProfileConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DetectorProfileStatus {
-    /// Detector is enabled under the profile.
+    /// Detector or user rule is enabled under the profile.
     Enabled,
+    /// User rule has `enabled = false`.
+    DisabledByRuleFlag,
     /// Detector is excluded by `enabled_detectors` or `disabled_detectors`.
     DisabledByDetector,
-    /// Detector is excluded by `enabled_categories` or `disabled_categories`.
+    /// Detector or user rule is excluded by `enabled_categories` or `disabled_categories`.
     DisabledByCategory,
     /// Detector is excluded by `enabled_jurisdictions`.
     DisabledByJurisdiction,
-    /// Detector severity is strictly below `min_severity`.
+    /// Detector or user rule severity is strictly below `min_severity`.
     DisabledByMinSeverity,
+}
+
+/// Evaluates whether a user-defined rule (`user_signatures`, `user_regexes`, or `user_dictionaries`)
+/// is active under `profile`, mirroring [`crate::plan_options_for_sources_in_dir`] and
+/// [`DetectionPlan`] compilation semantics.
+#[must_use]
+pub fn evaluate_user_rule_status(
+    rule: &UserRuleStatusInput,
+    profile: &ScanProfileConfig,
+) -> DetectorProfileStatus {
+    if !rule.enabled {
+        return DetectorProfileStatus::DisabledByRuleFlag;
+    }
+    let category = rule.kind.category_name();
+    if profile.disabled_categories.iter().any(|c| c == category) {
+        return DetectorProfileStatus::DisabledByCategory;
+    }
+    if profile.min_severity.is_some_and(|min| rule.severity < min) {
+        return DetectorProfileStatus::DisabledByMinSeverity;
+    }
+    DetectorProfileStatus::Enabled
 }
 
 /// Evaluates whether a [`DetectorCatalogEntry`] is enabled or why it is disabled under `profile`.
@@ -737,6 +859,47 @@ impl Workspace {
     #[must_use]
     pub fn packs(&self) -> Arc<Vec<Arc<Pack>>> {
         Arc::clone(&self.state_swap.load().packs)
+    }
+
+    /// Returns localized metadata for all currently loaded `.adspack` containers in deterministic
+    /// order `(pack_id, version, file_path)`.
+    #[must_use]
+    pub fn list_packs(&self, locale: Option<&str>) -> Vec<InstalledPackInfo> {
+        let state = self.state_swap.load();
+        let effective_locale = locale.unwrap_or_else(|| self.localizer.locale());
+        let mut out: Vec<InstalledPackInfo> = state
+            .packs
+            .iter()
+            .enumerate()
+            .map(|(idx, pack)| {
+                let file_path = state.source_paths.get(idx).cloned().unwrap_or_default();
+                let size_bytes = if file_path.as_os_str().is_empty() {
+                    0
+                } else {
+                    std::fs::metadata(&file_path).map_or(0, |m| m.len())
+                };
+                InstalledPackInfo {
+                    pack_id: pack.pack_id().to_owned(),
+                    version: pack.pack_version().to_string(),
+                    key_id_hex: hex::encode(pack.key_id()),
+                    display_name: pack.localize(effective_locale, "pack-name"),
+                    description: pack.localize(effective_locale, "pack-description"),
+                    publisher: pack.localize(effective_locale, "pack-publisher"),
+                    file_path,
+                    size_bytes,
+                    source_kind: PackSourceKind::External,
+                    trusted: !pack.is_untrusted(),
+                    detector_count: pack.detector_count(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.pack_id
+                .cmp(&b.pack_id)
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+        });
+        out
     }
 
     /// Returns the profile-independent catalog of all capability-compatible detectors from

@@ -5,18 +5,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ads_config::{
-    SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanProfileConfig, ScanSpec, ScanSpecSource,
-    ScanTrigger,
+    ConnectorScopeOverride, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanProfileConfig, ScanSpec,
+    ScanSpecSource, ScanTrigger,
 };
 use ads_flow::{
     DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, FsDataSource, FsDiscoveryConfig,
     OpenObjectOptions, OpenedObject, STDIN_SOURCE_URI, StdinDataSource,
 };
-use ads_plugin_runtime::PluginConnectorAdapter;
+use ads_plugin_runtime::{ConnectorDiscoverContext, PluginConnectorAdapter};
 use ads_types::ReadPlan;
 
+use crate::connector_scope::validate_scope_override_for_connection;
 use crate::error::AppError;
-use crate::reveal::open_scan_connector;
 use crate::secrets::SecretResolver;
 use crate::uri::parse_file_uri_to_path;
 use crate::workspace::{LoadedPlanState, Workspace};
@@ -110,12 +110,42 @@ pub(super) struct ResolvedScanSource {
     pub(super) spec_source: ScanSpecSource,
 }
 
+fn apply_selected_roots_to_adapter(
+    adapter: Arc<PluginConnectorAdapter>,
+    plugin_id: &str,
+    selected_roots: Vec<String>,
+) -> Result<Arc<PluginConnectorAdapter>, AppError> {
+    if selected_roots.is_empty() {
+        return Ok(adapter);
+    }
+    if !adapter.capabilities().supports_multi_root() {
+        return Err(AppError::InvalidInput(format!(
+            "connector plugin '{plugin_id}' does not support multi-root scope_override (CAP_MULTI_ROOT)"
+        )));
+    }
+    match Arc::try_unwrap(adapter) {
+        Ok(inner) => Ok(Arc::new(inner.with_discover_context(
+            ConnectorDiscoverContext {
+                selected_roots,
+                ..ConnectorDiscoverContext::default()
+            },
+        ))),
+        Err(_) => Err(AppError::InvalidInput(String::from(
+            "cannot apply scope_override to a shared connector adapter instance",
+        ))),
+    }
+}
+
 pub(super) fn resolve_scan_source_with_spec(
     workspace: &Workspace,
     source: ScanSource,
     has_store: bool,
 ) -> Result<ResolvedScanSource, AppError> {
-    if let ScanSource::Connector { connection_id } = source {
+    if let ScanSource::Connector {
+        connection_id,
+        scope_override,
+    } = source
+    {
         let connections = workspace.connections();
         let conn = connections.get(&connection_id)?;
         if has_store {
@@ -135,20 +165,38 @@ pub(super) fn resolve_scan_source_with_spec(
                 )));
             }
         }
+        let normalized_roots = match scope_override.as_ref() {
+            Some(ov) if !ov.selected_roots.is_empty() => {
+                validate_scope_override_for_connection(&conn, ov)?
+            }
+            _ => Vec::new(),
+        };
         let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
         let opened = workspace.connector_registry().open_loaded_connection(
             &connections,
             conn,
             &secret_resolver,
         )?;
+        let adapter = apply_selected_roots_to_adapter(
+            opened.adapter,
+            &opened.plugin_id,
+            normalized_roots.clone(),
+        )?;
+        let persisted_override = if normalized_roots.is_empty() {
+            None
+        } else {
+            Some(ConnectorScopeOverride {
+                selected_roots: normalized_roots,
+            })
+        };
         let label = format!("{}://{}", opened.plugin_id, opened.connection_id);
         let spec_source = ScanSpecSource::Connector {
             plugin_id: opened.plugin_id,
             connection_id: opened.connection_id,
             config_redacted: opened.config_redacted,
-            scope_override: None,
+            scope_override: persisted_override,
         };
-        let boxed: Box<dyn DataSource + Send> = Box::new(SharedConnectorDataSource(opened.adapter));
+        let boxed: Box<dyn DataSource + Send> = Box::new(SharedConnectorDataSource(adapter));
         return Ok(ResolvedScanSource {
             source: boxed,
             target_labels: vec![label],
@@ -285,19 +333,37 @@ fn resolve_resume_source_from_spec(
         ScanSpecSource::Connector {
             plugin_id,
             connection_id,
+            scope_override,
             ..
         } => {
-            let opened = open_scan_connector(workspace, spec)?.ok_or_else(|| {
-                AppError::InvalidInput(format!(
-                    "scan '{scan_ulid}' connector '{plugin_id}' (connection '{connection_id}') could not be opened"
-                ))
-            })?;
+            let connections = workspace.connections();
+            let conn = connections.get(connection_id)?;
+            if conn.plugin_id != *plugin_id {
+                return Err(AppError::InvalidInput(format!(
+                    "connection '{}' references connector plugin '{}', expected '{}' from scan_spec.json",
+                    connection_id, conn.plugin_id, plugin_id
+                )));
+            }
+            let normalized_roots = match scope_override.as_ref() {
+                Some(ov) if !ov.selected_roots.is_empty() => {
+                    validate_scope_override_for_connection(&conn, ov)?
+                }
+                _ => Vec::new(),
+            };
+            let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
+            let opened = workspace.connector_registry().open_loaded_connection(
+                &connections,
+                conn,
+                &secret_resolver,
+            )?;
+            let adapter =
+                apply_selected_roots_to_adapter(opened.adapter, plugin_id, normalized_roots)?;
             let labels = if fallback_labels.is_empty() {
                 vec![format!("{plugin_id}://{connection_id}")]
             } else {
                 fallback_labels
             };
-            Ok((Box::new(SharedConnectorDataSource(opened.adapter)), labels))
+            Ok((Box::new(SharedConnectorDataSource(adapter)), labels))
         }
         ScanSpecSource::Custom { targets } => {
             if targets.iter().any(|t| t == STDIN_SOURCE_URI) {

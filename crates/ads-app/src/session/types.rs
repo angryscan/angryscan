@@ -39,6 +39,8 @@ pub enum ScanSource {
     Connector {
         /// Connection profile identifier or explicit `.toml` file path.
         connection_id: String,
+        /// Optional per-scan narrowing scope override (`selected_roots`).
+        scope_override: Option<ads_config::ConnectorScopeOverride>,
     },
 }
 
@@ -52,9 +54,13 @@ impl fmt::Debug for ScanSource {
                 .debug_struct("Custom")
                 .field("targets", targets)
                 .finish_non_exhaustive(),
-            Self::Connector { connection_id } => f
+            Self::Connector {
+                connection_id,
+                scope_override,
+            } => f
                 .debug_struct("Connector")
                 .field("connection_id", connection_id)
+                .field("scope_override", scope_override)
                 .finish(),
         }
     }

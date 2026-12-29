@@ -2221,6 +2221,7 @@ fn scan_source_connector_full_cycle_sanitizes_spec_pauses_and_resumes_with_plugi
         &ws,
         ScanSource::Connector {
             connection_id: String::from("s3-resume-conn"),
+            scope_override: None,
         },
         StartScanOptions {
             output: ScanOutputTarget::Store,
@@ -2901,6 +2902,7 @@ supports_test_connection = true
         &ws,
         ScanSource::Connector {
             connection_id: String::from("cdylib-conn"),
+            scope_override: None,
         },
         StartScanOptions {
             output: ScanOutputTarget::Store,
@@ -3489,6 +3491,7 @@ supports_test_connection = true
         &ws,
         ScanSource::Connector {
             connection_id: String::from("tab-conn"),
+            scope_override: None,
         },
         StartScanOptions {
             output: ScanOutputTarget::Store,

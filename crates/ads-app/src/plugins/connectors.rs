@@ -26,6 +26,10 @@ use crate::secrets::SecretResolver;
 pub trait ConnectorFactory: Send + Sync {
     /// Opens a live [`PluginConnectorAdapter`] for `(plugin_id, connection_id)` using ephemeral
     /// resolved JSON configuration bytes.
+    ///
+    /// Implementations MUST return a freshly allocated (uniquely owned) [`Arc<PluginConnectorAdapter>`]
+    /// rather than cloning a cached `Arc`, because per-scan `ConnectorScopeOverride` narrowing
+    /// attaches `ConnectorDiscoverContext` via `Arc::try_unwrap`.
     fn open(
         &self,
         plugin_id: &str,

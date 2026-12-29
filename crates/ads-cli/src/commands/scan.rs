@@ -590,11 +590,13 @@ fn build_scan_source(
         }
         return Ok(ScanSource::Connector {
             connection_id: conn_sel.clone(),
+            scope_override: None,
         });
     }
     if let Some(conn_sel) = job.and_then(|j| j.connection_id.as_deref()) {
         return Ok(ScanSource::Connector {
             connection_id: conn_sel.to_owned(),
+            scope_override: None,
         });
     }
 

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod connections;
+mod connector_scope;
 pub mod error;
 pub mod export;
 pub mod fingerprint;
@@ -38,11 +39,12 @@ pub use plugins::HttpTufTransport;
 pub use plugins::{
     BundleInstallReport, BundleModuleSummary, BundleVerificationReport, CompositeCustomValidator,
     ConnectorFactory, ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors,
-    LoadedWorkspaceEngines, OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
-    PluginUiFormSpec, RegistryCatalogModule, RegistryInitReport, RegistryInstallReport,
-    RegistryUpdateReport, TufMetadataStore, autoload_workspace_connectors_keyless,
-    autoload_workspace_engines_keyless, map_compile_warning, open_tuf_transport,
-    parse_registry_file_url, resolve_registry_candidates, try_registry_candidates,
+    LoadedWorkspaceEngines, OpenedConnection, PluginDependentsReport, PluginLoadWarning,
+    PluginService, PluginTrustSummary, PluginUiFormSpec, RegistryCatalogModule, RegistryInitReport,
+    RegistryInstallReport, RegistryUpdateReport, TufMetadataStore,
+    autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless, map_compile_warning,
+    open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
+    try_registry_candidates,
 };
 pub use reveal::{
     DEFAULT_DISTINCT_REVEAL_MAX_FALLBACK, DEFAULT_REVEAL_BATCH_CAP, DistinctRevealSkipReason,
@@ -65,8 +67,9 @@ pub use view::{
     ScanView, reconcile_interrupted_scans,
 };
 pub use workspace::{
-    DetectorCatalogEntry, DetectorProfileStatus, LoadedPlanState, Workspace, WorkspaceKeyRegistry,
-    WorkspaceOpenOptions, evaluate_detector_status,
+    DetectorCatalogEntry, DetectorProfileStatus, InstalledPackInfo, LoadedPlanState, UserRuleKind,
+    UserRuleStatusInput, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions,
+    evaluate_detector_status, evaluate_user_rule_status,
 };
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
@@ -99,7 +102,10 @@ pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
 pub use ads_pack::PackSourceKind;
 pub use ads_plugin::{PluginKind, UiFieldDescriptor};
-pub use ads_plugin_runtime::SharedSupervisorAttemptObserver;
+pub use ads_plugin_runtime::{
+    ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint, ConnectorListPage,
+    ConnectorListRequest, SharedSupervisorAttemptObserver,
+};
 pub use ads_reveal::{
     CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
     KeyProviderConfig, KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
