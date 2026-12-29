@@ -940,8 +940,8 @@ impl Workspace {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             *guard = None;
+            self.keys.clear();
         }
-        self.keys.clear();
         Ok(())
     }
 
@@ -964,12 +964,12 @@ impl Workspace {
             .unwrap_or(&key_handle.config.locale);
         let next_localizer = Localizer::new(effective_locale);
         let key_source = key_handle.key_source;
-        self.keys.insert(key_handle.master_key.clone());
         {
             let mut guard = self
                 .key_state
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
+            self.keys.insert(key_handle.master_key.clone());
             *guard = Some(ActiveKeyState {
                 master_key: key_handle.master_key,
                 key_source,
@@ -2102,6 +2102,22 @@ mod tests {
         let dbg_unlocked = format!("{ws:?}");
         assert!(dbg_unlocked.contains("unlocked: true"));
 
+        // 3b. Wrong passphrase on an already-unlocked workspace returns WrongPassphrase and preserves active key.
+        let wrong_while_unlocked = ws
+            .unlock_keys(Some("wrong-pass"), None)
+            .expect_err("wrong passphrase while unlocked");
+        assert_eq!(
+            wrong_while_unlocked.code(),
+            crate::AppErrorCode::WrongPassphrase
+        );
+        assert!(ws.is_unlocked());
+        assert_eq!(ws.active_key_id_opt(), Some(expected_key_id));
+        assert!(ws.key_registry().contains(&expected_key_id));
+        assert_eq!(
+            *ws.try_active_key().expect("active key preserved").key_id(),
+            expected_key_id
+        );
+
         // 4. lock_keys clears active key & registry, is idempotent, and preserves plan Arc.
         ws.lock_keys().expect("first lock_keys");
         assert!(!ws.is_unlocked());
@@ -2130,6 +2146,15 @@ mod tests {
         assert_eq!(ws.localizer().locale(), "ru");
         assert!(Arc::ptr_eq(&plan_before, &ws.plan()));
         assert!(Arc::ptr_eq(&state_before, &ws.plan_state()));
+
+        // 6. reload_config with corrupted config.toml returns Err and preserves previous config/localizer.
+        let cfg_before_corrupt = ws.config();
+        let loc_before_corrupt = ws.localizer();
+        std::fs::write(store.paths().config_file(), "not = [valid toml")
+            .expect("write corrupt config.toml");
+        assert!(ws.reload_config().is_err());
+        assert!(Arc::ptr_eq(&cfg_before_corrupt, &ws.config()));
+        assert!(Arc::ptr_eq(&loc_before_corrupt, &ws.localizer()));
     }
 
     #[test]

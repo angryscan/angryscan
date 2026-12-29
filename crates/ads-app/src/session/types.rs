@@ -225,6 +225,12 @@ pub struct StartScanOptions {
     pub export_include_value_hmac: bool,
     /// Optional human-readable display name persisted in `ScanMeta` and `ScanIndexEntry`.
     pub display_name: Option<String>,
+    /// Optional per-scan profile selector (`<id>` or `.toml` file path) compiled without mutating
+    /// [`crate::Workspace::active_profile`].
+    ///
+    /// When [`Self::retry_errored_from_scan`] is also set, `parent_spec.profile_snapshot` takes
+    /// precedence over `profile_selector`.
+    pub profile_selector: Option<String>,
     /// Per-scan list of `.adspack` identifiers disabled for this scan without mutating [`crate::Workspace`].
     pub disabled_packs: Vec<String>,
     /// Optional per-scan OCR toggle (`Some(false)` strips OCR extractors; `Some(true)` requires an active OCR extractor).
@@ -265,6 +271,7 @@ impl Default for StartScanOptions {
             export_out: None,
             export_include_value_hmac: false,
             display_name: None,
+            profile_selector: None,
             disabled_packs: Vec::new(),
             ocr_enabled: None,
             load_profile: None,
@@ -307,6 +314,7 @@ impl fmt::Debug for StartScanOptions {
             .field("export_out", &self.export_out)
             .field("export_include_value_hmac", &self.export_include_value_hmac)
             .field("display_name", &self.display_name)
+            .field("profile_selector", &self.profile_selector)
             .field("disabled_packs", &self.disabled_packs)
             .field("ocr_enabled", &self.ocr_enabled)
             .field("load_profile", &self.load_profile)

@@ -3957,3 +3957,86 @@ fn cli_scan_job_propagates_extended_job_config_fields_into_scan_meta_and_spec() 
         Some("Stdin Template")
     );
 }
+
+#[test]
+fn cli_scan_job_profile_selector_and_cli_profile_precedence() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let tok_fix = build_pack_fixture(tmp.path(), "tok", "ads.tok", TOKEN_YAML, "sec.api_token");
+    let ws = setup_workspace_with_packs(
+        tmp.path(),
+        &[("inn.adspack", &inn_fix), ("tok.adspack", &tok_fix)],
+    );
+
+    let ws_store = ads_config::WorkspaceStore::portable(&ws);
+    ws_store
+        .save_profile(&ads_config::ScanProfileConfig::default())
+        .unwrap();
+    ws_store
+        .save_profile(&ads_config::ScanProfileConfig {
+            id: String::from("strict"),
+            min_severity: Some(ads_app::Severity::Critical),
+            ..ads_config::ScanProfileConfig::default()
+        })
+        .unwrap();
+
+    let corpus = tmp.path().join("corpus");
+    write_file(
+        &corpus.join("doc.txt"),
+        "ИНН 500100732259\nTOK-A1B2C3D4\n".as_bytes(),
+    );
+
+    let job_path = tmp.path().join("strict-job.toml");
+    write_file(
+        &job_path,
+        format!(
+            "schema_version = 1\nid = \"strict_profile_job\"\ntargets = [\"{}\"]\nprofile = \"strict\"\n",
+            corpus.display()
+        )
+        .as_bytes(),
+    );
+
+    // 1. Without --profile, job.profile ("strict") is applied (only critical sec.api_token matches).
+    let job_only_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--job",
+        job_path.to_str().unwrap(),
+    ]);
+    assert!(
+        job_only_out.status.success(),
+        "scan --job (strict profile) failed: {}",
+        String::from_utf8_lossy(&job_only_out.stderr)
+    );
+    let job_only_json: Value = serde_json::from_slice(&job_only_out.stdout).unwrap();
+    assert_eq!(job_only_json["total_occurrences"].as_u64(), Some(1));
+    let job_only_ulid = job_only_json["scan_ulid"].as_str().unwrap();
+    let job_only_store =
+        ads_store::ScanStore::open_readonly(ws.join("scans").join(job_only_ulid)).unwrap();
+    assert_eq!(job_only_store.meta().scan_profile, "strict");
+
+    // 2. With --profile default, CLI flag takes precedence over job.profile ("strict") (both detectors match).
+    let override_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--job",
+        job_path.to_str().unwrap(),
+        "--profile",
+        "default",
+    ]);
+    assert!(
+        override_out.status.success(),
+        "scan --job --profile default failed: {}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    let override_json: Value = serde_json::from_slice(&override_out.stdout).unwrap();
+    assert_eq!(override_json["total_occurrences"].as_u64(), Some(2));
+    let override_ulid = override_json["scan_ulid"].as_str().unwrap();
+    let override_store =
+        ads_store::ScanStore::open_readonly(ws.join("scans").join(override_ulid)).unwrap();
+    assert_eq!(override_store.meta().scan_profile, "default");
+}

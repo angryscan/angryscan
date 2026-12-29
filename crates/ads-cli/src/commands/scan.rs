@@ -535,6 +535,7 @@ fn run_new_scan(
         job_id: job.map(|j| j.id.clone()),
         trigger: ads_app::ScanTrigger::Cli,
         object_telemetry_path: args.object_telemetry.clone(),
+        profile_selector: job.is_some().then(|| args.profile.clone()).flatten(),
         ..StartScanOptions::default()
     };
 

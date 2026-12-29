@@ -368,6 +368,22 @@ impl OpenedScan {
         Ok(findings)
     }
 
+    /// Reads Stage B [`FindingRecord`] items for `object_id` paired with their canonical 0-based
+    /// `ScanStore` indices in a single pass, optionally applying workspace `allowlist.toml`
+    /// `ignored_values` suppression when `ignore_allowlist` is `false`.
+    pub fn object_findings_with_canonical_indices(
+        &self,
+        object_id: u64,
+        ignore_allowlist: bool,
+    ) -> Result<Vec<(usize, FindingRecord)>, AppError> {
+        read_object_findings_with_canonical_indices(
+            &self.store,
+            object_id,
+            ignore_allowlist,
+            || self.load_allowlist(),
+        )
+    }
+
     /// Returns the number of persisted remediation events recorded for `object_id` in O(1).
     #[must_use]
     pub fn object_remediation_count(&self, object_id: u64) -> u64 {
@@ -630,6 +646,37 @@ fn filter_findings_with_allowlist(
     });
 }
 
+fn read_object_findings_with_canonical_indices<F>(
+    store: &ScanStore,
+    object_id: u64,
+    ignore_allowlist: bool,
+    load_allowlist: F,
+) -> Result<Vec<(usize, FindingRecord)>, AppError>
+where
+    F: FnOnce() -> Result<AllowlistConfig, AppError>,
+{
+    let findings = store.read_object_findings(object_id)?;
+    let mut indexed: Vec<(usize, FindingRecord)> = findings.into_iter().enumerate().collect();
+    if !ignore_allowlist {
+        let allowlist = load_allowlist()?;
+        if !allowlist.ignored_values.is_empty() {
+            let meta = store.meta();
+            let compiled = CompiledAllowlist::for_key_id(&allowlist, &meta.key_id);
+            if !compiled.is_empty() {
+                indexed.retain(|(_, finding)| {
+                    let det_key = resolve_manifest_detector_key(
+                        &finding.detector_key,
+                        finding.detector_id,
+                        &meta,
+                    );
+                    !compiled.matches(&finding.value_hmac, det_key)
+                });
+            }
+        }
+    }
+    Ok(indexed)
+}
+
 fn is_distinct_suppressed(
     value: &ads_store::StoredDistinctValue,
     meta: Option<&ScanMeta>,
@@ -866,26 +913,9 @@ impl<'a> ScanView<'a> {
         ignore_allowlist: bool,
     ) -> Result<Vec<(usize, FindingRecord)>, AppError> {
         let store = self.open_store_only(scan_ulid)?;
-        let findings = store.read_object_findings(object_id)?;
-        let mut indexed: Vec<(usize, FindingRecord)> = findings.into_iter().enumerate().collect();
-        if !ignore_allowlist {
-            let allowlist = self.registry.load_allowlist()?;
-            if !allowlist.ignored_values.is_empty() {
-                let meta = store.meta();
-                let compiled = CompiledAllowlist::for_key_id(&allowlist, &meta.key_id);
-                if !compiled.is_empty() {
-                    indexed.retain(|(_, finding)| {
-                        let det_key = resolve_manifest_detector_key(
-                            &finding.detector_key,
-                            finding.detector_id,
-                            &meta,
-                        );
-                        !compiled.matches(&finding.value_hmac, det_key)
-                    });
-                }
-            }
-        }
-        Ok(indexed)
+        read_object_findings_with_canonical_indices(&store, object_id, ignore_allowlist, || {
+            self.registry.load_allowlist()
+        })
     }
 
     /// Streams `distinct/p{00..63}.seg` for `scan_ulid` and returns a sorted page of

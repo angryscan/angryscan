@@ -186,6 +186,9 @@ pub fn apply_job_options_to_start_options(
     if base_options.display_name.is_none() {
         base_options.display_name.clone_from(&job.name);
     }
+    if base_options.profile_selector.is_none() {
+        base_options.profile_selector.clone_from(&job.profile);
+    }
     if base_options.read_plan.is_none() {
         base_options.read_plan = job.read_plan.map(|rp| rp.to_read_plan(1, 8, 65_536));
     }

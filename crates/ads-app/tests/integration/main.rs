@@ -2,6 +2,7 @@ mod allowlist_and_ema;
 mod batch_and_distinct_reveal;
 mod catalog_ui_and_concurrency;
 mod connections_and_secrets;
+mod desktop_host_foundation;
 mod engine_autoload;
 mod events_errors_and_tray;
 mod facade_integration_tests;
