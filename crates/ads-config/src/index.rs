@@ -14,8 +14,11 @@ use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::allowlist::ALLOWLIST_TEMP_PREFIX;
-use crate::atomic::write_json_atomic;
+use crate::atomic::{try_acquire_restricted_exclusive_lock, write_json_atomic};
 use crate::error::ConfigError;
+
+const TRIAGE_TEMP_PREFIX: &str = ".tmp_triage_";
+const TRIAGE_LOCK_FILE_NAME: &str = ".triage.lock";
 use crate::model::validate_optional_display_name;
 use crate::paths::{WorkspacePaths, validate_safe_id};
 
@@ -333,7 +336,19 @@ pub(crate) fn cleanup_orphaned_temp_files(
                 continue;
             };
             if matches!(meta.status, ScanLifecycleState::Completed) {
-                report.removed_temp_files += remove_temp_files_in_dir(&entry_dir)?;
+                report.removed_temp_files += remove_matching_files_in_dir(&entry_dir, |name| {
+                    is_orphan_temp_filename(name) && !name.starts_with(TRIAGE_TEMP_PREFIX)
+                })?;
+                if dir_has_matching_file(&entry_dir, |name| name.starts_with(TRIAGE_TEMP_PREFIX))?
+                    && let Some(_exclusive) = try_acquire_restricted_exclusive_lock(
+                        &entry_dir.join(TRIAGE_LOCK_FILE_NAME),
+                    )?
+                {
+                    report.removed_temp_files +=
+                        remove_matching_files_in_dir(&entry_dir, |name| {
+                            name.starts_with(TRIAGE_TEMP_PREFIX)
+                        })?;
+                }
                 report.removed_run_files += cleanup_completed_runs_dir(&entry_dir.join("runs"))?;
             }
         }
@@ -514,6 +529,7 @@ fn is_orphan_temp_filename(name: &str) -> bool {
         && name != ".registry.lock"
         && name != ".rules.lock"
         && name != ".allowlist.lock"
+        && name != ".triage.lock"
         && name != "vault.enc"
         && (name.starts_with(".tmp")
             || Path::new(name)
@@ -543,38 +559,6 @@ where
         }
     }
     Ok(false)
-}
-
-struct UnlockedLockHandle(fs::File);
-
-impl Drop for UnlockedLockHandle {
-    fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
-    }
-}
-
-fn try_acquire_restricted_exclusive_lock(
-    lock_path: &Path,
-) -> Result<Option<UnlockedLockHandle>, ConfigError> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts
-        .open(lock_path)
-        .map_err(|err| ConfigError::io(lock_path, err))?;
-    #[cfg(windows)]
-    ads_reveal::set_restricted_file_dacl(lock_path)
-        .map_err(|err| ConfigError::io(lock_path, std::io::Error::other(err.to_string())))?;
-    match FileExt::try_lock_exclusive(&file) {
-        Ok(true) => Ok(Some(UnlockedLockHandle(file))),
-        Ok(false) => Ok(None),
-        Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
-        Err(err) => Err(ConfigError::io(lock_path, err)),
-    }
 }
 
 fn is_real_dir(path: &Path) -> bool {

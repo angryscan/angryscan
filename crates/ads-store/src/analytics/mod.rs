@@ -60,11 +60,12 @@ impl ScanStore {
                 snapshot_generation: snapshot.generation,
             };
         }
+        let remediation_counts = self.remediation_counts_snapshot();
         query::query_objects_in_snapshot_with_context(
             &snapshot,
             request,
             value_hmac_rows.as_ref(),
-            |object_id| self.object_remediation_count(object_id),
+            |object_id| remediation_counts.get(&object_id).copied().unwrap_or(0),
         )
     }
 
@@ -184,11 +185,12 @@ impl ScanStore {
             return Ok(Vec::new());
         }
         let snapshot = self.live_index_snapshot();
+        let remediation_counts = self.remediation_counts_snapshot();
         if distinct_entries.len() == 1 {
             return Ok(materialize_bitmap_rows(
                 &distinct_entries[0].object_row_ids,
                 &snapshot,
-                |object_id| self.object_remediation_count(object_id),
+                |object_id| remediation_counts.get(&object_id).copied().unwrap_or(0),
             ));
         }
 
@@ -197,7 +199,7 @@ impl ScanStore {
             combined |= &entry.object_row_ids;
         }
         Ok(materialize_bitmap_rows(&combined, &snapshot, |object_id| {
-            self.object_remediation_count(object_id)
+            remediation_counts.get(&object_id).copied().unwrap_or(0)
         }))
     }
 }

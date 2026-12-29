@@ -1,10 +1,11 @@
 //! Atomic `NamedTempFile -> sync_all -> persist -> sync_dir` persistence helpers.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
 use ads_reveal::sync_dir;
+use fs4::fs_std::FileExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::{Builder as TempFileBuilder, NamedTempFile};
@@ -133,12 +134,11 @@ pub(crate) fn read_file_nofollow_bounded(
     opts.read(true);
 
     #[cfg(unix)]
-    {
-        let o_nofollow = unix_o_nofollow_flag();
-        if o_nofollow != 0 {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(o_nofollow);
-        }
+    let o_nofollow = unix_o_nofollow_flag();
+    #[cfg(unix)]
+    if o_nofollow != 0 {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(o_nofollow);
     }
 
     let file = opts.open(path).map_err(|err| {
@@ -158,7 +158,7 @@ pub(crate) fn read_file_nofollow_bounded(
         });
     }
     #[cfg(unix)]
-    {
+    if o_nofollow == 0 {
         use std::os::unix::fs::MetadataExt;
         if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
             return Err(ConfigError::InvalidConfig {
@@ -183,6 +183,131 @@ pub(crate) fn read_file_nofollow_bounded(
         });
     }
     Ok(bytes)
+}
+
+/// Exclusive lock handle on a restricted (`0o600` / owner-only DACL) lock file opened with
+/// symlink rejection (`symlink_metadata` + `O_NOFOLLOW`).
+pub(crate) struct RestrictedFileLock(fs::File);
+
+impl Drop for RestrictedFileLock {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn open_restricted_lock_file(lock_path: &Path) -> Result<fs::File, ConfigError> {
+    let pre_meta = match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(ConfigError::InvalidConfig {
+                    reason: format!(
+                        "lock file '{}' must not be a symbolic link",
+                        lock_path.display()
+                    ),
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(ConfigError::InvalidConfig {
+                    reason: format!("lock path '{}' is not a regular file", lock_path.display()),
+                });
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(ConfigError::io(lock_path, err)),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    let o_nofollow = unix_o_nofollow_flag();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        if o_nofollow != 0 {
+            opts.custom_flags(o_nofollow);
+        }
+    }
+
+    let file = opts.open(lock_path).map_err(|err| {
+        if is_symlink_loop_error(&err) {
+            ConfigError::InvalidConfig {
+                reason: format!(
+                    "lock file '{}' must not be a symbolic link",
+                    lock_path.display()
+                ),
+            }
+        } else {
+            ConfigError::io(lock_path, err)
+        }
+    })?;
+
+    let fmeta = file
+        .metadata()
+        .map_err(|err| ConfigError::io(lock_path, err))?;
+    if !fmeta.is_file() {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("lock path '{}' is not a regular file", lock_path.display()),
+        });
+    }
+    #[cfg(unix)]
+    if o_nofollow == 0
+        && let Some(lmeta) = pre_meta
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "lock file '{}' changed concurrently while opening",
+                    lock_path.display()
+                ),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pre_meta;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| ConfigError::io(lock_path, err))?;
+    }
+
+    Ok(file)
+}
+
+/// Acquires a blocking exclusive lock on a restricted lock file without following symlinks.
+pub(crate) fn acquire_restricted_exclusive_lock(
+    lock_path: &Path,
+) -> Result<RestrictedFileLock, ConfigError> {
+    let file = open_restricted_lock_file(lock_path)?;
+    FileExt::lock_exclusive(&file).map_err(|err| ConfigError::io(lock_path, err))?;
+    let guard = RestrictedFileLock(file);
+    #[cfg(windows)]
+    ads_reveal::set_restricted_file_dacl(lock_path)
+        .map_err(|err| ConfigError::io(lock_path, io::Error::other(err.to_string())))?;
+    Ok(guard)
+}
+
+/// Attempts a non-blocking exclusive lock on a restricted lock file without following symlinks.
+pub(crate) fn try_acquire_restricted_exclusive_lock(
+    lock_path: &Path,
+) -> Result<Option<RestrictedFileLock>, ConfigError> {
+    let file = open_restricted_lock_file(lock_path)?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(true) => {
+            let guard = RestrictedFileLock(file);
+            #[cfg(windows)]
+            ads_reveal::set_restricted_file_dacl(lock_path)
+                .map_err(|err| ConfigError::io(lock_path, io::Error::other(err.to_string())))?;
+            Ok(Some(guard))
+        }
+        Ok(false) => Ok(None),
+        Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(ConfigError::io(lock_path, err)),
+    }
 }
 
 /// Returns the platform `O_NOFOLLOW` open flag without requiring a `libc` dependency in `ads-config`.

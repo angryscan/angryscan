@@ -2071,3 +2071,79 @@ fn delete_profile_and_delete_job_remove_existing_ignore_missing_and_reject_inval
         Err(ConfigError::InvalidId { .. })
     ));
 }
+
+#[test]
+fn cleanup_orphaned_temp_files_respects_triage_lock_in_completed_scan() {
+    use fs4::fs_std::FileExt;
+
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let scan_ulid = "01JABCDEF0123456789ABCDEFG";
+    let scan_dir = store.paths().scans_dir().join(scan_ulid);
+    fs::create_dir_all(&scan_dir).expect("create completed scan dir");
+
+    let meta = serde_json::json!({
+        "schema_version": 1,
+        "scan_ulid": scan_ulid,
+        "started_at_ns": 1_700_000_000_000_000_000u64,
+        "finished_at_ns": 1_700_000_001_000_000_000u64,
+        "status": "Completed",
+        "epoch": 0,
+        "scan_profile": "default",
+        "read_plan": "Full",
+        "include_raw_values": false,
+        "targets": ["/tmp/data"]
+    });
+    fs::write(
+        scan_dir.join("meta.json"),
+        serde_json::to_vec_pretty(&meta).expect("serialize meta"),
+    )
+    .expect("write meta.json");
+
+    // Acquire exclusive .triage.lock to simulate an active triage.json write
+    let triage_lock_path = scan_dir.join(".triage.lock");
+    let triage_lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&triage_lock_path)
+        .expect("open .triage.lock");
+    assert!(
+        FileExt::try_lock_exclusive(&triage_lock_file).expect("lock .triage.lock"),
+        "expected exclusive lock on .triage.lock"
+    );
+
+    let inflight_triage_tmp = scan_dir.join(".tmp_triage_inflight1");
+    let other_orphan_tmp = scan_dir.join(".tmp_other_orphan");
+    fs::write(&inflight_triage_tmp, b"inflight triage").expect("write inflight triage tmp");
+    fs::write(&other_orphan_tmp, b"orphan other").expect("write other orphan tmp");
+
+    // While .triage.lock is held, .tmp_triage_* MUST survive while unrelated .tmp* is removed
+    let report_locked = store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup while .triage.lock held");
+    assert_eq!(report_locked.removed_temp_files, 1);
+    assert!(
+        inflight_triage_tmp.is_file(),
+        "in-flight .tmp_triage_* must NOT be removed while .triage.lock is held"
+    );
+    assert!(!other_orphan_tmp.exists());
+    assert!(triage_lock_path.is_file());
+
+    // Release .triage.lock -> orphaned .tmp_triage_* MUST now be removed
+    let _ = FileExt::unlock(&triage_lock_file);
+    drop(triage_lock_file);
+
+    let report_unlocked = store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup after .triage.lock released");
+    assert_eq!(report_unlocked.removed_temp_files, 1);
+    assert!(
+        !inflight_triage_tmp.exists(),
+        "orphaned .tmp_triage_* must be removed when .triage.lock is free"
+    );
+    assert!(triage_lock_path.is_file());
+}

@@ -463,8 +463,12 @@ where
         }
     }
 
+    let remediation_counts = store.remediation_counts_snapshot();
     store.for_each_object_checkpoint(|summary| {
-        let rem_count = store.object_remediation_count(summary.object_id);
+        let rem_count = remediation_counts
+            .get(&summary.object_id)
+            .copied()
+            .unwrap_or(0);
         let row = if summary.status == ObjectStatus::Clean {
             object_row_from_summary(&summary, rem_count)
         } else {
@@ -508,6 +512,7 @@ where
 {
     let snapshot = store.live_index_snapshot();
     let affected = collect_sorted_affected_rows(&snapshot);
+    let remediation_counts = store.remediation_counts_snapshot();
     let mut session = store.occ_read_session()?;
 
     for (object_id, row_id) in affected {
@@ -517,7 +522,7 @@ where
         let row = materialize_object_row(
             &row_ref,
             &snapshot,
-            store.object_remediation_count(object_id),
+            remediation_counts.get(&object_id).copied().unwrap_or(0),
         );
         let summary = session.object_summary(object_id);
         f(&row, summary.as_ref())?;
@@ -534,6 +539,7 @@ where
 {
     let snapshot = store.live_index_snapshot();
     let affected = collect_sorted_affected_rows(&snapshot);
+    let remediation_counts = store.remediation_counts_snapshot();
     let mut session = store.occ_read_session()?;
     let mut findings_buf = Vec::new();
 
@@ -544,7 +550,7 @@ where
         let row = materialize_object_row(
             &row_ref,
             &snapshot,
-            store.object_remediation_count(object_id),
+            remediation_counts.get(&object_id).copied().unwrap_or(0),
         );
         let (summary, occ_refs) = session.object_checkpoint_with_refs(object_id);
         session.read_findings_into(object_id, &occ_refs, &mut findings_buf)?;
@@ -560,6 +566,7 @@ where
 {
     let snapshot = store.live_index_snapshot();
     let affected = collect_sorted_affected_rows(&snapshot);
+    let remediation_counts = store.remediation_counts_snapshot();
     let mut session = store.occ_read_session()?;
 
     for (object_id, row_id) in affected {
@@ -569,7 +576,7 @@ where
         let row = materialize_object_row(
             &row_ref,
             &snapshot,
-            store.object_remediation_count(object_id),
+            remediation_counts.get(&object_id).copied().unwrap_or(0),
         );
         let (summary, occ_refs) = session.object_checkpoint_with_refs(object_id);
         let summary_ref = summary.as_ref();

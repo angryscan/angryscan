@@ -12,8 +12,8 @@ use crate::allowlist::{
     MAX_ALLOWLIST_PATHS, MAX_ALLOWLIST_VALUES, canonicalize_hex_32, validate_allowlist_glob,
 };
 use crate::atomic::{
-    read_file_nofollow_bounded, read_toml_file, write_atomic_bytes, write_toml_atomic,
-    write_toml_atomic_restricted,
+    RestrictedFileLock, acquire_restricted_exclusive_lock, read_file_nofollow_bounded,
+    read_toml_file, write_atomic_bytes, write_toml_atomic, write_toml_atomic_restricted,
 };
 use crate::error::ConfigError;
 use crate::index::{
@@ -99,16 +99,11 @@ impl WorkspaceStore {
         validate_config(config)
     }
 
-    fn acquire_allowlist_lock(&self) -> Result<FileLockGuard, ConfigError> {
+    fn acquire_allowlist_lock(&self) -> Result<RestrictedFileLock, ConfigError> {
         let config_dir = self.paths.config_dir();
         fs::create_dir_all(config_dir).map_err(|err| ConfigError::io(config_dir, err))?;
         let lock_path = self.paths.allowlist_lock_file();
-        let guard = FileLockGuard::acquire_exclusive_restricted(&lock_path)
-            .map_err(|err| ConfigError::io(&lock_path, err))?;
-        #[cfg(windows)]
-        ads_reveal::set_restricted_file_dacl(&lock_path)
-            .map_err(|err| ConfigError::io(&lock_path, std::io::Error::other(err.to_string())))?;
-        Ok(guard)
+        acquire_restricted_exclusive_lock(&lock_path)
     }
 
     fn load_allowlist_unlocked(&self) -> Result<AllowlistConfig, ConfigError> {

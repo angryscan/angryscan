@@ -447,6 +447,7 @@ impl ScanStore {
                 wal_truncated_bytes: 0,
                 persisted_summary: None,
                 lazy_remediation_counts: BTreeMap::new(),
+                has_remediations: AtomicBool::new(false),
                 governor,
                 telemetry,
                 encoder_dict: build_encoder_dictionary(),
@@ -537,6 +538,11 @@ impl ScanStore {
             1,
         ));
 
+        let has_remediations = if lazy_readonly {
+            !lazy_remediation_counts.is_empty()
+        } else {
+            !runtime.remediation_counts.is_empty()
+        };
         let meta_epoch = meta.epoch;
         Ok(Self {
             inner: Arc::new(StoreInner {
@@ -558,6 +564,7 @@ impl ScanStore {
                 wal_truncated_bytes,
                 persisted_summary,
                 lazy_remediation_counts,
+                has_remediations: AtomicBool::new(has_remediations),
                 governor,
                 telemetry: Arc::new(TelemetryTracker::new()),
                 encoder_dict: build_encoder_dictionary(),
@@ -659,6 +666,7 @@ impl ScanStore {
             normalize_distinct_spill_threshold(meta.distinct_spill_threshold_bytes);
         let restored_discard_seq = runtime.restored_discard_seq();
 
+        let has_remediations = !runtime.remediation_counts.is_empty();
         Ok(Self {
             inner: Arc::new(StoreInner {
                 scan_dir,
@@ -679,6 +687,7 @@ impl ScanStore {
                 wal_truncated_bytes: stream_summary.truncated_bytes,
                 persisted_summary: None,
                 lazy_remediation_counts: BTreeMap::new(),
+                has_remediations: AtomicBool::new(has_remediations),
                 governor,
                 telemetry,
                 encoder_dict: build_encoder_dictionary(),
@@ -820,6 +829,7 @@ impl ScanStore {
                 .or_insert(0);
             *entry = entry.saturating_add(1);
             runtime.remediation_events.push(event);
+            self.inner.has_remediations.store(true, Ordering::Release);
             runtime.remediation_counts.clone()
         };
 
@@ -832,6 +842,9 @@ impl ScanStore {
     /// Returns the number of persisted remediation events recorded for `object_id` in O(1).
     #[must_use]
     pub fn object_remediation_count(&self, object_id: u64) -> u64 {
+        if !self.inner.has_remediations.load(Ordering::Acquire) {
+            return 0;
+        }
         if self.inner.lazy_readonly {
             return self
                 .inner
@@ -848,6 +861,26 @@ impl ScanStore {
             .get(&object_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Returns a point-in-time snapshot of persisted remediation counts keyed by `object_id`.
+    ///
+    /// Lock-free when no remediation events have been recorded for this scan; otherwise acquires
+    /// `runtime` at most once so callers scanning many rows avoid per-row locking.
+    #[must_use]
+    pub fn remediation_counts_snapshot(&self) -> BTreeMap<u64, u64> {
+        if !self.inner.has_remediations.load(Ordering::Acquire) {
+            return BTreeMap::new();
+        }
+        if self.inner.lazy_readonly {
+            return self.inner.lazy_remediation_counts.clone();
+        }
+        self.inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remediation_counts
+            .clone()
     }
 
     /// Appends a [`WalRecord::RemediationEvent`] to `ledger/wal.seg` under a cross-process

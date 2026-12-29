@@ -1125,6 +1125,8 @@ fn record_remediation_event_full_concurrent_and_legacy_wal_open_readonly() {
 
     let ro_legacy = ScanStore::open_readonly(&scan_dir).expect("open_readonly with legacy wal");
     assert_eq!(ro_legacy.object_remediation_count(1), 7);
+    assert_eq!(ro_legacy.remediation_counts_snapshot().get(&1), Some(&7));
+    assert_eq!(ro_legacy.remediation_counts_snapshot().get(&2), Some(&6));
     assert_eq!(ro_legacy.remediation_events().len(), 13);
 }
 
@@ -1180,4 +1182,87 @@ fn object_flags_unknown_bit_and_snapshot_value_hmac_fail_closed() {
     );
     assert_eq!(direct.total_matches, 0);
     assert_eq!(direct.rows.len(), 0);
+}
+
+#[test]
+fn triage_entry_unknown_field_raw_value_quarantines_file() {
+    let valid_hmac = "a".repeat(64);
+
+    // Case 1: unknown field "raw_value" inside object_states
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = ScanStore::create(tmp.path(), make_config(), make_governor()).expect("create");
+        let scan_dir = store.scan_dir().to_path_buf();
+        store.finalize().expect("finalize");
+        drop(store);
+
+        let triage_path = scan_dir.join("triage.json");
+        let payload = serde_json::json!({
+            "schema_version": TRIAGE_SCHEMA_VERSION,
+            "object_states": {
+                "1": {
+                    "status": "reviewed",
+                    "updated_at_ns": 1_750_000_000_000u64,
+                    "raw_value": "secret-leak"
+                }
+            },
+            "value_states": {}
+        });
+        fs::write(
+            &triage_path,
+            serde_json::to_vec_pretty(&payload).expect("serialize"),
+        )
+        .expect("write triage.json");
+
+        let triage_store = ScanTriageStore::new(&scan_dir);
+        let loaded = triage_store.load().expect("load should quarantine");
+        assert_eq!(loaded.data, ScanTriageData::default());
+        match loaded.warning {
+            Some(TriageLoadWarning::CorruptFileQuarantined { corrupt_path, .. }) => {
+                assert_eq!(corrupt_path, scan_dir.join("triage.json.corrupt"));
+                assert!(corrupt_path.is_file());
+                assert!(!triage_path.exists());
+            }
+            other => panic!("expected CorruptFileQuarantined warning, got {other:?}"),
+        }
+    }
+
+    // Case 2: unknown field "raw_value" inside value_states
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = ScanStore::create(tmp.path(), make_config(), make_governor()).expect("create");
+        let scan_dir = store.scan_dir().to_path_buf();
+        store.finalize().expect("finalize");
+        drop(store);
+
+        let triage_path = scan_dir.join("triage.json");
+        let payload = serde_json::json!({
+            "schema_version": TRIAGE_SCHEMA_VERSION,
+            "object_states": {},
+            "value_states": {
+                valid_hmac: {
+                    "status": "false_positive",
+                    "updated_at_ns": 1_750_000_000_000u64,
+                    "raw_value": "secret-leak"
+                }
+            }
+        });
+        fs::write(
+            &triage_path,
+            serde_json::to_vec_pretty(&payload).expect("serialize"),
+        )
+        .expect("write triage.json");
+
+        let triage_store = ScanTriageStore::new(&scan_dir);
+        let loaded = triage_store.load().expect("load should quarantine");
+        assert_eq!(loaded.data, ScanTriageData::default());
+        match loaded.warning {
+            Some(TriageLoadWarning::CorruptFileQuarantined { corrupt_path, .. }) => {
+                assert_eq!(corrupt_path, scan_dir.join("triage.json.corrupt"));
+                assert!(corrupt_path.is_file());
+                assert!(!triage_path.exists());
+            }
+            other => panic!("expected CorruptFileQuarantined warning, got {other:?}"),
+        }
+    }
 }

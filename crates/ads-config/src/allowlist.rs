@@ -274,6 +274,11 @@ pub fn validate_allowlist_glob(glob: &str) -> Result<(), ConfigError> {
 
     while let Some(ch) = chars.next() {
         match ch {
+            '\\' => {
+                // Skip the escaped character so literal `\[`, `\{`, `\}`, `\\` do not trigger
+                // unclosed bracket/brace errors.
+                let _ = chars.next();
+            }
             '[' => {
                 // Character class: optional '!' or '^' negation, then at least one member char before ']'.
                 if matches!(chars.peek(), Some('!' | '^')) {
@@ -283,6 +288,14 @@ pub fn validate_allowlist_glob(glob: &str) -> Result<(), ConfigError> {
                 let mut prev_char: Option<char> = None;
                 let mut member_count: usize = 0;
                 while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        let Some(escaped) = chars.next() else {
+                            break;
+                        };
+                        prev_char = Some(escaped);
+                        member_count += 1;
+                        continue;
+                    }
                     if c == ']' {
                         if member_count == 0 {
                             return Err(ConfigError::InvalidConfig {

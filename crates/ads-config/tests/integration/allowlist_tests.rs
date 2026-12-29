@@ -517,8 +517,16 @@ fn crud_value_and_path_operations_idempotency_and_validation() {
             .expect("remove absent glob")
     );
 
-    // Valid character classes (ranges, leading/trailing '-') are accepted
-    for valid_glob in ["logs/[a-z]*.csv", "logs/[-a].csv", "logs/[a-].csv"] {
+    // Valid character classes (ranges, leading/trailing '-') and escaped metacharacters are accepted
+    for valid_glob in [
+        "logs/[a-z]*.csv",
+        "logs/[-a].csv",
+        "logs/[a-].csv",
+        r"foo\[bar.txt",
+        r"foo\{bar.txt",
+        r"foo\}bar.txt",
+        r"foo[\]]bar.txt",
+    ] {
         assert!(
             store.add_allowlist_path(valid_glob).expect("valid glob"),
             "expected valid glob={valid_glob:?} to be accepted"
@@ -583,5 +591,102 @@ fn cleanup_orphaned_temp_files_handles_allowlist_temps_and_preserves_inflight() 
     assert!(
         inflight_tmp.is_file(),
         "in-flight .tmp_allowlist_* must be preserved while .allowlist.lock is held"
+    );
+}
+
+#[test]
+fn concurrent_load_and_save_allowlist_does_not_fail_with_invalid_config() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+
+    let temp = TempDir::new().expect("temp dir");
+    let store = Arc::new(WorkspaceStore::portable(temp.path()));
+    store.init_dirs().expect("init dirs");
+
+    let mut initial = AllowlistConfig::default();
+    initial.ignored_paths.push(String::from("**/seed/**"));
+    store.save_allowlist(&initial).expect("initial save");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_store = Arc::clone(&store);
+    let reader_done = Arc::clone(&done);
+    let reader = thread::spawn(move || {
+        let mut reads = 0usize;
+        while !reader_done.load(Ordering::Acquire) || reads < 50 {
+            let loaded = reader_store
+                .load_allowlist()
+                .expect("concurrent load_allowlist must not fail with InvalidConfig");
+            assert_eq!(loaded.schema_version, CONFIG_SCHEMA_VERSION);
+            reads += 1;
+        }
+    });
+
+    for idx in 0..150usize {
+        let mut cfg = AllowlistConfig::default();
+        cfg.ignored_paths.push(format!("**/iter-{idx}/**"));
+        store.save_allowlist(&cfg).expect("save_allowlist");
+    }
+    done.store(true, Ordering::Release);
+    reader.join().expect("reader thread joined");
+}
+
+#[cfg(unix)]
+#[test]
+fn allowlist_lock_symlink_is_rejected_without_modifying_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = TempDir::new().expect("temp dir");
+    let store = WorkspaceStore::portable(temp.path());
+    store.init_dirs().expect("init dirs");
+
+    let target = temp.path().join("outside_target.txt");
+    fs::write(&target, b"untouched-content").expect("write target");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+    let lock_path = store.paths().allowlist_lock_file();
+    symlink(&target, &lock_path).expect("create symlink at .allowlist.lock");
+
+    // 1. save_allowlist must reject symlinked .allowlist.lock without touching target permissions/content
+    let err = store
+        .add_allowlist_path("**/secret/**")
+        .expect_err("symlinked .allowlist.lock must be rejected");
+    assert!(
+        matches!(err, ConfigError::InvalidConfig { .. }),
+        "expected InvalidConfig for symlinked .allowlist.lock, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(&target).expect("read target"),
+        b"untouched-content"
+    );
+    assert_eq!(
+        fs::metadata(&target)
+            .expect("target meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644,
+        "target file permissions must not be modified through symlinked .allowlist.lock"
+    );
+
+    // 2. cleanup_orphaned_temp_files with an orphan .tmp_allowlist_* must also reject symlinked lock
+    let orphan_tmp = store.paths().config_dir().join(".tmp_allowlist_orphan");
+    fs::write(&orphan_tmp, b"orphan").expect("write orphan tmp");
+    let cleanup_err = store
+        .cleanup_orphaned_temp_files()
+        .expect_err("cleanup must reject symlinked .allowlist.lock");
+    assert!(
+        matches!(cleanup_err, ConfigError::InvalidConfig { .. }),
+        "expected InvalidConfig from cleanup on symlinked .allowlist.lock, got {cleanup_err:?}"
+    );
+    assert_eq!(
+        fs::metadata(&target)
+            .expect("target meta after cleanup")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
     );
 }

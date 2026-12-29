@@ -2013,7 +2013,7 @@ fn pause_resume_preserves_has_unverified_findings_for_source_and_giant_checkpoin
             }
             let n = buf.len().min(self.data.len() - start);
             buf[..n].copy_from_slice(&self.data[start..start + n]);
-            if self.pause_on_first_read && self.reads.fetch_add(1, Ordering::AcqRel) == 1 {
+            if self.pause_on_first_read && self.reads.fetch_add(1, Ordering::AcqRel) >= 1 {
                 self.pause_signal.store(true, Ordering::Release);
             }
             Ok(n)

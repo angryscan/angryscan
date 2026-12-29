@@ -691,6 +691,7 @@ pub(crate) struct StoreInner {
     pub(crate) wal_truncated_bytes: u64,
     pub(crate) persisted_summary: Option<PersistedStoreSummary>,
     pub(crate) lazy_remediation_counts: BTreeMap<u64, u64>,
+    pub(crate) has_remediations: AtomicBool,
     pub(crate) governor: Arc<MemoryGovernor>,
     pub(crate) telemetry: Arc<TelemetryTracker>,
     pub(crate) encoder_dict: Arc<EncoderDictionary<'static>>,

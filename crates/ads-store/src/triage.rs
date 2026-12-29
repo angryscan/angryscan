@@ -11,7 +11,7 @@ use ads_reveal::sync_dir;
 use ads_types::{sanitize_connection_string, sanitize_uri};
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
+use tempfile::Builder as TempFileBuilder;
 
 /// Current schema version for `scans/<scan_ulid>/triage.json`.
 pub const TRIAGE_SCHEMA_VERSION: u32 = 1;
@@ -25,6 +25,7 @@ pub const MAX_TRIAGE_NOTE_BYTES: usize = 512;
 const TRIAGE_FILE_NAME: &str = "triage.json";
 const TRIAGE_CORRUPT_FILE_NAME: &str = "triage.json.corrupt";
 const TRIAGE_LOCK_FILE_NAME: &str = ".triage.lock";
+const TRIAGE_TEMP_PREFIX: &str = ".tmp_triage_";
 const SCAN_LOCK_FILE_NAME: &str = "scan.lock";
 const REDACTED: &str = "[REDACTED]";
 
@@ -95,6 +96,7 @@ pub enum TriageStatus {
 
 /// Persisted triage annotation for a single object or distinct value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriageEntry {
     /// Triage status.
     pub status: TriageStatus,
@@ -560,7 +562,9 @@ fn quarantine_corrupt_file(scan_dir: &Path, reason: String) -> io::Result<Triage
 fn write_triage_atomic(scan_dir: &Path, data: &ScanTriageData) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(data)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    let mut tmp = NamedTempFile::new_in(scan_dir)?;
+    let mut tmp = TempFileBuilder::new()
+        .prefix(TRIAGE_TEMP_PREFIX)
+        .tempfile_in(scan_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
