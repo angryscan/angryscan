@@ -2101,6 +2101,7 @@ fn cleanup_orphaned_temp_files_respects_triage_lock_in_completed_scan() {
         serde_json::to_vec_pretty(&meta).expect("serialize meta"),
     )
     .expect("write meta.json");
+    fs::write(scan_dir.join("scan.lock"), b"").expect("write scan.lock");
 
     // Acquire exclusive .triage.lock to simulate an active triage.json write
     let triage_lock_path = scan_dir.join(".triage.lock");

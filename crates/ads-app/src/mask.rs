@@ -818,10 +818,12 @@ impl<'a> MaskService<'a> {
         match fs::metadata(&source_path) {
             Err(err) => {
                 stale = true;
-                if err.kind() == ErrorKind::NotFound {
-                    push_unique_blocker(&mut blockers, MaskOutcome::AbortedSourceModified);
-                } else {
-                    push_unique_blocker(&mut blockers, MaskOutcome::IoError(err.to_string()));
+                if !items.is_empty() {
+                    if err.kind() == ErrorKind::NotFound {
+                        push_unique_blocker(&mut blockers, MaskOutcome::AbortedSourceModified);
+                    } else {
+                        push_unique_blocker(&mut blockers, MaskOutcome::IoError(err.to_string()));
+                    }
                 }
             }
             Ok(fs_meta) => {
@@ -830,14 +832,16 @@ impl<'a> MaskService<'a> {
                     use std::os::unix::fs::MetadataExt;
                     if fs_meta.nlink() > 1 {
                         multiply_linked = true;
-                        if !matches!(options.mode, MaskMode::Out { .. }) {
+                        if !items.is_empty() && !matches!(options.mode, MaskMode::Out { .. }) {
                             push_unique_blocker(&mut blockers, MaskOutcome::AbortedMultiplyLinked);
                         }
                     }
                 }
                 if is_local_metadata_stale(&fs_meta, summary.source_fingerprint.as_ref()) {
                     stale = true;
-                    push_unique_blocker(&mut blockers, MaskOutcome::AbortedSourceModified);
+                    if !items.is_empty() {
+                        push_unique_blocker(&mut blockers, MaskOutcome::AbortedSourceModified);
+                    }
                 }
 
                 if !items.is_empty() {

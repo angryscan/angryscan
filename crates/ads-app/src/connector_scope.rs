@@ -77,8 +77,14 @@ fn validate_key_within_connection_root(
         )));
     }
 
-    let parsed_json_obj = if key.starts_with('{') {
-        match serde_json::from_str::<Value>(key) {
+    let trimmed = key.trim();
+    let parsed_json_obj = if trimmed.starts_with('{') {
+        if key != trimmed {
+            return Err(AppError::InvalidInput(format!(
+                "{field_name} JSON object key must not have leading or trailing whitespace"
+            )));
+        }
+        match serde_json::from_str::<Value>(trimmed) {
             Ok(Value::Object(map)) => {
                 reject_forbidden_scope_json_value(&Value::Object(map.clone()), field_name)?;
                 Some(map)

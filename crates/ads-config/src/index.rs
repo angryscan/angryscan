@@ -339,15 +339,13 @@ pub(crate) fn cleanup_orphaned_temp_files(
                 report.removed_temp_files += remove_matching_files_in_dir(&entry_dir, |name| {
                     is_orphan_temp_filename(name) && !name.starts_with(TRIAGE_TEMP_PREFIX)
                 })?;
-                if dir_has_matching_file(&entry_dir, |name| name.starts_with(TRIAGE_TEMP_PREFIX))?
-                    && let Some(_exclusive) = try_acquire_restricted_exclusive_lock(
-                        &entry_dir.join(TRIAGE_LOCK_FILE_NAME),
-                    )?
-                {
-                    report.removed_temp_files +=
-                        remove_matching_files_in_dir(&entry_dir, |name| {
-                            name.starts_with(TRIAGE_TEMP_PREFIX)
-                        })?;
+                if dir_has_matching_file(&entry_dir, |name| name.starts_with(TRIAGE_TEMP_PREFIX))? {
+                    let Some(removed) =
+                        cleanup_completed_scan_triage_temps(&entry_dir, &meta_path)?
+                    else {
+                        continue;
+                    };
+                    report.removed_temp_files += removed;
                 }
                 report.removed_run_files += cleanup_completed_runs_dir(&entry_dir.join("runs"))?;
             }
@@ -358,6 +356,45 @@ pub(crate) fn cleanup_orphaned_temp_files(
         cleanup_mask_stage_dir(&paths.mask_stage_dir(), Duration::from_secs(60))?;
 
     Ok(report)
+}
+
+fn cleanup_completed_scan_triage_temps(
+    entry_dir: &Path,
+    meta_path: &Path,
+) -> Result<Option<usize>, ConfigError> {
+    let scan_lock_path = entry_dir.join("scan.lock");
+    let scan_lock_file = match OpenOptions::new().read(true).open(&scan_lock_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ConfigError::io(&scan_lock_path, err)),
+    };
+    let shared_acquired = match FileExt::try_lock_shared(&scan_lock_file) {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(err) if err.kind() == ErrorKind::WouldBlock => false,
+        Err(err) => return Err(ConfigError::io(&scan_lock_path, err)),
+    };
+    if !shared_acquired || !meta_path.is_file() {
+        let _ = FileExt::unlock(&scan_lock_file);
+        return Ok(None);
+    }
+    let triage_lock_path = entry_dir.join(TRIAGE_LOCK_FILE_NAME);
+    let removed = match try_acquire_restricted_exclusive_lock(&triage_lock_path) {
+        Ok(Some(_exclusive)) => {
+            remove_matching_files_in_dir(entry_dir, |name| name.starts_with(TRIAGE_TEMP_PREFIX))?
+        }
+        Ok(None) => 0,
+        Err(ConfigError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            let _ = FileExt::unlock(&scan_lock_file);
+            return Ok(None);
+        }
+        Err(err) => {
+            let _ = FileExt::unlock(&scan_lock_file);
+            return Err(err);
+        }
+    };
+    let _ = FileExt::unlock(&scan_lock_file);
+    Ok(Some(removed))
 }
 
 fn cleanup_mask_stage_dir(mask_stage_dir: &Path, grace: Duration) -> Result<usize, ConfigError> {
@@ -682,5 +719,84 @@ mod tests {
         assert!(!recount_dir.exists());
         assert!(!runs_dir.join("p00_e0_0.run").exists());
         assert!(other_dir.is_dir());
+    }
+
+    #[test]
+    fn cleanup_orphaned_temp_files_skips_triage_temp_when_scan_lock_missing_or_held() {
+        let temp = TempDir::new().expect("temp dir");
+        let paths = WorkspacePaths::portable(temp.path());
+        fs::create_dir_all(paths.scans_dir()).expect("create scans dir");
+
+        let mk_completed_scan = |ulid: &str| {
+            let dir = paths.scan_dir(ulid).expect("scan dir");
+            fs::create_dir_all(&dir).expect("create scan dir");
+            let meta = ScanIndexEntry {
+                scan_ulid: ulid.to_owned(),
+                started_at_ns: 1,
+                finished_at_ns: Some(2),
+                status: ScanLifecycleState::Completed,
+                epoch: 0,
+                scan_profile: String::from("default"),
+                read_plan: ReadPlan::Full,
+                untrusted_packs_allowed: false,
+                untrusted_pack_ids: Vec::new(),
+                include_raw_values: false,
+                targets: Vec::new(),
+                display_name: None,
+                retry_of_scan_ulid: None,
+            };
+            let mut val = serde_json::to_value(&meta).unwrap();
+            val.as_object_mut()
+                .unwrap()
+                .insert(String::from("schema_version"), serde_json::json!(1));
+            fs::write(dir.join("meta.json"), serde_json::to_vec(&val).unwrap())
+                .expect("write meta.json");
+            fs::write(dir.join(".tmp_triage_orphan"), b"orphan").expect("write triage tmp");
+            dir
+        };
+
+        // 1. Missing scan.lock -> must skip without creating .triage.lock
+        let dir_no_lock = mk_completed_scan("01JCLEAN000000000000000001");
+        // 2. Exclusively locked scan.lock (e.g. delete_scan in progress) -> must skip without creating .triage.lock
+        let dir_held_lock = mk_completed_scan("01JCLEAN000000000000000002");
+        let held_lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir_held_lock.join("scan.lock"))
+            .expect("open scan.lock");
+        FileExt::lock_exclusive(&held_lock_file).expect("lock_exclusive scan.lock");
+
+        // 3. Present and unlocked scan.lock -> must clean up .tmp_triage_orphan
+        let dir_unlocked = mk_completed_scan("01JCLEAN000000000000000003");
+        fs::write(dir_unlocked.join("scan.lock"), b"").expect("create unlocked scan.lock");
+
+        let report = cleanup_orphaned_temp_files(&paths).expect("cleanup");
+        assert_eq!(report.removed_temp_files, 1);
+
+        assert!(
+            dir_no_lock.join(".tmp_triage_orphan").is_file(),
+            "missing scan.lock must skip triage temp cleanup"
+        );
+        assert!(
+            !dir_no_lock.join(TRIAGE_LOCK_FILE_NAME).exists(),
+            "missing scan.lock must not create .triage.lock"
+        );
+
+        assert!(
+            dir_held_lock.join(".tmp_triage_orphan").is_file(),
+            "held scan.lock must skip triage temp cleanup"
+        );
+        assert!(
+            !dir_held_lock.join(TRIAGE_LOCK_FILE_NAME).exists(),
+            "held scan.lock must not create .triage.lock"
+        );
+
+        assert!(
+            !dir_unlocked.join(".tmp_triage_orphan").exists(),
+            "unlocked scan.lock must allow triage temp cleanup"
+        );
+        drop(held_lock_file);
     }
 }

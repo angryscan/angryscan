@@ -763,6 +763,7 @@ impl Workspace {
         FormatLocatorResolver::new()
             .with_stage_dir(self.paths().data_dir().join("tmp"))
             .with_delegates(self.locator_delegates.iter().cloned())
+            .with_governor(Arc::clone(&self.governor))
     }
 
     /// Returns the underlying [`WorkspaceStore`].

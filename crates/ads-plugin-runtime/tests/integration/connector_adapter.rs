@@ -1909,6 +1909,7 @@ fn v1_5_connector_list_children_pagination_cancel_and_limits() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn v1_5_connector_selected_roots_fail_closed_subsumption_and_traversal_rejection() {
     // 1. Fail-closed when plugin does not advertise CAP_MULTI_ROOT
     let no_multi = load_v15_connector(r#"{"no_multi_root":true}"#);
@@ -1999,6 +2000,9 @@ fn v1_5_connector_selected_roots_fail_closed_subsumption_and_traversal_rejection
         "C:/Windows/System32",
         r"\\server\share",
         "//server/share",
+        r#" {"bucket":"other-bucket","host":"169.254.169.254"}"#,
+        "\t{\"database\":\"other_db\"}",
+        r#"{"database":"prod"} "#,
     ];
     for bad in bad_roots {
         let err = validate_and_normalize_selected_roots(&[String::from(bad)])
@@ -2170,4 +2174,23 @@ fn plugin_connector_adapter_enforces_v1_5_guards_for_non_native_backends() {
         ),
         Err(ConnectorOpError::InvalidArgument(_))
     ));
+    for ws_json in [
+        r#" {"bucket":"other-bucket","host":"169.254.169.254"}"#,
+        "\t{\"database\":\"other_db\"}",
+        r#"{"database":"prod"} "#,
+    ] {
+        assert!(
+            matches!(
+                capable_adapter.list_children(
+                    &ConnectorListRequest {
+                        parent_key: Some(String::from(ws_json)),
+                        ..ConnectorListRequest::default()
+                    },
+                    None,
+                ),
+                Err(ConnectorOpError::InvalidArgument(_))
+            ),
+            "whitespace-padded JSON parent_key must be rejected: {ws_json:?}"
+        );
+    }
 }

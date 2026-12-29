@@ -406,7 +406,9 @@ impl<'a> RevealContextService<'a> {
                 .map(|v| &**v as &dyn CustomValidator)
         });
         let ws_provider = self.workspace.composite_source_provider();
-        let mut scan_connector_provider: Option<Option<Arc<dyn SourceLocatorProvider>>> = None;
+        let mut scan_connector_provider: Option<
+            Result<Option<Arc<dyn SourceLocatorProvider>>, String>,
+        > = None;
 
         let mut fallback_attempts = 0usize;
         let mut skipped_reasons = Vec::new();
@@ -472,31 +474,27 @@ impl<'a> RevealContextService<'a> {
             {
                 ws_provider.clone()
             } else {
-                if scan_connector_provider.is_none() {
+                let cached = scan_connector_provider.get_or_insert_with(|| {
                     let opened = match self.workspace.store().try_load_scan_spec(scan_ulid) {
                         Ok(Some(spec)) => open_scan_source_provider(self.workspace, &spec),
                         Ok(None) => Ok(None),
                         Err(err) => Err(AppError::from(err)),
                     };
-                    match opened {
-                        Ok(provider) => scan_connector_provider = Some(provider),
-                        Err(err) => {
-                            let reason = sanitize_error_or_detail_text(&err.to_string());
-                            skipped_reasons.push(DistinctRevealSkipReason {
-                                object_id: candidate.object_id,
-                                uri: sanitized_uri,
-                                reason: reason.clone(),
-                            });
-                            fallback_attempts += 1;
-                            last_outcome = RevealContextOutcome::IoError(reason);
-                            continue;
-                        }
+                    opened.map_err(|err| sanitize_error_or_detail_text(&err.to_string()))
+                });
+                match cached {
+                    Ok(provider) => provider.clone().or_else(|| ws_provider.clone()),
+                    Err(reason) => {
+                        skipped_reasons.push(DistinctRevealSkipReason {
+                            object_id: candidate.object_id,
+                            uri: sanitized_uri,
+                            reason: reason.clone(),
+                        });
+                        fallback_attempts += 1;
+                        last_outcome = RevealContextOutcome::IoError(reason.clone());
+                        continue;
                     }
                 }
-                scan_connector_provider
-                    .as_ref()
-                    .and_then(Clone::clone)
-                    .or_else(|| ws_provider.clone())
             };
 
             let parsed_path = if is_non_file_uri(&summary.uri) {

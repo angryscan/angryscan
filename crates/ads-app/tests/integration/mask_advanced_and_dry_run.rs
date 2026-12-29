@@ -1672,3 +1672,50 @@ fn enriched_remediation_event_recorded_in_wal_and_object_row_count() {
     assert_eq!(page.rows.len(), 1);
     assert!(page.rows[0].remediation_count >= 1);
 }
+
+#[test]
+fn dry_run_stale_local_file_with_zero_matching_findings_has_no_blockers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = setup_workspace(&tmp.path().join("ws"), 46);
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let stale_path = data_dir.join("stale_filtered.txt");
+    fs::write(&stale_path, "inn=770708389312\n").expect("write stale_filtered.txt");
+
+    let scan_outcome = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan");
+    let scan_ulid = scan_outcome.scan_ulid.expect("scan_ulid");
+
+    // Modify file after scan so it is stale.
+    fs::write(&stale_path, "inn=000000000000 modified\n").expect("modify stale_filtered.txt");
+
+    // Filter to a detector that matches 0 findings in this object.
+    let mut opts = MaskRequestOptions::new(MaskMode::DryRun);
+    opts.detector_keys = vec![String::from("test.card")];
+
+    let obj = ws
+        .mask_service()
+        .dry_run_object(&scan_ulid, 1, &opts)
+        .expect("dry_run_object");
+    assert!(obj.stale, "stale informational flag must remain true");
+    assert_eq!(obj.planned_replacements, 0);
+    assert!(
+        obj.blockers.is_empty(),
+        "stale local file with 0 matching findings must not emit blockers, got {:?}",
+        obj.blockers
+    );
+
+    let summary = ws
+        .mask_service()
+        .dry_run_scan(&scan_ulid, &opts)
+        .expect("dry_run_scan");
+    assert_eq!(summary.blocked_objects, 0);
+    assert_eq!(summary.stale_objects, 1);
+}

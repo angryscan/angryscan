@@ -276,64 +276,17 @@ pub fn validate_allowlist_glob(glob: &str) -> Result<(), ConfigError> {
         match ch {
             '\\' => {
                 // Skip the escaped character so literal `\[`, `\{`, `\}`, `\\` do not trigger
-                // unclosed bracket/brace errors.
-                let _ = chars.next();
-            }
-            '[' => {
-                // Character class: optional '!' or '^' negation, then at least one member char before ']'.
-                if matches!(chars.peek(), Some('!' | '^')) {
-                    let _ = chars.next();
-                }
-                let mut closed = false;
-                let mut prev_char: Option<char> = None;
-                let mut member_count: usize = 0;
-                while let Some(c) = chars.next() {
-                    if c == '\\' {
-                        let Some(escaped) = chars.next() else {
-                            break;
-                        };
-                        prev_char = Some(escaped);
-                        member_count += 1;
-                        continue;
-                    }
-                    if c == ']' {
-                        if member_count == 0 {
-                            return Err(ConfigError::InvalidConfig {
-                                reason: format!(
-                                    "invalid allowlist glob '{glob}': empty character class '[]'"
-                                ),
-                            });
-                        }
-                        closed = true;
-                        break;
-                    }
-                    if c == '-'
-                        && let Some(start) = prev_char
-                        && let Some(&end) = chars.peek()
-                        && end != ']'
-                    {
-                        let _ = chars.next();
-                        if start > end {
-                            return Err(ConfigError::InvalidConfig {
-                                reason: format!(
-                                    "invalid allowlist glob '{glob}': reversed character range '{start}-{end}'"
-                                ),
-                            });
-                        }
-                        prev_char = None;
-                        member_count += 2;
-                        continue;
-                    }
-                    prev_char = Some(c);
-                    member_count += 1;
-                }
-                if !closed {
+                // unclosed bracket/brace errors; reject a dangling trailing backslash.
+                if chars.next().is_none() {
                     return Err(ConfigError::InvalidConfig {
                         reason: format!(
-                            "invalid allowlist glob '{glob}': unclosed character class '['"
+                            "invalid allowlist glob '{glob}': trailing escape character '\\'"
                         ),
                     });
                 }
+            }
+            '[' => {
+                validate_allowlist_char_class(glob, &mut chars)?;
             }
             '{' => {
                 brace_depth = brace_depth.saturating_add(1);
@@ -356,6 +309,75 @@ pub fn validate_allowlist_glob(glob: &str) -> Result<(), ConfigError> {
         });
     }
 
+    Ok(())
+}
+
+fn validate_allowlist_char_class(
+    glob: &str,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<(), ConfigError> {
+    // Character class: optional '!' or '^' negation, then at least one member char before ']'.
+    if matches!(chars.peek(), Some('!' | '^')) {
+        let _ = chars.next();
+    }
+    let mut closed = false;
+    let mut prev_char: Option<char> = None;
+    let mut member_count: usize = 0;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let Some(escaped) = chars.next() else {
+                return Err(ConfigError::InvalidConfig {
+                    reason: format!(
+                        "invalid allowlist glob '{glob}': trailing escape character '\\'"
+                    ),
+                });
+            };
+            prev_char = Some(escaped);
+            member_count += 1;
+            continue;
+        }
+        if c == ']' {
+            if member_count == 0 {
+                return Err(ConfigError::InvalidConfig {
+                    reason: format!("invalid allowlist glob '{glob}': empty character class '[]'"),
+                });
+            }
+            closed = true;
+            break;
+        }
+        if c == '-'
+            && let Some(start) = prev_char
+            && let Some(&next_c) = chars.peek()
+            && next_c != ']'
+        {
+            let _ = chars.next();
+            let end = if next_c == '\\' {
+                let Some(escaped) = chars.next() else {
+                    break;
+                };
+                escaped
+            } else {
+                next_c
+            };
+            if start > end {
+                return Err(ConfigError::InvalidConfig {
+                    reason: format!(
+                        "invalid allowlist glob '{glob}': reversed character range '{start}-{end}'"
+                    ),
+                });
+            }
+            prev_char = None;
+            member_count += 2;
+            continue;
+        }
+        prev_char = Some(c);
+        member_count += 1;
+    }
+    if !closed {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("invalid allowlist glob '{glob}': unclosed character class '['"),
+        });
+    }
     Ok(())
 }
 

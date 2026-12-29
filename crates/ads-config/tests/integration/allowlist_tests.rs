@@ -526,6 +526,8 @@ fn crud_value_and_path_operations_idempotency_and_validation() {
         r"foo\{bar.txt",
         r"foo\}bar.txt",
         r"foo[\]]bar.txt",
+        r"foo[a\-z]bar.txt",
+        r"foo[A-\]]bar.txt",
     ] {
         assert!(
             store.add_allowlist_path(valid_glob).expect("valid glob"),
@@ -545,6 +547,10 @@ fn crud_value_and_path_operations_idempotency_and_validation() {
         "[9-0]",
         "{a,b",
         "a}",
+        r"foo[A-\]bar.txt",
+        r"foo[a-\",
+        r"foo[a\",
+        r"foo\",
     ] {
         assert!(
             matches!(

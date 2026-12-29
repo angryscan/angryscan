@@ -751,3 +751,140 @@ fn reveal_distinct_value_hmac_handles_io_fallback_value_changed_key_unavailable_
         "max_fallback_files=100 must clamp to 20"
     );
 }
+
+#[test]
+fn reveal_distinct_value_hmac_caches_connector_open_error_across_candidates() {
+    use ads_app::{ConnectionConfig, ConnectionService, ConnectorFactory};
+    use ads_config::{
+        CONFIG_SCHEMA_VERSION, SCAN_SPEC_SCHEMA_VERSION, ScanProfileConfig, ScanSpec,
+        ScanSpecSource,
+    };
+    use ads_plugin_runtime::PluginConnectorAdapter;
+    use ads_sink::ScanTrigger;
+    use ads_types::ReadPlan;
+
+    struct CountingFailingFactory {
+        open_calls: Arc<AtomicUsize>,
+    }
+
+    impl ConnectorFactory for CountingFailingFactory {
+        fn open(
+            &self,
+            _plugin_id: &str,
+            _connection_id: &str,
+            _runtime_config_json: &[u8],
+        ) -> Result<Arc<PluginConnectorAdapter>, AppError> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            Err(AppError::InvalidInput(String::from(
+                "connector plugin blocked or unavailable",
+            )))
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_root = tmp.path().join("ws_cached_err");
+    let shared_body = b"owner cached.error@distinct.example here".to_vec();
+    let items: Vec<(String, Vec<u8>)> = (0..5)
+        .map(|i| (format!("s3://err-bucket/f{i:02}.txt"), shared_body.clone()))
+        .collect();
+
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    let store = WorkspaceStore::portable(&ws_root);
+    store.init_dirs().expect("init_dirs");
+    let sk = signing_key(99);
+    fs::write(
+        store.paths().packs_dir().join("email.adspack"),
+        build_email_pack_bytes(&sk),
+    )
+    .expect("write pack");
+    store
+        .save_trust(&TrustConfig {
+            schema_version: 1,
+            use_builtin_keys: false,
+            trusted_pubkeys: vec![hex::encode(sk.verifying_key().as_bytes())],
+        })
+        .expect("save trust");
+    let conn = ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("conn-err"),
+        plugin_id: String::from("ads-connector-s3"),
+        ..ConnectionConfig::default()
+    };
+    ConnectionService::new(&store)
+        .create(&conn)
+        .expect("create conn");
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_root);
+    open_opts.keystore_backend = Some(Box::new(InMemoryKeystoreBackend::new()));
+    open_opts.connector_factories.insert(
+        String::from("ads-connector-s3"),
+        Arc::new(CountingFailingFactory {
+            open_calls: Arc::clone(&open_calls),
+        }),
+    );
+    let ws = Workspace::open(open_opts).expect("open workspace");
+
+    let scan_ulid = start_scan(
+        &ws,
+        ScanSource::Custom {
+            source: Box::new(InMemoryRemoteSource { items }),
+            targets: vec![String::from("s3://err-bucket")],
+        },
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan")
+    .scan_ulid
+    .expect("scan_ulid");
+
+    // Persist a connector ScanSpec so reveal_distinct_value_hmac invokes open_scan_source_provider.
+    let spec = ScanSpec {
+        schema_version: SCAN_SPEC_SCHEMA_VERSION,
+        source: ScanSpecSource::Connector {
+            plugin_id: String::from("ads-connector-s3"),
+            connection_id: String::from("conn-err"),
+            config_redacted: serde_json::json!({}),
+            scope_override: None,
+        },
+        profile_snapshot: ScanProfileConfig::default(),
+        packs_snapshot: Vec::new(),
+        untrusted_packs_allowed: false,
+        read_plan: ReadPlan::Full,
+        include_raw_values: false,
+        store_context_radius: None,
+        object_stall_timeout_secs: None,
+        distinct_spill_threshold_bytes: 1024,
+        job_id: None,
+        trigger: ScanTrigger::Manual,
+        disabled_packs: Vec::new(),
+        ocr_enabled: None,
+        load_profile: None,
+    };
+    ws.store()
+        .save_scan_spec(&scan_ulid, &spec)
+        .expect("save scan spec");
+
+    let scan_store = ScanStore::open_readonly(ws.paths().scan_dir(&scan_ulid).unwrap()).unwrap();
+    let target_hmac = scan_store.read_object_findings(1).unwrap()[0].value_hmac;
+
+    let res = ws
+        .reveal_service()
+        .reveal_distinct_value_hmac(
+            &scan_ulid,
+            target_hmac,
+            5,
+            &RevealContextOptions {
+                mode: ContextDisplayMode::Raw,
+                ..RevealContextOptions::default()
+            },
+            &|| false,
+        )
+        .expect("reveal_distinct_value_hmac");
+    assert_eq!(res.fallback_attempts, 5);
+    assert_eq!(
+        open_calls.load(Ordering::SeqCst),
+        1,
+        "connector open error must be cached after the first failure"
+    );
+}

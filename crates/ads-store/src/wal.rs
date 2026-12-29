@@ -44,7 +44,7 @@ pub struct RemediationEvent {
     /// Detector keys targeted by this remediation, if recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub detector_keys: Vec<String>,
-    /// Number of distinct `value_hmac` filters applied, if any.
+    /// Number of distinct `value_hmac` values among the masked findings of this object.
     #[serde(default)]
     pub value_hmac_count: u64,
     /// Number of findings/objects excluded from this remediation.

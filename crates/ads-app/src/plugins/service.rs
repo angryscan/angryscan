@@ -578,6 +578,12 @@ impl<'a> PluginService<'a> {
                 Ok(text) => match serde_json::from_str::<ScanIndex>(&text) {
                     Ok(index) => {
                         for entry in index.entries {
+                            if let Err(err) = self.store.paths().scan_dir(&entry.scan_ulid) {
+                                diagnostics.push(sanitize_error_or_detail_text(&format!(
+                                    "scans/index.json: skipping invalid scan_ulid ({err})"
+                                )));
+                                continue;
+                            }
                             if is_active_or_paused(entry.status) {
                                 index_active_ulids.insert(entry.scan_ulid.clone());
                                 candidate_ulids.insert(entry.scan_ulid);
@@ -635,7 +641,15 @@ impl<'a> PluginService<'a> {
         }
 
         for ulid in candidate_ulids {
-            let entry_dir = scans_dir.join(&ulid);
+            let entry_dir = match self.store.paths().scan_dir(&ulid) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    diagnostics.push(sanitize_error_or_detail_text(&format!(
+                        "scans: skipping invalid scan_ulid ({err})"
+                    )));
+                    continue;
+                }
+            };
             if let Ok(dir_meta) = fs::symlink_metadata(&entry_dir)
                 && dir_meta.file_type().is_symlink()
             {
@@ -745,8 +759,10 @@ impl<'a> PluginService<'a> {
         if let Ok(core_ver) = host_core_version()
             && let Ok(text) = read_nofollow_bounded_utf8(&manifest_path, MAX_DEPENDENTS_FILE_BYTES)
             && let Ok(manifest) = PluginManifest::from_toml_str(&text, &core_ver)
-            && manifest.kind == PluginKind::Exporter
         {
+            if manifest.kind != PluginKind::Exporter {
+                return formats;
+            }
             formats.insert(plugin_id.to_owned());
             for cap in &manifest.capabilities {
                 if let Some(fmt) = cap

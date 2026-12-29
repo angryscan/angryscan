@@ -325,16 +325,23 @@ fn check_path_key_safe(key: &str, field_name: &str) -> Result<bool, ConnectorOpE
         )));
     }
     // Structured DB/NoSQL JSON object keys are validated for raw and JSON-escaped NUL/CRLF.
-    if key.starts_with('{')
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(key)
-        && val.is_object()
-    {
-        if json_value_has_forbidden_control(&val) {
+    let trimmed = key.trim();
+    if trimmed.starts_with('{') {
+        if key != trimmed {
             return Err(ConnectorOpError::InvalidArgument(format!(
-                "{field_name} JSON object contains forbidden control character (NUL/CR/LF)"
+                "{field_name} JSON object key must not have leading or trailing whitespace"
             )));
         }
-        return Ok(true);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && val.is_object()
+        {
+            if json_value_has_forbidden_control(&val) {
+                return Err(ConnectorOpError::InvalidArgument(format!(
+                    "{field_name} JSON object contains forbidden control character (NUL/CR/LF)"
+                )));
+            }
+            return Ok(true);
+        }
     }
 
     let check_variant = |candidate: &str| -> Result<(), ConnectorOpError> {

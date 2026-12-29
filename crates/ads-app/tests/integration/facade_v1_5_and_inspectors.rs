@@ -309,14 +309,21 @@ fn list_children_with_registry_returns_page_checks_capability_and_parent_bounds(
     assert_eq!(backend.list_calls.load(Ordering::SeqCst), 1);
 
     // parent_key outside connection prefix must be rejected without calling backend
-    let escape_req = ConnectorListRequest {
-        parent_key: Some(String::from("corp/hr2/secret")),
-        ..ConnectorListRequest::default()
-    };
-    let err = svc
-        .list_children_with_registry("s3-hr", &escape_req, &registry, &resolver, None)
-        .expect_err("out-of-root parent_key must fail");
-    assert!(matches!(err, AppError::InvalidInput(_)));
+    for bad_parent in [
+        "corp/hr2/secret",
+        r#" {"bucket":"other-bucket","host":"169.254.169.254"}"#,
+        "\t{\"database\":\"other_db\"}",
+        r#"{"bucket":"corp-bucket","prefix":"corp/hr"} "#,
+    ] {
+        let escape_req = ConnectorListRequest {
+            parent_key: Some(String::from(bad_parent)),
+            ..ConnectorListRequest::default()
+        };
+        let err = svc
+            .list_children_with_registry("s3-hr", &escape_req, &registry, &resolver, None)
+            .expect_err(&format!("bad parent_key {bad_parent:?} must fail"));
+        assert!(matches!(err, AppError::InvalidInput(_)));
+    }
     assert_eq!(backend.list_calls.load(Ordering::SeqCst), 1);
 
     // v1.4 connector without CAP_LIST_CHILDREN must fail cleanly
@@ -777,6 +784,12 @@ fn connector_scope_override_fails_closed_without_multi_root_and_enforces_all_10_
         ("c-s3", &[r#"{"prefix":"corp/hr/a","path":"finance/"}"#]),
         ("c-s3", &[r#"{"path":"//evil/share"}"#]),
         ("c-s3", &[r#"{"path":"C:\\Windows"}"#]),
+        (
+            "c-s3",
+            &[r#" {"bucket":"other-bucket","host":"169.254.169.254"}"#],
+        ),
+        ("c-s3", &[r#"{"bucket":"bkt","prefix":"corp/hr"} "#]),
+        ("c-pg", &["\t{\"database\":\"other_db\"}"]),
         ("c-webdav", &["https://evil.host/x"]),
         ("c-webdav", &["/docs/finance"]),
         ("c-webdav", &[r#"{"path":"/docs/hr","root_path":"/other"}"#]),
@@ -1223,6 +1236,120 @@ fn plugin_dependents_finds_connections_jobs_scans_and_handles_corrupt_symlink_ov
         .dependents("ads-engine-vs")
         .expect("dependents engine");
     assert_eq!(rep_eng.active_or_paused_scan_ulids, vec![ulid_running]);
+}
+
+#[test]
+fn plugin_dependents_rejects_traversal_scan_ulid_in_index_and_non_exporter_manifest() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = WorkspaceStore::portable(tmp.path().join("ws"));
+    store.init_dirs().expect("init_dirs");
+
+    // F13: Place a fake active scan directory outside `scans/` and reference it via traversal in scans/index.json.
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    let outside_spec = ScanSpec {
+        schema_version: SCAN_SPEC_SCHEMA_VERSION,
+        source: ScanSpecSource::Connector {
+            plugin_id: String::from("ads-connector-s3"),
+            connection_id: String::from("conn-s3"),
+            config_redacted: json!({}),
+            scope_override: None,
+        },
+        profile_snapshot: ScanProfileConfig::default(),
+        packs_snapshot: Vec::new(),
+        untrusted_packs_allowed: false,
+        read_plan: ReadPlan::Full,
+        include_raw_values: false,
+        store_context_radius: None,
+        object_stall_timeout_secs: None,
+        distinct_spill_threshold_bytes: 1024,
+        job_id: None,
+        trigger: ScanTrigger::Manual,
+        disabled_packs: Vec::new(),
+        ocr_enabled: None,
+        load_profile: None,
+    };
+    std::fs::write(
+        outside_dir.join(ads_config::SCAN_SPEC_FILE_NAME),
+        serde_json::to_vec(&outside_spec).unwrap(),
+    )
+    .expect("write outside scan_spec");
+
+    let index = ScanIndex {
+        schema_version: 1,
+        entries: vec![ScanIndexEntry {
+            scan_ulid: String::from("../../outside"),
+            started_at_ns: 1,
+            finished_at_ns: None,
+            status: ScanLifecycleState::Running,
+            epoch: 0,
+            scan_profile: String::from("default"),
+            read_plan: ReadPlan::Full,
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            include_raw_values: false,
+            targets: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
+        }],
+    };
+    std::fs::write(
+        store.paths().scan_index_file(),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .expect("write index");
+
+    let plugin_svc = PluginService::new(&store);
+    let rep_s3 = plugin_svc
+        .dependents("ads-connector-s3")
+        .expect("dependents s3");
+    assert!(
+        rep_s3.active_or_paused_scan_ulids.is_empty(),
+        "traversal scan_ulid in index.json must be skipped, got {:?}",
+        rep_s3.active_or_paused_scan_ulids
+    );
+    assert!(
+        rep_s3
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("scans/index.json")),
+        "invalid scan_ulid must record a diagnostic, got {:?}",
+        rep_s3.diagnostics
+    );
+
+    // F16: Installed non-exporter plugin with id `ads-exporter-pdf` must NOT match job export_format="pdf".
+    let job = JobConfig {
+        id: String::from("job-pdf"),
+        targets: vec![PathBuf::from("/tmp")],
+        export_format: Some(String::from("pdf")),
+        ..JobConfig::default()
+    };
+    store.save_job(&job).expect("save job-pdf");
+
+    let mod_dir = store.paths().plugins_modules_dir().join("ads-exporter-pdf");
+    std::fs::create_dir_all(&mod_dir).expect("mkdir mod_dir");
+    std::fs::write(
+        mod_dir.join("manifest.toml"),
+        r#"
+id = "ads-exporter-pdf"
+version = "1.0.0"
+kind = "analyzer"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = []
+"#,
+    )
+    .expect("write non-exporter manifest");
+
+    let rep_non_exp = plugin_svc
+        .dependents("ads-exporter-pdf")
+        .expect("dependents non-exporter");
+    assert!(
+        rep_non_exp.job_ids.is_empty(),
+        "installed non-exporter plugin must not fall back to exporter format matching, got {:?}",
+        rep_non_exp.job_ids
+    );
 }
 
 // ---------------------------------------------------------------------------

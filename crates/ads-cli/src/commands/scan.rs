@@ -593,10 +593,17 @@ fn build_scan_source(
             scope_override: None,
         });
     }
-    if let Some(conn_sel) = job.and_then(|j| j.connection_id.as_deref()) {
+    if let Some((j, conn_sel)) = job.and_then(|j| j.connection_id.as_deref().map(|c| (j, c))) {
+        let scope_override = if j.selected_roots.is_empty() {
+            None
+        } else {
+            Some(ads_app::ConnectorScopeOverride {
+                selected_roots: j.selected_roots.clone(),
+            })
+        };
         return Ok(ScanSource::Connector {
             connection_id: conn_sel.to_owned(),
-            scope_override: None,
+            scope_override,
         });
     }
 
@@ -1062,5 +1069,52 @@ access_key = "plaintext-secret-value"
         let err_mix_stdin = execute_scan(&global, &args_mix_stdin, TerminalPolicy::detect(true))
             .expect_err("combining connection job with --stdin must fail");
         assert!(err_mix_stdin.to_string().contains("cannot combine"));
+    }
+
+    #[test]
+    fn build_scan_source_forwards_job_selected_roots_to_connector_scope_override() {
+        let (_tmp, ws_root, _store) = setup_passphrase_ws_without_packs();
+        let (_global, args) = parse_scan_for_ws(&ws_root, &["--job", "s3_job"]);
+
+        let job_with_roots = JobConfig {
+            id: String::from("s3_job"),
+            connection_id: Some(String::from("s3_conn")),
+            selected_roots: vec![String::from("corp/hr/"), String::from("corp/legal/")],
+            ..JobConfig::default()
+        };
+        let source = build_scan_source(&args, Some(&job_with_roots)).expect("build_scan_source");
+        match source {
+            ScanSource::Connector {
+                connection_id,
+                scope_override,
+            } => {
+                assert_eq!(connection_id, "s3_conn");
+                assert_eq!(
+                    scope_override,
+                    Some(ads_app::ConnectorScopeOverride {
+                        selected_roots: vec![String::from("corp/hr/"), String::from("corp/legal/")],
+                    })
+                );
+            }
+            other => panic!("expected ScanSource::Connector, got {other:?}"),
+        }
+
+        let job_empty_roots = JobConfig {
+            id: String::from("s3_job_empty"),
+            connection_id: Some(String::from("s3_conn")),
+            ..JobConfig::default()
+        };
+        let source_empty =
+            build_scan_source(&args, Some(&job_empty_roots)).expect("build_scan_source empty");
+        match source_empty {
+            ScanSource::Connector {
+                connection_id,
+                scope_override,
+            } => {
+                assert_eq!(connection_id, "s3_conn");
+                assert_eq!(scope_override, None);
+            }
+            other => panic!("expected ScanSource::Connector, got {other:?}"),
+        }
     }
 }
