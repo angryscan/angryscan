@@ -67,6 +67,12 @@ impl WorkspaceKeyRegistry {
         let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
         guard.contains(key_id)
     }
+
+    /// Removes and zeroizes all loaded master keys from the in-memory registry.
+    pub fn clear(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
+    }
 }
 
 impl Default for WorkspaceKeyRegistry {
@@ -632,7 +638,9 @@ impl Workspace {
     }
 
     pub(crate) fn build_format_resolver(&self) -> FormatLocatorResolver {
-        FormatLocatorResolver::new().with_delegates(self.locator_delegates.iter().cloned())
+        FormatLocatorResolver::new()
+            .with_stage_dir(self.paths().data_dir().join("tmp"))
+            .with_delegates(self.locator_delegates.iter().cloned())
     }
 
     /// Returns the underlying [`WorkspaceStore`].

@@ -1,11 +1,17 @@
 //! Read-only format-aware resolvers for `XLSX`, `ODS`, `DOCX`, `PPTX`, `ODT`, `ODP`, `RTF`, and `PDF`.
 
+use std::io::{BufReader, BufWriter, Write};
+use std::path::Path;
 use std::sync::Arc;
 
+use ads_mem::{BufferLease, LeaseOutcome};
 use ads_reveal::{
     LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta,
     ResolvedLocatorSpan, SpanVerifyStatus, has_trailing_utf8_span, is_external_analyzer_locator,
 };
+use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event as XmlEvent;
+use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use ads_extract::archive::ContainerQuotaState;
@@ -15,16 +21,17 @@ use ads_extract::locate::{
     CanonicalTextSource, CanonicalTextWindow, PdfLocateError, read_canonical_text_window,
     read_ods_cell, read_pdf_page_text, read_xlsx_cell,
 };
-use ads_extract::office::{find_zip_entry, is_supported_zip_entry};
-use ads_extract::ooxml::XlsxAuxPartKind;
+use ads_extract::looks_like_header_row;
+use ads_extract::office::{find_zip_entry, is_supported_zip_entry, resolve_xml_text_event};
+use ads_extract::ooxml::{XlsxAuxPartKind, XlsxCellType, parse_cell_attrs, parse_row_attr};
 use ads_extract::source::RandomAccessSource;
-use ads_extract::zip::ZipArchive;
+use ads_extract::zip::{ZipArchive, ZipEntryMeta};
 
-use super::LocatorResolverDelegate;
 use super::verify_util::{
     CatalogRule, MAX_CONTEXT_RADIUS_CHARS, build_context_window,
     verify_leaf_text_with_optional_range, verify_utf8_span_window,
 };
+use super::{FileRandomAccessSource, LocatorResolverDelegate, create_private_stage_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OoxmlTextPartKind {
@@ -353,6 +360,693 @@ pub(crate) fn resolve_xlsx_cell(
         row: Some(target_row),
         col: Some(target_col),
         column_name: cell.column_name,
+        part_path: Some(part_path.to_owned()),
+        archive_path,
+        ..ResolvedContextMeta::default()
+    };
+    verify_leaf_text_with_optional_range(&cell_text, utf8_span, true, req, rule, master_key, meta)
+}
+
+const MAX_BATCH_XML_DEPTH: usize = 256;
+const INITIAL_BATCH_SST_LEASE_BYTES: u64 = 64 * 1024;
+
+enum BatchXlsxSstBacking {
+    InMemory {
+        entries: Vec<Zeroizing<String>>,
+        _leases: Vec<BufferLease>,
+    },
+    Spilled {
+        spans: Vec<(u64, usize)>,
+        file: FileRandomAccessSource,
+        _temp: NamedTempFile,
+    },
+}
+
+enum BatchXlsxSstBuilder {
+    InMemory {
+        entries: Vec<Zeroizing<String>>,
+        leases: Vec<BufferLease>,
+        leased_bytes: u64,
+        used_bytes: u64,
+    },
+    Spilled {
+        spans: Vec<(u64, usize)>,
+        writer: BufWriter<NamedTempFile>,
+        offset: u64,
+    },
+}
+
+impl BatchXlsxSstBuilder {
+    fn new(ctx: &ExtractContext<'_>, stage_dir: Option<&Path>) -> Result<Self, ExtractError> {
+        match ctx
+            .governor
+            .try_acquire_child_budget(ctx.depth, INITIAL_BATCH_SST_LEASE_BYTES)?
+            .into_outcome()
+        {
+            LeaseOutcome::InMemory(lease) => Ok(Self::InMemory {
+                entries: Vec::new(),
+                leases: vec![lease],
+                leased_bytes: INITIAL_BATCH_SST_LEASE_BYTES,
+                used_bytes: 0,
+            }),
+            LeaseOutcome::SpillToDisk => Self::new_spilled(stage_dir),
+        }
+    }
+
+    fn new_spilled(stage_dir: Option<&Path>) -> Result<Self, ExtractError> {
+        let tmp =
+            create_private_stage_file(stage_dir, "ads-reveal-sst-").map_err(ExtractError::Io)?;
+        Ok(Self::Spilled {
+            spans: Vec::new(),
+            writer: BufWriter::with_capacity(64 * 1024, tmp),
+            offset: 0,
+        })
+    }
+
+    fn push(
+        &mut self,
+        entry: Zeroizing<String>,
+        ctx: &ExtractContext<'_>,
+        stage_dir: Option<&Path>,
+    ) -> Result<(), ExtractError> {
+        let entry_mem = (entry.capacity() as u64)
+            .saturating_add(std::mem::size_of::<Zeroizing<String>>() as u64);
+
+        let should_spill = match self {
+            Self::InMemory {
+                leases,
+                leased_bytes,
+                used_bytes,
+                ..
+            } => {
+                let next_used = used_bytes.saturating_add(entry_mem);
+                if next_used > *leased_bytes {
+                    let grow = (next_used - *leased_bytes).max(INITIAL_BATCH_SST_LEASE_BYTES);
+                    match ctx
+                        .governor
+                        .try_acquire_child_budget(ctx.depth, grow)?
+                        .into_outcome()
+                    {
+                        LeaseOutcome::InMemory(extra) => {
+                            leases.push(extra);
+                            *leased_bytes = leased_bytes.saturating_add(grow);
+                            false
+                        }
+                        LeaseOutcome::SpillToDisk => true,
+                    }
+                } else {
+                    false
+                }
+            }
+            Self::Spilled { .. } => false,
+        };
+
+        if should_spill {
+            let existing = match std::mem::replace(self, Self::new_spilled(stage_dir)?) {
+                Self::InMemory { entries, .. } => entries,
+                Self::Spilled { .. } => Vec::new(),
+            };
+            for prev in existing {
+                self.write_spilled_entry(&prev)?;
+            }
+        }
+
+        match self {
+            Self::InMemory {
+                entries,
+                used_bytes,
+                ..
+            } => {
+                *used_bytes = used_bytes.saturating_add(entry_mem);
+                entries.push(entry);
+                Ok(())
+            }
+            Self::Spilled { .. } => self.write_spilled_entry(&entry),
+        }
+    }
+
+    fn write_spilled_entry(&mut self, entry: &Zeroizing<String>) -> Result<(), ExtractError> {
+        let Self::Spilled {
+            spans,
+            writer,
+            offset,
+        } = self
+        else {
+            unreachable!();
+        };
+        let bytes = entry.as_bytes();
+        writer.write_all(bytes)?;
+        let start = *offset;
+        let len = bytes.len();
+        *offset = offset.saturating_add(len as u64);
+        spans.push((start, len));
+        Ok(())
+    }
+
+    fn finish(self) -> Result<BatchXlsxSst, ExtractError> {
+        match self {
+            Self::InMemory {
+                entries, leases, ..
+            } => Ok(BatchXlsxSst {
+                backing: BatchXlsxSstBacking::InMemory {
+                    entries,
+                    _leases: leases,
+                },
+            }),
+            Self::Spilled {
+                spans,
+                mut writer,
+                offset,
+            } => {
+                writer.flush()?;
+                let tmp = writer
+                    .into_inner()
+                    .map_err(|e| ExtractError::Io(e.into_error().to_string()))?;
+                let read_file = tmp.reopen()?;
+                Ok(BatchXlsxSst {
+                    backing: BatchXlsxSstBacking::Spilled {
+                        spans,
+                        file: FileRandomAccessSource::from_file(read_file, offset),
+                        _temp: tmp,
+                    },
+                })
+            }
+        }
+    }
+}
+
+/// Strictly batch-scoped XLSX `sharedStrings.xml` table, bounded by `MemoryGovernor` with
+/// private `stage_dir` spill-to-disk, zeroized and dropped when the enclosing file group finishes.
+pub(crate) struct BatchXlsxSst {
+    backing: BatchXlsxSstBacking,
+}
+
+impl BatchXlsxSst {
+    fn empty() -> Self {
+        Self {
+            backing: BatchXlsxSstBacking::InMemory {
+                entries: Vec::new(),
+                _leases: Vec::new(),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn load(
+        archive: &ZipArchive,
+        quota: &ContainerQuotaState,
+        ctx: &ExtractContext<'_>,
+        stage_dir: Option<&Path>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self, ExtractError> {
+        let Some(entry) = find_zip_entry(archive, "xl/sharedStrings.xml") else {
+            return Ok(Self::empty());
+        };
+        if !is_supported_zip_entry(entry) {
+            return Err(ExtractError::Corrupt(String::from(
+                "unsupported or encrypted xl/sharedStrings.xml",
+            )));
+        }
+
+        let quota_reader = archive.open_quota_entry_reader(
+            entry,
+            ctx.depth,
+            Arc::clone(&quota.session),
+            quota.local_session(),
+            Arc::clone(&quota.tripwire),
+            ctx.cancel,
+        )?;
+        let mut xml = XmlReader::from_reader(BufReader::with_capacity(64 * 1024, quota_reader));
+        xml.config_mut().check_end_names = true;
+
+        let mut builder = BatchXlsxSstBuilder::new(ctx, stage_dir)?;
+        let mut buf = Zeroizing::new(Vec::with_capacity(4096));
+        let mut xml_depth = 0usize;
+        let mut in_si = false;
+        let mut in_t = false;
+        let mut phonetic_depth = 0usize;
+        let mut cur_text = Zeroizing::new(String::new());
+
+        loop {
+            if cancel() {
+                return Err(ExtractError::Cancelled);
+            }
+            ctx.check_cancelled()?;
+            quota.tripwire.check()?;
+            buf.clear();
+            match xml.read_event_into(&mut buf) {
+                Ok(XmlEvent::Eof) => break,
+                Ok(XmlEvent::Start(ref s)) => {
+                    xml_depth += 1;
+                    if xml_depth > MAX_BATCH_XML_DEPTH {
+                        return Err(ExtractError::Corrupt(String::from(
+                            "XLSX sharedStrings.xml depth exceeded",
+                        )));
+                    }
+                    match s.local_name().as_ref() {
+                        b"si" => {
+                            in_si = true;
+                            in_t = false;
+                            phonetic_depth = 0;
+                            cur_text.clear();
+                        }
+                        b"rPh" if in_si => phonetic_depth += 1,
+                        b"t" if in_si && phonetic_depth == 0 => in_t = true,
+                        _ => {}
+                    }
+                }
+                Ok(XmlEvent::Empty(ref e)) if e.local_name().as_ref() == b"si" => {
+                    builder.push(Zeroizing::new(String::new()), ctx, stage_dir)?;
+                }
+                Ok(XmlEvent::End(ref e)) => {
+                    xml_depth = xml_depth.saturating_sub(1);
+                    match e.local_name().as_ref() {
+                        b"si" if in_si => {
+                            let val =
+                                std::mem::replace(&mut cur_text, Zeroizing::new(String::new()));
+                            builder.push(val, ctx, stage_dir)?;
+                            in_si = false;
+                            in_t = false;
+                            phonetic_depth = 0;
+                        }
+                        b"rPh" if in_si => phonetic_depth = phonetic_depth.saturating_sub(1),
+                        b"t" if in_si && phonetic_depth == 0 => in_t = false,
+                        _ => {}
+                    }
+                }
+                Ok(ev @ (XmlEvent::Text(_) | XmlEvent::CData(_) | XmlEvent::GeneralRef(_))) => {
+                    if in_si
+                        && in_t
+                        && phonetic_depth == 0
+                        && let Some(piece) = resolve_xml_text_event(&ev, xml.decoder())?
+                    {
+                        cur_text.push_str(&piece);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if cancel() {
+                        return Err(ExtractError::Cancelled);
+                    }
+                    ctx.check_cancelled()?;
+                    quota.tripwire.check()?;
+                    return Err(ExtractError::Corrupt(format!(
+                        "XLSX sharedStrings.xml parse error: {err}"
+                    )));
+                }
+            }
+        }
+
+        builder.finish()
+    }
+
+    fn get(&self, idx: usize) -> Result<Option<Zeroizing<String>>, ExtractError> {
+        match &self.backing {
+            BatchXlsxSstBacking::InMemory { entries, .. } => Ok(entries.get(idx).cloned()),
+            BatchXlsxSstBacking::Spilled { spans, file, .. } => {
+                let Some(&(offset, len)) = spans.get(idx) else {
+                    return Ok(None);
+                };
+                let mut raw = Zeroizing::new(vec![0u8; len]);
+                if len > 0 {
+                    file.read_exact_at(offset, &mut raw)?;
+                }
+                let s = String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
+                    ExtractError::Corrupt(format!("spilled XLSX shared string invalid UTF-8: {e}"))
+                })?;
+                Ok(Some(Zeroizing::new(s)))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchXlsxPhase {
+    None,
+    Value,
+    InlineOuter,
+    InlineText,
+}
+
+type BatchRawCellVal = (XlsxCellType, Zeroizing<String>);
+type BatchXlsxCellScanResult = (Vec<(u32, BatchRawCellVal)>, Option<BatchRawCellVal>);
+
+struct BatchXlsxCellScanState {
+    target_row: u32,
+    target_col: u32,
+    in_row: bool,
+    cur_row: u32,
+    cur_col: u32,
+    row_cells: Vec<(u32, BatchRawCellVal)>,
+    first_row_checked: bool,
+    first_row_cells: Vec<(u32, BatchRawCellVal)>,
+    target_val: Option<BatchRawCellVal>,
+    in_cell: bool,
+    cell_row: u32,
+    cell_col: u32,
+    cell_type: XlsxCellType,
+    phase: BatchXlsxPhase,
+    phonetic_depth: usize,
+    cell_buf: Zeroizing<String>,
+}
+
+impl BatchXlsxCellScanState {
+    fn new(target_row: u32, target_col: u32) -> Self {
+        Self {
+            target_row,
+            target_col,
+            in_row: false,
+            cur_row: 0,
+            cur_col: 0,
+            row_cells: Vec::new(),
+            first_row_checked: false,
+            first_row_cells: Vec::new(),
+            target_val: None,
+            in_cell: false,
+            cell_row: 0,
+            cell_col: 0,
+            cell_type: XlsxCellType::StringOrNumber,
+            phase: BatchXlsxPhase::None,
+            phonetic_depth: 0,
+            cell_buf: Zeroizing::new(String::new()),
+        }
+    }
+
+    fn handle_start(
+        &mut self,
+        s: &quick_xml::events::BytesStart<'_>,
+        dec: quick_xml::Decoder,
+    ) -> Result<(), ExtractError> {
+        match s.local_name().as_ref() {
+            b"row" => {
+                self.in_row = true;
+                self.row_cells.clear();
+                self.cur_col = 0;
+                self.cur_row =
+                    parse_row_attr(s, dec)?.unwrap_or_else(|| self.cur_row.saturating_add(1));
+            }
+            b"c" if self.in_row => {
+                self.in_cell = true;
+                self.phase = BatchXlsxPhase::None;
+                self.phonetic_depth = 0;
+                self.cell_buf.clear();
+                let (pc, pr, ct) = parse_cell_attrs(s, dec)?;
+                self.cell_col = pc.unwrap_or_else(|| self.cur_col.saturating_add(1));
+                self.cur_col = self.cell_col;
+                self.cell_row = pr.unwrap_or(self.cur_row);
+                self.cell_type = ct;
+            }
+            b"v" if self.in_cell => self.phase = BatchXlsxPhase::Value,
+            b"is" if self.in_cell && self.cell_type == XlsxCellType::InlineStr => {
+                self.phase = BatchXlsxPhase::InlineOuter;
+            }
+            b"rPh"
+                if matches!(
+                    self.phase,
+                    BatchXlsxPhase::InlineOuter | BatchXlsxPhase::InlineText
+                ) =>
+            {
+                self.phonetic_depth += 1;
+            }
+            b"t" if self.phase == BatchXlsxPhase::InlineOuter && self.phonetic_depth == 0 => {
+                self.phase = BatchXlsxPhase::InlineText;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_end(&mut self, e: &quick_xml::events::BytesEnd<'_>) -> bool {
+        match e.local_name().as_ref() {
+            b"v" if self.phase == BatchXlsxPhase::Value => self.phase = BatchXlsxPhase::None,
+            b"t" if self.phase == BatchXlsxPhase::InlineText && self.phonetic_depth == 0 => {
+                self.phase = BatchXlsxPhase::InlineOuter;
+            }
+            b"rPh"
+                if matches!(
+                    self.phase,
+                    BatchXlsxPhase::InlineOuter | BatchXlsxPhase::InlineText
+                ) =>
+            {
+                self.phonetic_depth = self.phonetic_depth.saturating_sub(1);
+            }
+            b"is"
+                if matches!(
+                    self.phase,
+                    BatchXlsxPhase::InlineOuter | BatchXlsxPhase::InlineText
+                ) =>
+            {
+                self.phase = BatchXlsxPhase::None;
+            }
+            b"c" if self.in_cell => {
+                self.in_cell = false;
+                self.phase = BatchXlsxPhase::None;
+                let row_num = self.cell_row.max(self.cur_row);
+                let raw = std::mem::replace(&mut self.cell_buf, Zeroizing::new(String::new()));
+                if !raw.is_empty() {
+                    if row_num == self.target_row && self.cell_col == self.target_col {
+                        self.target_val = Some((self.cell_type, raw.clone()));
+                        if self.first_row_checked {
+                            return true;
+                        }
+                    }
+                    if !self.first_row_checked {
+                        self.row_cells.push((self.cell_col, (self.cell_type, raw)));
+                    }
+                }
+            }
+            b"row" if self.in_row => {
+                self.in_row = false;
+                if !self.first_row_checked && !self.row_cells.is_empty() {
+                    self.first_row_checked = true;
+                    self.first_row_cells = std::mem::take(&mut self.row_cells);
+                    if self.target_val.is_some() {
+                        return true;
+                    }
+                }
+                self.row_cells.clear();
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+fn scan_batch_xlsx_sheet_for_cell(
+    archive: &ZipArchive,
+    entry: &ZipEntryMeta,
+    target_row: u32,
+    target_col: u32,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<BatchXlsxCellScanResult, ExtractError> {
+    let quota_reader = archive.open_quota_entry_reader(
+        entry,
+        ctx.depth,
+        Arc::clone(&quota.session),
+        quota.local_session(),
+        Arc::clone(&quota.tripwire),
+        ctx.cancel,
+    )?;
+    let mut xml = XmlReader::from_reader(BufReader::with_capacity(64 * 1024, quota_reader));
+    xml.config_mut().check_end_names = true;
+
+    let mut buf = Zeroizing::new(Vec::with_capacity(4096));
+    let mut xml_depth = 0usize;
+    let mut st = BatchXlsxCellScanState::new(target_row, target_col);
+
+    loop {
+        if cancel() {
+            return Err(ExtractError::Cancelled);
+        }
+        ctx.check_cancelled()?;
+        quota.tripwire.check()?;
+        buf.clear();
+        match xml.read_event_into(&mut buf) {
+            Ok(XmlEvent::Eof) => break,
+            Ok(XmlEvent::Start(ref s)) => {
+                xml_depth += 1;
+                if xml_depth > MAX_BATCH_XML_DEPTH {
+                    return Err(ExtractError::Corrupt(String::from(
+                        "XLSX worksheet XML depth exceeded",
+                    )));
+                }
+                st.handle_start(s, xml.decoder())?;
+            }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let dec = xml.decoder();
+                match e.local_name().as_ref() {
+                    b"row" => {
+                        st.cur_row =
+                            parse_row_attr(e, dec)?.unwrap_or_else(|| st.cur_row.saturating_add(1));
+                    }
+                    b"c" if st.in_row => {
+                        let (pc, _, _) = parse_cell_attrs(e, dec)?;
+                        st.cur_col = pc.unwrap_or_else(|| st.cur_col.saturating_add(1));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(XmlEvent::End(ref e)) => {
+                xml_depth = xml_depth.saturating_sub(1);
+                if st.handle_end(e) {
+                    break;
+                }
+            }
+            Ok(ev @ (XmlEvent::Text(_) | XmlEvent::CData(_) | XmlEvent::GeneralRef(_))) => {
+                let capture = matches!(
+                    (st.phase, st.cell_type),
+                    (BatchXlsxPhase::Value, ctype) if ctype != XlsxCellType::InlineStr
+                ) || (st.phase == BatchXlsxPhase::InlineText
+                    && st.phonetic_depth == 0);
+                if capture && let Some(piece) = resolve_xml_text_event(&ev, xml.decoder())? {
+                    st.cell_buf.push_str(&piece);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if cancel() {
+                    return Err(ExtractError::Cancelled);
+                }
+                ctx.check_cancelled()?;
+                quota.tripwire.check()?;
+                return Err(ExtractError::Corrupt(format!(
+                    "XLSX worksheet XML parse error: {err}"
+                )));
+            }
+        }
+    }
+
+    Ok((st.first_row_cells, st.target_val))
+}
+
+fn resolve_batch_raw_cell(
+    ctype: XlsxCellType,
+    raw: &Zeroizing<String>,
+    sst: Option<&BatchXlsxSst>,
+) -> Result<Zeroizing<String>, ExtractError> {
+    match ctype {
+        XlsxCellType::SharedString => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(Zeroizing::new(String::new()));
+            }
+            let idx = trimmed.parse::<usize>().map_err(|_| {
+                ExtractError::Corrupt(format!("invalid shared string index '{trimmed}'"))
+            })?;
+            match sst {
+                Some(table) => Ok(table
+                    .get(idx)?
+                    .unwrap_or_else(|| Zeroizing::new(String::new()))),
+                None => Ok(Zeroizing::new(String::new())),
+            }
+        }
+        XlsxCellType::InlineStr | XlsxCellType::StringOrNumber => Ok(raw.clone()),
+    }
+}
+
+/// Resolves an `XLSX` cell reusing a batch-scoped [`BatchXlsxSst`] so `xl/sharedStrings.xml`
+/// is decompressed and parsed at most once per file group in `resolve_batch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_xlsx_cell_with_batch_sst(
+    archive: &ZipArchive,
+    sst_slot: &mut Option<Result<BatchXlsxSst, String>>,
+    stage_dir: Option<&Path>,
+    cancel: &dyn Fn() -> bool,
+    part_path: &str,
+    sheet_name: &str,
+    target_row: u32,
+    target_col: u32,
+    utf8_span: Option<(u64, u64)>,
+    archive_path: Option<String>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    req: &ResolveLocatorRequest<'_>,
+    rule: CatalogRule<'_>,
+    master_key: &LedgerMasterKey,
+) -> ResolveOutcome {
+    let Some(entry) = find_zip_entry(archive, part_path) else {
+        return ResolveOutcome::IoError(format!("XLSX worksheet not found: {part_path}"));
+    };
+    if !is_supported_zip_entry(entry) {
+        return ResolveOutcome::IoError(format!(
+            "unsupported or encrypted XLSX worksheet: {part_path}"
+        ));
+    }
+
+    let (first_row_cells, target_cell_raw) = match scan_batch_xlsx_sheet_for_cell(
+        archive, entry, target_row, target_col, quota, ctx, cancel,
+    ) {
+        Ok(v) => v,
+        Err(ExtractError::Cancelled) => {
+            return ResolveOutcome::IoError(String::from(ads_reveal::REVEAL_CANCELLED_MESSAGE));
+        }
+        Err(e) => return ResolveOutcome::IoError(e.to_string()),
+    };
+
+    let needs_sst = first_row_cells
+        .iter()
+        .any(|(_, (ct, _))| *ct == XlsxCellType::SharedString)
+        || matches!(target_cell_raw, Some((XlsxCellType::SharedString, _)));
+
+    let sst_ref: Option<&BatchXlsxSst> = if needs_sst {
+        if sst_slot.is_none() {
+            match BatchXlsxSst::load(archive, quota, ctx, stage_dir, cancel) {
+                Ok(sst) => *sst_slot = Some(Ok(sst)),
+                Err(ExtractError::Cancelled) => {
+                    return ResolveOutcome::IoError(String::from(
+                        ads_reveal::REVEAL_CANCELLED_MESSAGE,
+                    ));
+                }
+                Err(e) => *sst_slot = Some(Err(e.to_string())),
+            }
+        }
+        match sst_slot.as_ref().expect("initialized above") {
+            Ok(sst) => Some(sst),
+            Err(msg) => return ResolveOutcome::IoError(msg.clone()),
+        }
+    } else {
+        None
+    };
+
+    let mut first_row_vals: Vec<(u32, Zeroizing<String>)> =
+        Vec::with_capacity(first_row_cells.len());
+    for (col, (ctype, raw)) in &first_row_cells {
+        let val = match resolve_batch_raw_cell(*ctype, raw, sst_ref) {
+            Ok(v) => v,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        };
+        if !val.is_empty() {
+            first_row_vals.push((*col, val));
+        }
+    }
+    let first_row_strs: Vec<&str> = first_row_vals.iter().map(|(_, v)| v.as_str()).collect();
+    let column_name = if looks_like_header_row(&first_row_strs) {
+        let header = first_row_vals
+            .iter()
+            .find(|(col, _)| *col == target_col)
+            .map(|(_, val)| val.as_str().to_owned())
+            .filter(|val| !val.is_empty());
+        Some(header.unwrap_or_else(|| format!("col_{target_col}")))
+    } else {
+        None
+    };
+
+    let cell_text = match target_cell_raw {
+        Some((ctype, ref raw)) => match resolve_batch_raw_cell(ctype, raw, sst_ref) {
+            Ok(v) => v,
+            Err(e) => return ResolveOutcome::IoError(e.to_string()),
+        },
+        None => Zeroizing::new(String::new()),
+    };
+
+    let meta = ResolvedContextMeta {
+        format: Some(String::from("xlsx")),
+        sheet_name: Some(sheet_name.to_owned()),
+        row: Some(target_row),
+        col: Some(target_col),
+        column_name,
         part_path: Some(part_path.to_owned()),
         archive_path,
         ..ResolvedContextMeta::default()

@@ -44,7 +44,11 @@ pub use plugins::{
     autoload_workspace_engines_keyless, map_compile_warning, open_tuf_transport,
     parse_registry_file_url, resolve_registry_candidates, try_registry_candidates,
 };
-pub use reveal::{RevealContextOptions, RevealContextService};
+pub use reveal::{
+    DEFAULT_DISTINCT_REVEAL_MAX_FALLBACK, DEFAULT_REVEAL_BATCH_CAP, DistinctRevealSkipReason,
+    DistinctValueRevealResult, MAX_DISTINCT_REVEAL_FALLBACK, MAX_REVEAL_BATCH_CAP,
+    RevealContextOptions, RevealContextService,
+};
 pub use sanitize::sanitize_error_or_detail_text;
 pub use secrets::{
     NonInteractivePromptProvider, SecretPromptProvider, SecretResolver, SecretVaultService,

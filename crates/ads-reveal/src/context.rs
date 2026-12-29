@@ -16,9 +16,9 @@ use zeroize::Zeroizing;
 
 use crate::key::KeyLookup;
 use crate::resolver::{
-    DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest,
-    ResolveOutcome, ResolvedContextMeta, head_chars, resolve_with_source_provider, tail_chars,
-    uri_name_hint_path,
+    DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver,
+    REVEAL_CANCELLED_MESSAGE, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta,
+    head_chars, resolve_with_source_provider, tail_chars, uri_name_hint_path,
 };
 use crate::source_provider::{SourceLocatorProvider, is_non_file_uri, parse_file_uri_to_path};
 use crate::verify::{
@@ -425,6 +425,150 @@ impl RevealContextService {
         source_provider: Option<Arc<dyn SourceLocatorProvider>>,
     ) -> RevealContextOutcome {
         let effective_provider = source_provider.or_else(|| self.source_provider.clone());
+        let resolve_req = self.build_resolve_request(req, effective_provider.clone());
+
+        let outcome = match self.route_request(req, effective_provider.as_deref()) {
+            RequestRoute::Resolver(idx) => {
+                self.resolvers[idx].resolve(&resolve_req, &self.catalog, keys)
+            }
+            RequestRoute::SourceProvider(uri) => resolve_with_source_provider(
+                effective_provider.as_deref(),
+                uri,
+                &resolve_req,
+                &self.catalog,
+                keys,
+            ),
+            RequestRoute::Unsupported => return RevealContextOutcome::UnsupportedLocator,
+        };
+
+        self.finalize_resolve_outcome(req, outcome)
+    }
+
+    /// Resolves, verifies, and sanitizes context windows for a batch of `requests`, preserving
+    /// 1-to-1 positional ordering while invoking [`LocatorResolver::resolve_batch`] once per
+    /// matched resolver group so file/container opens are amortized strictly within this call.
+    ///
+    /// Checks `cancel()` before each resolver group and before formatting each resolved span;
+    /// once cancelled, remaining items are returned as [`RevealContextOutcome::IoError`] with
+    /// [`REVEAL_CANCELLED_MESSAGE`] without further I/O or scanning.
+    #[must_use]
+    pub fn reveal_contexts_batch_with_provider(
+        &self,
+        requests: &[RevealContextRequest<'_>],
+        keys: &dyn KeyLookup,
+        source_provider: Option<Arc<dyn SourceLocatorProvider>>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Vec<RevealContextOutcome> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        if cancel() {
+            return vec![
+                RevealContextOutcome::IoError(String::from(REVEAL_CANCELLED_MESSAGE));
+                requests.len()
+            ];
+        }
+
+        let effective_provider = source_provider.or_else(|| self.source_provider.clone());
+        let mut outcomes: Vec<Option<RevealContextOutcome>> = vec![None; requests.len()];
+        let mut resolver_groups: Vec<Vec<usize>> = vec![Vec::new(); self.resolvers.len()];
+        let mut provider_indices: Vec<(usize, &str)> = Vec::new();
+
+        for (idx, req) in requests.iter().enumerate() {
+            match self.route_request(req, effective_provider.as_deref()) {
+                RequestRoute::Resolver(resolver_idx) => resolver_groups[resolver_idx].push(idx),
+                RequestRoute::SourceProvider(uri) => provider_indices.push((idx, uri)),
+                RequestRoute::Unsupported => {
+                    outcomes[idx] = Some(RevealContextOutcome::UnsupportedLocator);
+                }
+            }
+        }
+
+        let mut cancelled = false;
+        'groups: for (resolver_idx, indices) in resolver_groups.into_iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            if cancel() {
+                cancelled = true;
+                break;
+            }
+            let group_reqs: Vec<ResolveLocatorRequest<'_>> = indices
+                .iter()
+                .map(|&idx| self.build_resolve_request(&requests[idx], effective_provider.clone()))
+                .collect();
+            let group_outcomes = self.resolvers[resolver_idx].resolve_batch(
+                &group_reqs,
+                &self.catalog,
+                keys,
+                cancel,
+            );
+            let cancelled_in_resolve_batch = cancel();
+            if cancelled_in_resolve_batch {
+                cancelled = true;
+            }
+            let mut outcome_iter = group_outcomes.into_iter();
+            for orig_idx in indices {
+                if !cancelled_in_resolve_batch && cancel() {
+                    cancelled = true;
+                    break 'groups;
+                }
+                let Some(resolve_outcome) = outcome_iter.next() else {
+                    outcomes[orig_idx] = Some(RevealContextOutcome::IoError(String::from(
+                        "resolver returned fewer batch outcomes than requested",
+                    )));
+                    continue;
+                };
+                if cancelled_in_resolve_batch
+                    && matches!(
+                        &resolve_outcome,
+                        ResolveOutcome::IoError(msg) if msg == REVEAL_CANCELLED_MESSAGE
+                    )
+                {
+                    break 'groups;
+                }
+                outcomes[orig_idx] =
+                    Some(self.finalize_resolve_outcome(&requests[orig_idx], resolve_outcome));
+            }
+            if cancelled {
+                break 'groups;
+            }
+        }
+
+        if !cancelled {
+            for (orig_idx, uri) in provider_indices {
+                if cancel() {
+                    break;
+                }
+                let resolve_req =
+                    self.build_resolve_request(&requests[orig_idx], effective_provider.clone());
+                let resolve_outcome = resolve_with_source_provider(
+                    effective_provider.as_deref(),
+                    uri,
+                    &resolve_req,
+                    &self.catalog,
+                    keys,
+                );
+                outcomes[orig_idx] =
+                    Some(self.finalize_resolve_outcome(&requests[orig_idx], resolve_outcome));
+            }
+        }
+
+        outcomes
+            .into_iter()
+            .map(|opt| {
+                opt.unwrap_or_else(|| {
+                    RevealContextOutcome::IoError(String::from(REVEAL_CANCELLED_MESSAGE))
+                })
+            })
+            .collect()
+    }
+
+    fn build_resolve_request<'a>(
+        &self,
+        req: &RevealContextRequest<'a>,
+        effective_provider: Option<Arc<dyn SourceLocatorProvider>>,
+    ) -> ResolveLocatorRequest<'a> {
         let resolve_radius = match req.mode {
             ContextDisplayMode::MaskAllFindings => req
                 .context_radius_chars
@@ -434,7 +578,7 @@ impl RevealContextService {
             }
         };
 
-        let resolve_req = ResolveLocatorRequest {
+        ResolveLocatorRequest {
             file_path: req.file_path,
             source_uri: req.source_uri,
             locator: req.locator,
@@ -445,24 +589,30 @@ impl RevealContextService {
             encoding: req.encoding.clone(),
             context_radius_chars: resolve_radius,
             custom_validator: req.custom_validator,
-            source_provider: effective_provider.clone(),
+            source_provider: effective_provider,
             restrict_context_to_leaf: req.scan_had_analyzers
                 && req.mode == ContextDisplayMode::MaskAllFindings,
-        };
+        }
+    }
 
-        let outcome = if let Some(uri) = req.source_uri.filter(|u| is_non_file_uri(u)) {
-            let Some(provider) = effective_provider.as_deref() else {
-                return RevealContextOutcome::UnsupportedLocator;
-            };
+    fn route_request<'a>(
+        &self,
+        req: &RevealContextRequest<'a>,
+        effective_provider: Option<&dyn SourceLocatorProvider>,
+    ) -> RequestRoute<'a> {
+        if let Some(uri) = req.source_uri.filter(|u| is_non_file_uri(u)) {
+            if effective_provider.is_none() {
+                return RequestRoute::Unsupported;
+            }
             let virtual_path = uri_name_hint_path(uri);
-            if let Some(resolver) = self
+            if let Some(idx) = self
                 .resolvers
                 .iter()
-                .find(|r| r.supports_remote(uri, &virtual_path, req.locator))
+                .position(|r| r.supports_remote(uri, &virtual_path, req.locator))
             {
-                resolver.resolve(&resolve_req, &self.catalog, keys)
+                RequestRoute::Resolver(idx)
             } else {
-                resolve_with_source_provider(Some(provider), uri, &resolve_req, &self.catalog, keys)
+                RequestRoute::SourceProvider(uri)
             }
         } else {
             let parsed_fallback;
@@ -475,29 +625,27 @@ impl RevealContextService {
             } else {
                 req.file_path
             };
-            if let Some(resolver) = self
+            if let Some(idx) = self
                 .resolvers
                 .iter()
-                .find(|r| r.supports(effective_path, req.locator))
+                .position(|r| r.supports(effective_path, req.locator))
             {
-                resolver.resolve(&resolve_req, &self.catalog, keys)
+                RequestRoute::Resolver(idx)
             } else if let Some(uri) = req.source_uri
-                && effective_provider
-                    .as_deref()
-                    .is_some_and(|p| p.supports(uri, req.locator))
+                && effective_provider.is_some_and(|p| p.supports(uri, req.locator))
             {
-                resolve_with_source_provider(
-                    effective_provider.as_deref(),
-                    uri,
-                    &resolve_req,
-                    &self.catalog,
-                    keys,
-                )
+                RequestRoute::SourceProvider(uri)
             } else {
-                return RevealContextOutcome::UnsupportedLocator;
+                RequestRoute::Unsupported
             }
-        };
+        }
+    }
 
+    fn finalize_resolve_outcome(
+        &self,
+        req: &RevealContextRequest<'_>,
+        outcome: ResolveOutcome,
+    ) -> RevealContextOutcome {
         let span = match outcome {
             ResolveOutcome::Resolved(span) => span,
             ResolveOutcome::UnsupportedLocator => return RevealContextOutcome::UnsupportedLocator,
@@ -849,4 +997,253 @@ fn mask_prefix_and_suffix(
     masked_suffix.push_str(&window[suffix_cursor..]);
 
     (masked_prefix, masked_suffix)
+}
+
+enum RequestRoute<'a> {
+    Resolver(usize),
+    SourceProvider(&'a str),
+    Unsupported,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ads_detect::{PlanOptions, UserSignature};
+    use ads_mask::MaskStrategy;
+    use ads_types::{NORMALIZER_VERSION_V1, Severity};
+
+    use super::*;
+    use crate::key::LedgerMasterKey;
+    use crate::verify::UserSigBoundary;
+
+    fn test_plan_with_tokens() -> Arc<DetectionPlan> {
+        let mut opts = PlanOptions::default();
+        opts.user_signatures.push(UserSignature {
+            key: String::from("user.tok_a"),
+            literal: String::from("SECRET_ALPHA_1111"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig {
+                strategy: MaskStrategy::Redact,
+                mask_char: '*',
+                ..MaskConfig::default()
+            },
+        });
+        opts.user_signatures.push(UserSignature {
+            key: String::from("user.tok_b"),
+            literal: String::from("SECRET_BETA_2222"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig {
+                strategy: MaskStrategy::Redact,
+                mask_char: '#',
+                ..MaskConfig::default()
+            },
+        });
+        Arc::new(
+            DetectionPlan::from_sources_with_options(
+                std::iter::empty(),
+                &std::collections::BTreeSet::new(),
+                &opts,
+            )
+            .expect("compile plan"),
+        )
+    }
+
+    #[test]
+    fn resolve_batch_default_preserves_order_and_respects_cancel() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("sample.txt");
+        let text = "first SECRET_ALPHA_1111 middle SECRET_BETA_2222 tail";
+        fs::write(&file, text).expect("write");
+
+        let plan = test_plan_with_tokens();
+        let catalog = DetectionPlanCatalog::new(plan);
+        let key = LedgerMasterKey::from_bytes([0x11; 32]);
+
+        let pos_a = text.find("SECRET_ALPHA_1111").unwrap() as u64;
+        let loc_a = Locator::new(
+            file.to_string_lossy(),
+            vec![LocatorSegment::FileByteRange {
+                start: pos_a,
+                end: pos_a + "SECRET_ALPHA_1111".len() as u64,
+            }],
+        );
+        let hmac_a =
+            key.compute_value_hmac("user.tok_a", NORMALIZER_VERSION_V1, b"SECRET_ALPHA_1111");
+
+        let pos_b = text.find("SECRET_BETA_2222").unwrap() as u64;
+        let loc_b = Locator::new(
+            file.to_string_lossy(),
+            vec![LocatorSegment::FileByteRange {
+                start: pos_b,
+                end: pos_b + "SECRET_BETA_2222".len() as u64,
+            }],
+        );
+        let hmac_b =
+            key.compute_value_hmac("user.tok_b", NORMALIZER_VERSION_V1, b"SECRET_BETA_2222");
+
+        let reqs = vec![
+            ResolveLocatorRequest::new(&file, &loc_b, "user.tok_b", *key.key_id(), hmac_b),
+            ResolveLocatorRequest::new(&file, &loc_a, "user.tok_a", *key.key_id(), hmac_a),
+        ];
+
+        let resolver = FlatFileLocatorResolver;
+        let outcomes = resolver.resolve_batch(&reqs, &catalog, &key, &|| false);
+        assert_eq!(outcomes.len(), 2);
+        match &outcomes[0] {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), "SECRET_BETA_2222");
+            }
+            other => panic!("expected Resolved[0], got {other:?}"),
+        }
+        match &outcomes[1] {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), "SECRET_ALPHA_1111");
+            }
+            other => panic!("expected Resolved[1], got {other:?}"),
+        }
+
+        // Cancel after the first item: item 0 resolves, item 1 is cancelled.
+        let calls = Cell::new(0usize);
+        let cancelled_outcomes = resolver.resolve_batch(&reqs, &catalog, &key, &|| {
+            let n = calls.get();
+            calls.set(n + 1);
+            n >= 1
+        });
+        assert_eq!(cancelled_outcomes.len(), 2);
+        assert!(matches!(cancelled_outcomes[0], ResolveOutcome::Resolved(_)));
+        assert_eq!(
+            cancelled_outcomes[1],
+            ResolveOutcome::IoError(String::from(REVEAL_CANCELLED_MESSAGE))
+        );
+    }
+
+    struct CountingBatchResolver {
+        batch_calls: Arc<AtomicUsize>,
+    }
+
+    impl LocatorResolver for CountingBatchResolver {
+        fn resolver_name(&self) -> &'static str {
+            "counting-batch"
+        }
+        fn supports(&self, file_path: &Path, locator: &Locator) -> bool {
+            FlatFileLocatorResolver.supports(file_path, locator)
+        }
+        fn resolve(
+            &self,
+            req: &ResolveLocatorRequest<'_>,
+            catalog: &dyn DetectorCatalog,
+            keys: &dyn KeyLookup,
+        ) -> ResolveOutcome {
+            FlatFileLocatorResolver.resolve(req, catalog, keys)
+        }
+        fn resolve_batch(
+            &self,
+            requests: &[ResolveLocatorRequest<'_>],
+            catalog: &dyn DetectorCatalog,
+            keys: &dyn KeyLookup,
+            cancel: &dyn Fn() -> bool,
+        ) -> Vec<ResolveOutcome> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            FlatFileLocatorResolver.resolve_batch(requests, catalog, keys, cancel)
+        }
+    }
+
+    #[test]
+    fn reveal_contexts_batch_preserves_order_masks_neighbors_and_cancels() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("batch.txt");
+        let text = "lead SECRET_ALPHA_1111 and SECRET_BETA_2222 end";
+        fs::write(&file, text).expect("write");
+
+        let plan = test_plan_with_tokens();
+        let key = LedgerMasterKey::from_bytes([0x22; 32]);
+
+        let pos_a = text.find("SECRET_ALPHA_1111").unwrap() as u64;
+        let loc_a = Locator::new(
+            file.to_string_lossy(),
+            vec![LocatorSegment::FileByteRange {
+                start: pos_a,
+                end: pos_a + "SECRET_ALPHA_1111".len() as u64,
+            }],
+        );
+        let hmac_a =
+            key.compute_value_hmac("user.tok_a", NORMALIZER_VERSION_V1, b"SECRET_ALPHA_1111");
+
+        let pos_b = text.find("SECRET_BETA_2222").unwrap() as u64;
+        let loc_b = Locator::new(
+            file.to_string_lossy(),
+            vec![LocatorSegment::FileByteRange {
+                start: pos_b,
+                end: pos_b + "SECRET_BETA_2222".len() as u64,
+            }],
+        );
+        let hmac_b =
+            key.compute_value_hmac("user.tok_b", NORMALIZER_VERSION_V1, b"SECRET_BETA_2222");
+
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let service =
+            RevealContextService::new(plan).with_resolver(Box::new(CountingBatchResolver {
+                batch_calls: Arc::clone(&batch_calls),
+            }));
+
+        let mut req_b =
+            RevealContextRequest::new(&file, &loc_b, "user.tok_b", *key.key_id(), hmac_b);
+        req_b.mode = ContextDisplayMode::MaskAllFindings;
+        let mut req_a =
+            RevealContextRequest::new(&file, &loc_a, "user.tok_a", *key.key_id(), hmac_a);
+        req_a.mode = ContextDisplayMode::MaskAllFindings;
+
+        let reqs = vec![req_b.clone(), req_a.clone()];
+        let outcomes = service.reveal_contexts_batch_with_provider(&reqs, &key, None, &|| false);
+        assert_eq!(
+            batch_calls.load(Ordering::SeqCst),
+            1,
+            "resolve_batch must be called once"
+        );
+        assert_eq!(outcomes.len(), 2);
+
+        for outcome in &outcomes {
+            match outcome {
+                RevealContextOutcome::Revealed {
+                    snippet,
+                    matched_value,
+                    status,
+                    mode,
+                    ..
+                } => {
+                    assert_eq!(*status, SpanVerifyStatus::Verified);
+                    assert_eq!(*mode, ContextDisplayMode::MaskAllFindings);
+                    assert!(matched_value.is_none());
+                    assert!(
+                        !snippet.contains("SECRET_ALPHA_1111"),
+                        "neighbor ALPHA must be masked: {}",
+                        snippet.as_str()
+                    );
+                    assert!(
+                        !snippet.contains("SECRET_BETA_2222"),
+                        "neighbor BETA must be masked: {}",
+                        snippet.as_str()
+                    );
+                }
+                other => panic!("expected Revealed, got {other:?}"),
+            }
+        }
+
+        // Pre-cancelled batch does not invoke resolve_batch at all.
+        let cancelled = service.reveal_contexts_batch_with_provider(&reqs, &key, None, &|| true);
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cancelled.len(), 2);
+        assert!(cancelled.iter().all(|o| {
+            matches!(o, RevealContextOutcome::IoError(msg) if msg == REVEAL_CANCELLED_MESSAGE)
+        }));
+    }
 }

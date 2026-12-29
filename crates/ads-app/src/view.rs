@@ -183,6 +183,24 @@ pub struct DistinctPageResponse {
 ///
 /// Before deleting a scan (especially on Windows), callers must drop all [`OpenedScan`] handles
 /// referencing that scan so open file handles do not prevent directory removal.
+pub(crate) fn lookup_objects_by_value_hmac_in_store(
+    store: &ScanStore,
+    value_hmac: &Hmac256,
+) -> Result<Vec<ObjectRow>, AppError> {
+    if store.meta().status != ScanLifecycleState::Completed {
+        return Ok(Vec::new());
+    }
+    let partition = distinct_partition(value_hmac);
+    let partition_path = store
+        .scan_dir()
+        .join("distinct")
+        .join(format!("p{partition:02}.seg"));
+    if !partition_path.is_file() {
+        return Ok(Vec::new());
+    }
+    Ok(store.lookup_objects_by_value_hmac(value_hmac)?)
+}
+
 #[derive(Clone)]
 pub struct OpenedScan {
     scan_ulid: String,
@@ -379,19 +397,7 @@ impl OpenedScan {
         &self,
         value_hmac: &Hmac256,
     ) -> Result<Vec<ObjectRow>, AppError> {
-        if self.store.meta().status != ScanLifecycleState::Completed {
-            return Ok(Vec::new());
-        }
-        let partition = distinct_partition(value_hmac);
-        let partition_path = self
-            .store
-            .scan_dir()
-            .join("distinct")
-            .join(format!("p{partition:02}.seg"));
-        if !partition_path.is_file() {
-            return Ok(Vec::new());
-        }
-        Ok(self.store.lookup_objects_by_value_hmac(value_hmac)?)
+        lookup_objects_by_value_hmac_in_store(&self.store, value_hmac)
     }
 
     /// Streams `distinct/p{00..63}.seg` in a single bounded-memory pass and returns a sorted page

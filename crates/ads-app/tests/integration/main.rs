@@ -1,3 +1,4 @@
+mod batch_and_distinct_reveal;
 mod catalog_ui_and_concurrency;
 mod connections_and_secrets;
 mod engine_autoload;
