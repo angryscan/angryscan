@@ -679,12 +679,32 @@ impl<'a> RevealContextService<'a> {
             &[],
             &plan_state.plan,
         );
+        Ok(self.reveal_finding_at_path_with_key(
+            file_path,
+            finding,
+            detector_key,
+            key_id,
+            encoding,
+            options,
+        ))
+    }
+
+    pub(crate) fn reveal_finding_at_path_with_key(
+        self,
+        file_path: &Path,
+        finding: &FindingRecord,
+        detector_key: &str,
+        key_id: [u8; 32],
+        encoding: Option<String>,
+        options: &RevealContextOptions<'_>,
+    ) -> RevealContextOutcome {
+        let plan_state = self.workspace.plan_state();
         if detector_key.is_empty() {
-            return Ok(RevealContextOutcome::DetectorNotFound);
+            return RevealContextOutcome::DetectorNotFound;
         }
         let scan_had_analyzers = self.infer_direct_scan_had_analyzers(finding, options);
 
-        Ok(self.execute_reveal_request(
+        self.execute_reveal_request(
             plan_state.catalog(),
             file_path,
             None,
@@ -696,7 +716,7 @@ impl<'a> RevealContextService<'a> {
             scan_had_analyzers,
             true,
             options,
-        ))
+        )
     }
 
     /// Reveals and formats context for `finding` against an arbitrary `source_uri`, routing

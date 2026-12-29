@@ -29,9 +29,9 @@ pub use fingerprint::{
     plan_options_from_profile,
 };
 pub use mask::{
-    DEFAULT_MAX_REMOTE_STAGE_BYTES, MaskMode, MaskObjectDisposition, MaskObjectResult,
-    MaskRequestOptions, MaskScanReport, MaskService, plan_batch_output_paths,
-    resolve_single_out_path,
+    DEFAULT_MAX_REMOTE_STAGE_BYTES, MaskDryRunObjectSummary, MaskDryRunSummary, MaskMode,
+    MaskObjectDisposition, MaskObjectResult, MaskPreviewSample, MaskRequestOptions, MaskScanReport,
+    MaskService, plan_batch_output_paths, resolve_single_out_path,
 };
 #[cfg(feature = "online-registry")]
 pub use plugins::HttpTufTransport;
