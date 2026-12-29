@@ -25,7 +25,8 @@ use ads_plugin_runtime::{
     ConnectorCapabilities, ConnectorDiscoverContext, ConnectorOpError, ConnectorOpenOptions,
     ConnectorRuntimeBackend, ConnectorRuntimeHandle, ConnectorWriteRequest, ConnectorWriteResult,
     ExporterRuntimeBackend, ExporterRuntimeSession, PluginConnectorAdapter, PluginExporterAdapter,
-    RuntimeExportDistinct, RuntimeExportFinding, RuntimeExportObject, RuntimeExportSink,
+    RuntimeExportDistinct, RuntimeExportFinding, RuntimeExportObject, RuntimeExportObjectStatus,
+    RuntimeExportSink,
 };
 use ads_store::{ScanStore, ValueDiffStatus};
 use ads_types::SourceFingerprint;
@@ -1185,18 +1186,28 @@ fn connector_source_receives_allowlist_ignored_paths_unless_ignored() {
     assert_eq!(calls[2], Vec::<String>::new());
 }
 
+type RecordedExportObjects = Arc<Mutex<Vec<(String, RuntimeExportObjectStatus, u64, u64)>>>;
+
 struct RecordingExporterBackend {
+    objects: RecordedExportObjects,
     findings: Arc<Mutex<Vec<String>>>,
     distinct: Arc<Mutex<Vec<String>>>,
 }
 
 struct RecordingExporterSession {
+    objects: RecordedExportObjects,
     findings: Arc<Mutex<Vec<String>>>,
     distinct: Arc<Mutex<Vec<String>>>,
 }
 
 impl ExporterRuntimeSession for RecordingExporterSession {
-    fn write_object(&mut self, _obj: &RuntimeExportObject) -> Result<(), ads_plugin::PluginError> {
+    fn write_object(&mut self, obj: &RuntimeExportObject) -> Result<(), ads_plugin::PluginError> {
+        self.objects.lock().unwrap().push((
+            obj.source_uri.clone(),
+            obj.status,
+            obj.finding_count,
+            obj.distinct_value_count,
+        ));
         Ok(())
     }
 
@@ -1237,6 +1248,7 @@ impl ExporterRuntimeBackend for RecordingExporterBackend {
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Box<dyn ExporterRuntimeSession + 'a>, ads_plugin::PluginError> {
         Ok(Box::new(RecordingExporterSession {
+            objects: Arc::clone(&self.objects),
             findings: Arc::clone(&self.findings),
             distinct: Arc::clone(&self.distinct),
         }))
@@ -1267,6 +1279,7 @@ fn plugin_exporter_adapter_respects_allowlist_suppression() {
     )
     .expect("write pack");
 
+    let objects_log = Arc::new(Mutex::new(Vec::new()));
     let findings_log = Arc::new(Mutex::new(Vec::new()));
     let distinct_log = Arc::new(Mutex::new(Vec::new()));
     let mut registry = ExporterRegistry::with_builtin_exporters();
@@ -1274,6 +1287,7 @@ fn plugin_exporter_adapter_respects_allowlist_suppression() {
         "mockfmt",
         true,
         Arc::new(RecordingExporterBackend {
+            objects: Arc::clone(&objects_log),
             findings: Arc::clone(&findings_log),
             distinct: Arc::clone(&distinct_log),
         }),
@@ -1293,6 +1307,7 @@ fn plugin_exporter_adapter_respects_allowlist_suppression() {
         "phone=+79991234567 inn=770708389312\n",
     )
     .expect("write doc");
+    fs::write(data_dir.join("phone_only.txt"), "phone=+79991234567\n").expect("write phone_only");
 
     let outcome = start_scan(
         &ws,
@@ -1310,8 +1325,12 @@ fn plugin_exporter_adapter_respects_allowlist_suppression() {
     let opened = ws.scan_view().open_scan(&ulid).expect("open scan");
     let key_id = opened.meta().key_id;
     let phone_hmac = opened
-        .object_findings(1)
-        .expect("findings")
+        .query_distinct_values(&DistinctPageRequest {
+            limit: 10,
+            ..DistinctPageRequest::default()
+        })
+        .expect("distinct")
+        .items
         .into_iter()
         .find(|f| f.detector_key == "ru.phone")
         .expect("phone finding")
@@ -1349,7 +1368,29 @@ fn plugin_exporter_adapter_respects_allowlist_suppression() {
         *distinct_log.lock().unwrap(),
         vec![String::from("test.inn")]
     );
+    {
+        let objs = objects_log.lock().unwrap();
+        let doc_obj = objs
+            .iter()
+            .find(|(uri, ..)| uri.ends_with("doc.txt"))
+            .expect("doc.txt object");
+        assert_eq!(
+            (doc_obj.1, doc_obj.2, doc_obj.3),
+            (RuntimeExportObjectStatus::Affected, 1, 1),
+            "partially suppressed doc.txt must report reduced counts"
+        );
+        let phone_only_obj = objs
+            .iter()
+            .find(|(uri, ..)| uri.ends_with("phone_only.txt"))
+            .expect("phone_only.txt object");
+        assert_eq!(
+            (phone_only_obj.1, phone_only_obj.2, phone_only_obj.3),
+            (RuntimeExportObjectStatus::Clean, 0, 0),
+            "fully suppressed phone_only.txt must report Clean, 0, 0"
+        );
+    }
 
+    objects_log.lock().unwrap().clear();
     findings_log.lock().unwrap().clear();
     distinct_log.lock().unwrap().clear();
     export_svc
@@ -1363,8 +1404,102 @@ fn plugin_exporter_adapter_respects_allowlist_suppression() {
             },
         )
         .expect("export via plugin bypassed");
-    assert_eq!(findings_log.lock().unwrap().len(), 2);
+    assert_eq!(findings_log.lock().unwrap().len(), 3);
     assert_eq!(distinct_log.lock().unwrap().len(), 2);
+    {
+        let objs = objects_log.lock().unwrap();
+        let doc_obj = objs
+            .iter()
+            .find(|(uri, ..)| uri.ends_with("doc.txt"))
+            .expect("doc.txt object bypassed");
+        assert_eq!(
+            (doc_obj.1, doc_obj.2, doc_obj.3),
+            (RuntimeExportObjectStatus::Affected, 2, 2)
+        );
+        let phone_only_obj = objs
+            .iter()
+            .find(|(uri, ..)| uri.ends_with("phone_only.txt"))
+            .expect("phone_only.txt object bypassed");
+        assert_eq!(
+            (phone_only_obj.1, phone_only_obj.2, phone_only_obj.3),
+            (RuntimeExportObjectStatus::Affected, 1, 1)
+        );
+    }
+}
+
+#[test]
+fn allowlist_escaped_glob_metacharacters_and_backslash_separators_fs_scan() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = setup_workspace(&tmp.path().join("ws_escaped_globs"), 76);
+
+    let corpus = tmp.path().join("corpus");
+    let dir = corpus.join("dir");
+    let sub = corpus.join("sub");
+    fs::create_dir_all(&dir).expect("mkdir dir");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+
+    // File with literal '[' in its name -> MUST be excluded by `foo\[bar.txt`
+    fs::write(corpus.join("foo[bar.txt"), "phone=+79991234567\n").expect("write foo[bar.txt");
+    // File `dir/a.txt` -> MUST NOT be excluded by `dir\{a,b\}.txt` (literal braces, not alternation!)
+    fs::write(dir.join("a.txt"), "phone=+79991234567\n").expect("write dir/a.txt");
+    // File with literal braces `dir{a,b}.txt` -> MUST be excluded by `dir\{a,b\}.txt`
+    fs::write(corpus.join("dir{a,b}.txt"), "phone=+79991234567\n").expect("write dir{a,b}.txt");
+    // File `sub/skip.txt` -> MUST be excluded by Windows-style separator `sub\skip.txt`
+    fs::write(sub.join("skip.txt"), "phone=+79991234567\n").expect("write sub/skip.txt");
+    // File `fooA].txt` -> MUST be excluded by `foo[A-\]].txt` (and must compile cleanly)
+    fs::write(corpus.join("fooA].txt"), "phone=+79991234567\n").expect("write fooA].txt");
+
+    ws.store()
+        .add_allowlist_path(r"foo\[bar.txt")
+        .expect("add foo\\[bar.txt");
+    ws.store()
+        .add_allowlist_path(r"dir\{a,b\}.txt")
+        .expect("add dir\\{a,b\\}.txt");
+    ws.store()
+        .add_allowlist_path(r"sub\skip.txt")
+        .expect("add sub\\skip.txt");
+    ws.store()
+        .add_allowlist_path(r"foo[A-\]].txt")
+        .expect("add foo[A-\\]].txt");
+    ws.store()
+        .add_allowlist_path(r"dir\sub\*.tmp")
+        .expect("add dir\\sub\\*.tmp");
+
+    let outcome = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![corpus]),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start_scan with escaped allowlist globs must not fail")
+    .wait()
+    .expect("wait scan");
+    assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+
+    let ulid = outcome.scan_ulid.expect("ulid");
+    let opened = ws.scan_view().open_scan(&ulid).expect("open scan");
+    let objects = opened.query_objects(&ads_app::ObjectPageRequest {
+        limit: 50,
+        ..ads_app::ObjectPageRequest::default()
+    });
+    assert_eq!(
+        objects.rows.len(),
+        1,
+        "only dir/a.txt should be scanned; got: {:?}",
+        objects.rows.iter().map(|r| &r.uri).collect::<Vec<_>>()
+    );
+    assert!(
+        objects.rows[0].uri.ends_with("dir/a.txt"),
+        "expected dir/a.txt, got {}",
+        objects.rows[0].uri
+    );
+    assert_eq!(
+        objects.rows[0].finding_count, 1,
+        "PII in dir/a.txt must be detected"
+    );
 }
 
 #[test]

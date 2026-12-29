@@ -406,6 +406,28 @@ fn apply_ocr_override(
     }
 }
 
+fn detector_manifest_has_pack_detectors(manifest: &[ads_store::DetectorManifestEntry]) -> bool {
+    manifest.iter().any(|entry| {
+        !matches!(
+            entry.category.as_str(),
+            "user_signature" | "user_regex" | "user_dictionary"
+        )
+    })
+}
+
+fn allowed_pack_ids_for_spec(
+    spec: &ads_config::ScanSpec,
+    detector_manifest: &[ads_store::DetectorManifestEntry],
+) -> Option<BTreeSet<String>> {
+    if !spec.packs_snapshot.is_empty() {
+        return Some(spec.packs_snapshot.iter().map(|p| p.id.clone()).collect());
+    }
+    if !detector_manifest_has_pack_detectors(detector_manifest) {
+        return Some(BTreeSet::new());
+    }
+    None
+}
+
 fn collect_errored_uris_from_store(store: &ads_store::ScanStore) -> Vec<(String, u64)> {
     let snapshot = store.live_index_snapshot();
     let mut seen = BTreeSet::new();
@@ -562,14 +584,9 @@ pub fn start_scan(
         };
         let effective_ocr_enabled = options.ocr_enabled.or(parent_spec.ocr_enabled);
         let effective_load_profile = options.load_profile.or(parent_spec.load_profile);
-        let allowed_pack_ids: Option<BTreeSet<String>> = (!parent_spec.packs_snapshot.is_empty())
-            .then(|| {
-                parent_spec
-                    .packs_snapshot
-                    .iter()
-                    .map(|p| p.id.clone())
-                    .collect()
-            });
+        let parent_meta = parent_store.meta();
+        let allowed_pack_ids =
+            allowed_pack_ids_for_spec(&parent_spec, &parent_meta.detector_manifest);
 
         let plan_state = workspace.build_per_scan_plan_state(
             Some(parent_spec.profile_snapshot.clone()),
@@ -789,8 +806,7 @@ pub fn resume_scan(
         };
 
     let (plan_state, effective_load_profile) = if let Some(ref spec) = scan_spec {
-        let allowed_pack_ids: Option<BTreeSet<String>> = (!spec.packs_snapshot.is_empty())
-            .then(|| spec.packs_snapshot.iter().map(|p| p.id.clone()).collect());
+        let allowed_pack_ids = allowed_pack_ids_for_spec(spec, &pre_meta.detector_manifest);
         let rebuilt = workspace.build_per_scan_plan_state(
             Some(spec.profile_snapshot.clone()),
             &spec.disabled_packs,
@@ -799,12 +815,12 @@ pub fn resume_scan(
             active_validator_fp,
         )?;
         let effective_ocr = options.ocr_enabled.or(spec.ocr_enabled);
-        if !has_explicit_extractor_registry {
+        if options.ocr_enabled.is_some() || !has_explicit_extractor_registry {
             apply_ocr_override(&mut overrides, effective_ocr)?;
         }
         (rebuilt, options.load_profile.or(spec.load_profile))
     } else {
-        if !has_explicit_extractor_registry {
+        if options.ocr_enabled.is_some() || !has_explicit_extractor_registry {
             apply_ocr_override(&mut overrides, options.ocr_enabled)?;
         }
         (workspace.plan_state(), options.load_profile)

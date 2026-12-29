@@ -1801,3 +1801,526 @@ fn retry_errored_from_scan_rejects_stdin_zero_errors_and_source_conflict() {
         "expected InvalidInput, got {err:?}"
     );
 }
+
+#[test]
+fn resume_scan_applies_explicit_ocr_enabled_with_custom_extractor_registry() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_ocr_explicit_reg");
+    let sk = SigningKey::from_bytes(&[21u8; 32]);
+    let _store = setup_workspace_with_packs(
+        &ws_dir,
+        &sk,
+        &[(
+            "alpha.adspack",
+            "pack-alpha",
+            vec![test_cbor_detector("alpha.token", "ALPHA_[0-9]{4}", "high")],
+        )],
+    );
+    let ws = open_ws(&ws_dir);
+
+    let data_dir = tmp.path().join("corpus");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    fs::write(data_dir.join("a_1.txt"), "ALPHA_1111").expect("write a_1");
+    fs::write(data_dir.join("b_2.txt"), "ALPHA_2222").expect("write b_2");
+
+    // Start & pause scan after 1st file.
+    let (barrier_ext, first_started_rx, release_tx) = BarrierTextExtractor::new();
+    let mut pause_reg = ExtractorRegistry::with_builtin_extractors();
+    pause_reg.register(barrier_ext as Arc<dyn FormatExtractor>);
+    let paused = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir.clone()]),
+        StartScanOptions {
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(pause_reg)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start paused");
+    let paused_ulid = paused.scan_ulid().expect("ulid").to_owned();
+    first_started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("1st file started");
+    paused.pause();
+    release_tx.send(()).expect("release");
+    let paused_out = paused.wait().expect("wait paused");
+    assert!(matches!(
+        paused_out.final_state,
+        ScanLifecycleState::Paused { .. }
+    ));
+
+    // 1. Resume with explicit registry that has NO OCR extractor + ocr_enabled = Some(true) -> PluginNotFound
+    let reg_no_ocr = Arc::new(ExtractorRegistry::with_builtin_extractors());
+    let err = resume_scan(
+        &ws,
+        &paused_ulid,
+        ResumeScanOptions {
+            extractor_registry: Some(reg_no_ocr),
+            ocr_enabled: Some(true),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect_err("explicit extractor_registry without OCR + ocr_enabled=Some(true) must fail");
+    assert!(
+        matches!(err, AppError::PluginNotFound { .. }),
+        "expected PluginNotFound, got {err:?}"
+    );
+
+    // 2. Resume with explicit registry that HAS an OCR extractor + ocr_enabled = Some(false) -> OCR NOT called!
+    let ocr_calls = Arc::new(AtomicUsize::new(0));
+    let mut reg_with_ocr = ExtractorRegistry::with_builtin_extractors();
+    reg_with_ocr.register(Arc::new(CountingOcrExtractor {
+        calls: Arc::clone(&ocr_calls),
+    }));
+    let resumed_off = resume_scan(
+        &ws,
+        &paused_ulid,
+        ResumeScanOptions {
+            extractor_registry: Some(Arc::new(reg_with_ocr)),
+            ocr_enabled: Some(false),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume with explicit registry + ocr_enabled=Some(false)")
+    .wait()
+    .expect("wait resumed");
+    assert_eq!(resumed_off.final_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        ocr_calls.load(Ordering::SeqCst),
+        0,
+        "explicit ocr_enabled=Some(false) must strip OCR extractors from explicit extractor_registry"
+    );
+
+    // 3. Another paused scan: resume with explicit registry that HAS an OCR extractor + ocr_enabled = Some(true) -> OCR IS called!
+    let (barrier_ext2, first_started_rx2, release_tx2) = BarrierTextExtractor::new();
+    let mut pause_reg2 = ExtractorRegistry::with_builtin_extractors();
+    pause_reg2.register(barrier_ext2 as Arc<dyn FormatExtractor>);
+    let paused2 = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions {
+            ocr_enabled: Some(false),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(pause_reg2)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start paused2");
+    let second_ulid = paused2.scan_ulid().expect("ulid2").to_owned();
+    first_started_rx2
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("1st file started");
+    paused2.pause();
+    release_tx2.send(()).expect("release2");
+    let second_paused_out = paused2.wait().expect("wait paused2");
+    assert!(matches!(
+        second_paused_out.final_state,
+        ScanLifecycleState::Paused { .. }
+    ));
+
+    let ocr_calls2 = Arc::new(AtomicUsize::new(0));
+    let mut reg_with_ocr2 = ExtractorRegistry::with_builtin_extractors();
+    reg_with_ocr2.register(Arc::new(CountingOcrExtractor {
+        calls: Arc::clone(&ocr_calls2),
+    }));
+    let resumed_on = resume_scan(
+        &ws,
+        &second_ulid,
+        ResumeScanOptions {
+            extractor_registry: Some(Arc::new(reg_with_ocr2)),
+            ocr_enabled: Some(true),
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume with explicit registry + ocr_enabled=Some(true)")
+    .wait()
+    .expect("wait resumed2");
+    assert_eq!(resumed_on.final_state, ScanLifecycleState::Completed);
+    assert!(
+        ocr_calls2.load(Ordering::SeqCst) >= 1,
+        "explicit ocr_enabled=Some(true) with explicit OCR registry must run OCR extractor"
+    );
+
+    // 4. Caller control: explicit registry WITH OCR + ocr_enabled = None on a scan whose
+    //    spec.ocr_enabled == Some(false) must NOT strip the caller's explicit OCR extractor.
+    let (barrier_ext3, first_started_rx3, release_tx3) = BarrierTextExtractor::new();
+    let mut pause_reg3 = ExtractorRegistry::with_builtin_extractors();
+    pause_reg3.register(barrier_ext3 as Arc<dyn FormatExtractor>);
+    let paused3 = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![tmp.path().join("corpus")]),
+        StartScanOptions {
+            ocr_enabled: Some(false),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(pause_reg3)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start paused3");
+    let third_ulid = paused3.scan_ulid().expect("ulid3").to_owned();
+    first_started_rx3
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("1st file started");
+    paused3.pause();
+    release_tx3.send(()).expect("release3");
+    let third_paused_out = paused3.wait().expect("wait paused3");
+    assert!(matches!(
+        third_paused_out.final_state,
+        ScanLifecycleState::Paused { .. }
+    ));
+
+    let ocr_calls3 = Arc::new(AtomicUsize::new(0));
+    let mut reg_with_ocr3 = ExtractorRegistry::with_builtin_extractors();
+    reg_with_ocr3.register(Arc::new(CountingOcrExtractor {
+        calls: Arc::clone(&ocr_calls3),
+    }));
+    let resumed_caller_control = resume_scan(
+        &ws,
+        &third_ulid,
+        ResumeScanOptions {
+            extractor_registry: Some(Arc::new(reg_with_ocr3)),
+            ocr_enabled: None,
+            ..ResumeScanOptions::default()
+        },
+    )
+    .expect("resume with explicit registry + ocr_enabled=None")
+    .wait()
+    .expect("wait resumed3");
+    assert_eq!(
+        resumed_caller_control.final_state,
+        ScanLifecycleState::Completed
+    );
+    assert!(
+        ocr_calls3.load(Ordering::SeqCst) >= 1,
+        "explicit extractor_registry with ocr_enabled=None must preserve caller's OCR extractor even when spec.ocr_enabled=Some(false)"
+    );
+}
+
+#[test]
+fn resume_scan_with_all_packs_disabled_preserves_zero_packs_when_new_pack_added() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_zero_packs_resume");
+    let sk = SigningKey::from_bytes(&[22u8; 32]);
+    let store = setup_workspace_with_packs(
+        &ws_dir,
+        &sk,
+        &[(
+            "alpha.adspack",
+            "pack-alpha",
+            vec![test_cbor_detector("alpha.token", "ALPHA_[0-9]{4}", "high")],
+        )],
+    );
+    // Add a user signature so the scan has an active rule even with all packs disabled.
+    store
+        .save_profile(&ScanProfileConfig {
+            user_signatures: vec![UserSignatureConfig {
+                key: String::from("custom.secret"),
+                literal: String::from("MY_SECRET_TOKEN"),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundarySetting::Substring,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+                enabled: true,
+            }],
+            ..ScanProfileConfig::default()
+        })
+        .expect("save profile with user signature");
+
+    let ws = open_ws(&ws_dir);
+
+    let data_dir = tmp.path().join("corpus");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    fs::write(
+        data_dir.join("a_1.txt"),
+        "MY_SECRET_TOKEN ALPHA_1111 BETA_1111",
+    )
+    .expect("write a_1");
+    fs::write(
+        data_dir.join("b_2.txt"),
+        "MY_SECRET_TOKEN ALPHA_2222 BETA_2222",
+    )
+    .expect("write b_2");
+
+    let (barrier_ext, first_started_rx, release_tx) = BarrierTextExtractor::new();
+    let mut pause_reg = ExtractorRegistry::with_builtin_extractors();
+    pause_reg.register(barrier_ext as Arc<dyn FormatExtractor>);
+
+    let paused = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions {
+            disabled_packs: vec![String::from("pack-alpha")],
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(pause_reg)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan with all packs disabled");
+    let paused_ulid = paused.scan_ulid().expect("ulid").to_owned();
+    first_started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("1st file started");
+    paused.pause();
+    release_tx.send(()).expect("release");
+    let paused_out = paused.wait().expect("wait paused");
+    assert!(matches!(
+        paused_out.final_state,
+        ScanLifecycleState::Paused { .. }
+    ));
+
+    let pre_fp = ws
+        .scan_view()
+        .open_scan(&paused_ulid)
+        .expect("open paused")
+        .meta()
+        .plan_fingerprint;
+
+    // Add a brand new .adspack to workspace and reload plan before resume_scan!
+    let beta_bytes = build_signed_pack(
+        &sk,
+        "pack-beta",
+        &[test_cbor_detector("beta.token", "BETA_[0-9]{4}", "high")],
+    );
+    fs::write(ws.paths().packs_dir().join("beta.adspack"), beta_bytes).expect("write beta pack");
+    ws.reload_plan(None, None).expect("reload plan with beta");
+
+    // Resume MUST keep 0 active packs, preserve the exact plan_fingerprint, and only match user rule!
+    let resumed_out = resume_scan(&ws, &paused_ulid, ResumeScanOptions::default())
+        .expect("resume_scan must preserve 0 active packs despite new pack in workspace")
+        .wait()
+        .expect("wait resumed");
+    assert_eq!(resumed_out.final_state, ScanLifecycleState::Completed);
+    let post_fp = ws
+        .scan_view()
+        .open_scan(&paused_ulid)
+        .expect("open resumed")
+        .meta()
+        .plan_fingerprint;
+    assert_eq!(post_fp, pre_fp);
+    assert_eq!(
+        resumed_out.summary.total_occurrences, 2,
+        "only custom.secret should match across both files, never pack-alpha or pack-beta"
+    );
+}
+
+#[test]
+fn legacy_scan_spec_without_packs_snapshot_and_with_disabled_pack_keeps_active_pack_on_resume() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_legacy_disabled_pack");
+    let sk = SigningKey::from_bytes(&[23u8; 32]);
+    let _store = setup_workspace_with_packs(
+        &ws_dir,
+        &sk,
+        &[
+            (
+                "alpha.adspack",
+                "pack-alpha",
+                vec![test_cbor_detector("alpha.token", "ALPHA_[0-9]{4}", "high")],
+            ),
+            (
+                "beta.adspack",
+                "pack-beta",
+                vec![test_cbor_detector("beta.token", "BETA_[0-9]{4}", "high")],
+            ),
+        ],
+    );
+    let ws = open_ws(&ws_dir);
+
+    let data_dir = tmp.path().join("corpus");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    fs::write(data_dir.join("a_1.txt"), "ALPHA_1111 BETA_1111").expect("write a_1");
+    fs::write(data_dir.join("b_2.txt"), "ALPHA_2222 BETA_2222").expect("write b_2");
+
+    let (barrier_ext, first_started_rx, release_tx) = BarrierTextExtractor::new();
+    let mut pause_reg = ExtractorRegistry::with_builtin_extractors();
+    pause_reg.register(barrier_ext as Arc<dyn FormatExtractor>);
+
+    let paused = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions {
+            disabled_packs: vec![String::from("pack-alpha")],
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(pause_reg)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start scan with pack-alpha disabled");
+    let paused_ulid = paused.scan_ulid().expect("ulid").to_owned();
+    first_started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("1st file started");
+    paused.pause();
+    release_tx.send(()).expect("release");
+    let paused_out = paused.wait().expect("wait paused");
+    assert!(matches!(
+        paused_out.final_state,
+        ScanLifecycleState::Paused { .. }
+    ));
+
+    // Simulate a legacy scan_spec.json that predates `packs_snapshot` (empty `packs_snapshot`,
+    // non-empty `disabled_packs`, while `pack-beta` detectors are present in `detector_manifest`).
+    let mut spec = ws.store().load_scan_spec(&paused_ulid).expect("load spec");
+    spec.packs_snapshot.clear();
+    ws.store()
+        .save_scan_spec(&paused_ulid, &spec)
+        .expect("save legacy spec");
+
+    let resumed = resume_scan(&ws, &paused_ulid, ResumeScanOptions::default())
+        .expect("legacy spec with active pack in detector_manifest must resume cleanly")
+        .wait()
+        .expect("wait resumed");
+    assert_eq!(resumed.final_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        resumed.summary.total_occurrences, 2,
+        "pack-beta must remain active across both files"
+    );
+}
+
+#[test]
+fn retry_errored_with_all_packs_disabled_preserves_zero_packs_when_new_pack_added() {
+    struct FailOnceExtractor {
+        should_fail: Arc<AtomicBool>,
+    }
+
+    impl FormatExtractor for FailOnceExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            let mut caps =
+                ExtractorCapabilities::new("test.fail_once", "text", ExtractorTier::BuiltinFast);
+            caps.priority = 1;
+            caps
+        }
+
+        fn probe(&self, info: &ProbeInfo<'_>) -> ProbeMatch {
+            if info.effective_extension() == Some("txt") {
+                ProbeMatch::ContainerSpecialized
+            } else {
+                ProbeMatch::None
+            }
+        }
+
+        fn extract(
+            &self,
+            input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            if self.should_fail.load(Ordering::SeqCst) {
+                return Err(ExtractError::Io(String::from("transient error")));
+            }
+            let mut buf = Vec::new();
+            input.read_to_end(&mut buf)?;
+            let text = String::from_utf8_lossy(&buf);
+            emitter.emit(ExtractEvent::TextChunk {
+                text: Cow::Borrowed(&text),
+                locator_segments: Vec::new(),
+                base_offset: Some(0),
+                encoding: Some(String::from("utf-8")),
+                offset_map: None,
+            })?;
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: Some(String::from("utf-8")),
+                detected_format: Some(String::from("text")),
+            })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_retry_zero_packs");
+    let sk = SigningKey::from_bytes(&[24u8; 32]);
+    let store = setup_workspace_with_packs(
+        &ws_dir,
+        &sk,
+        &[(
+            "alpha.adspack",
+            "pack-alpha",
+            vec![test_cbor_detector("alpha.token", "ALPHA_[0-9]{4}", "high")],
+        )],
+    );
+    store
+        .save_profile(&ScanProfileConfig {
+            user_signatures: vec![UserSignatureConfig {
+                key: String::from("custom.secret"),
+                literal: String::from("MY_SECRET_TOKEN"),
+                severity: Severity::High,
+                boundary_mode: UserSigBoundarySetting::Substring,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+                enabled: true,
+            }],
+            ..ScanProfileConfig::default()
+        })
+        .expect("save profile");
+    let ws = open_ws(&ws_dir);
+
+    let data_dir = tmp.path().join("corpus");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    fs::write(
+        data_dir.join("doc.txt"),
+        "MY_SECRET_TOKEN ALPHA_1111 BETA_1111",
+    )
+    .expect("write");
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    let mut reg = ExtractorRegistry::with_builtin_extractors();
+    reg.register(Arc::new(FailOnceExtractor {
+        should_fail: Arc::clone(&should_fail),
+    }));
+
+    let parent = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions {
+            disabled_packs: vec![String::from("pack-alpha")],
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(reg)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start parent scan")
+    .wait()
+    .expect("wait parent");
+    let parent_ulid = parent.scan_ulid.expect("parent ulid");
+    assert_eq!(parent.errored_objects, 1);
+
+    // Add a brand new .adspack to workspace and reload before RetryErrored!
+    let beta_bytes = build_signed_pack(
+        &sk,
+        "pack-beta",
+        &[test_cbor_detector("beta.token", "BETA_[0-9]{4}", "high")],
+    );
+    fs::write(ws.paths().packs_dir().join("beta.adspack"), beta_bytes).expect("write beta pack");
+    ws.reload_plan(None, None).expect("reload plan with beta");
+
+    should_fail.store(false, Ordering::SeqCst);
+    let mut ok_reg = ExtractorRegistry::with_builtin_extractors();
+    ok_reg.register(Arc::new(FailOnceExtractor {
+        should_fail: Arc::clone(&should_fail),
+    }));
+    let retry_out = start_scan(
+        &ws,
+        ScanSource::RetryErrored,
+        StartScanOptions {
+            retry_errored_from_scan: Some(parent_ulid),
+            io_threads: Some(1),
+            cpu_threads: Some(1),
+            extractor_registry: Some(Arc::new(ok_reg)),
+            ..StartScanOptions::default()
+        },
+    )
+    .expect("start retry scan")
+    .wait()
+    .expect("wait retry");
+    assert_eq!(retry_out.final_state, ScanLifecycleState::Completed);
+    assert_eq!(
+        retry_out.summary.total_occurrences, 1,
+        "RetryErrored with 0 active packs must only match custom.secret, never newly added pack-beta"
+    );
+}

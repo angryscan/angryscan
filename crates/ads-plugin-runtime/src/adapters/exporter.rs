@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ads_export::stage_b::{
     ManifestMetaTable, build_export_distinct_dto, build_export_finding_dto,
-    for_each_affected_finding, for_each_scanned_object,
+    compute_visible_export_counts, for_each_affected_finding, for_each_scanned_object,
 };
 use ads_export::{ExportError, PostScanExportOptions, PostScanExporter};
 use ads_plugin::{ADS_ERR_RESOURCE_LIMIT, PluginError};
@@ -159,26 +159,55 @@ impl PostScanExporter for PluginExporterAdapter {
         let table = ManifestMetaTable::build(&meta, options);
 
         let body_res: Result<(), ExportError> = (|| {
+            let visible = compute_visible_export_counts(store, &meta, &table, options)?;
+
             // 1. All scanned objects (`Affected`, `Clean`, `Skipped`, `Errored`)
             for_each_scanned_object(store, |row, summary| {
                 if is_export_cancelled(options) {
                     return Err(cancelled_export_error());
                 }
-                let status = match row.status {
-                    ObjectStatus::Affected => RuntimeExportObjectStatus::Affected,
-                    ObjectStatus::Clean => RuntimeExportObjectStatus::Clean,
-                    ObjectStatus::Skipped => RuntimeExportObjectStatus::Skipped,
-                    ObjectStatus::Errored => RuntimeExportObjectStatus::Errored,
-                };
+                let (status, finding_count, distinct_value_count) =
+                    match (row.status, visible.as_ref()) {
+                        (ObjectStatus::Affected, Some(vis)) => {
+                            match vis.per_object.get(&row.object_id) {
+                                Some(stats) => (
+                                    RuntimeExportObjectStatus::Affected,
+                                    stats.finding_count,
+                                    stats.distinct_count,
+                                ),
+                                None => (RuntimeExportObjectStatus::Clean, 0, 0),
+                            }
+                        }
+                        (ObjectStatus::Affected, None) => (
+                            RuntimeExportObjectStatus::Affected,
+                            row.finding_count,
+                            summary.map_or(0, |s| s.distinct_value_count),
+                        ),
+                        (ObjectStatus::Clean, _) => (
+                            RuntimeExportObjectStatus::Clean,
+                            row.finding_count,
+                            summary.map_or(0, |s| s.distinct_value_count),
+                        ),
+                        (ObjectStatus::Skipped, _) => (
+                            RuntimeExportObjectStatus::Skipped,
+                            row.finding_count,
+                            summary.map_or(0, |s| s.distinct_value_count),
+                        ),
+                        (ObjectStatus::Errored, _) => (
+                            RuntimeExportObjectStatus::Errored,
+                            row.finding_count,
+                            summary.map_or(0, |s| s.distinct_value_count),
+                        ),
+                    };
                 let rt_obj = RuntimeExportObject {
                     status,
                     object_id: row.object_id,
                     source_uri: row.uri.clone(),
                     format: row.format.clone(),
                     total_bytes: row.size,
-                    finding_count: row.finding_count,
+                    finding_count,
                     scanned_bytes: summary.map_or(0, |s| s.scanned_bytes),
-                    distinct_value_count: summary.map_or(0, |s| s.distinct_value_count),
+                    distinct_value_count,
                     skip_reason: row.skip_reason.as_ref().map(SkipReason::reason_code),
                     error_message: summary.and_then(|s| s.error_message.clone()),
                 };

@@ -617,24 +617,33 @@ pub fn completed_distinct_count(store: &ScanStore, meta: &ScanMeta) -> Option<u6
     store.distinct_stats().ok().map(|d| d.total_distinct_values)
 }
 
+/// Per-object unsuppressed finding statistics computed for post-scan exports.
 #[derive(Debug, Default)]
-pub(crate) struct VisibleObjectStats {
-    pub(crate) finding_count: u64,
-    pub(crate) max_severity: Option<Severity>,
-    pub(crate) distinct_count: u64,
+pub struct VisibleObjectStats {
+    /// Number of unsuppressed findings on this object.
+    pub finding_count: u64,
+    /// Highest severity among unsuppressed findings on this object.
+    pub max_severity: Option<Severity>,
+    /// Number of distinct unsuppressed `value_hmac` values on this object.
+    pub distinct_count: u64,
 }
 
+/// Scan-wide and per-object unsuppressed counts computed when value suppression is active.
 #[derive(Debug, Default)]
-pub(crate) struct VisibleExportCounts {
-    pub(crate) total_findings: u64,
-    pub(crate) affected_objects: u64,
-    pub(crate) distinct_values: Option<u64>,
-    pub(crate) per_object: HashMap<u64, VisibleObjectStats>,
+pub struct VisibleExportCounts {
+    /// Total unsuppressed finding occurrences across all objects.
+    pub total_findings: u64,
+    /// Number of objects with at least one unsuppressed finding.
+    pub affected_objects: u64,
+    /// Total unsuppressed distinct values when the scan is finalized (`Completed`).
+    pub distinct_values: Option<u64>,
+    /// Unsuppressed per-object statistics keyed by `object_id`.
+    pub per_object: HashMap<u64, VisibleObjectStats>,
 }
 
 /// Computes unsuppressed aggregate counts when `options.suppressed_value_predicate` is set;
 /// returns `Ok(None)` in O(1) when no suppression predicate is active.
-pub(crate) fn compute_visible_export_counts(
+pub fn compute_visible_export_counts(
     store: &ScanStore,
     meta: &ScanMeta,
     table: &ManifestMetaTable,

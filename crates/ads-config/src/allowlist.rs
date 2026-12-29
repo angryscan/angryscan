@@ -249,6 +249,16 @@ const fn decode_hex_nibble(byte: u8) -> Option<u8> {
 
 /// Validates an allowlist path glob pattern (non-empty, bounded length, no NUL/control chars,
 /// balanced `[...]` character classes and `{...}` brace alternations).
+///
+/// # Backslash (`\`) contract (synchronized with `ads_flow::FsDataSource`)
+/// - `/` is the canonical cross-platform path separator — always use `/` before wildcards
+///   (`dir/sub/*.tmp`, `dir/sub/**`) and for UNC paths (`//server/share/**`).
+/// - `\` followed by a glob metacharacter (`[`, `]`, `{`, `}`, `*`, `?`, `\`), `\,` inside
+///   `{...}` brace alternations, or any `\c` inside a `[...]` character class (e.g., `\]`,
+///   `\-`, `\\`) is preserved as a POSIX glob escape rather than rewritten to `/`.
+/// - `\` followed by any other character (e.g., `dir\sub\file.txt`) is normalized to `/` as a
+///   path separator during glob compilation.
+/// - A dangling trailing `\` is rejected.
 pub fn validate_allowlist_glob(glob: &str) -> Result<(), ConfigError> {
     if glob.is_empty() || glob.trim().is_empty() {
         return Err(ConfigError::InvalidConfig {

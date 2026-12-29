@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use ads_extract::RandomAccessSource;
 use ads_sink::SkipReason;
 use ads_types::SourceFingerprint;
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::source::{
     DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject,
@@ -824,6 +824,77 @@ fn is_absolute_glob_pattern(normalized: &str) -> bool {
     normalized.starts_with('/') || is_windows_drive_absolute_str(normalized)
 }
 
+fn is_glob_metachar(ch: char) -> bool {
+    matches!(ch, '[' | ']' | '{' | '}' | '*' | '?' | '\\')
+}
+
+/// Normalizes path separators `\` -> `/` while preserving POSIX glob escapes (`\c`)
+/// before glob metacharacters (`[`, `]`, `{`, `}`, `*`, `?`, `\`), `\,` inside `{...}`
+/// brace alternations, and any escaped character inside `[...]` character classes
+/// (e.g., `\]`, `\-`, `\\`).
+fn normalize_glob_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut in_char_class = false;
+    let mut brace_depth: usize = 0;
+
+    while let Some(ch) = chars.next() {
+        if in_char_class {
+            match ch {
+                '\\' => {
+                    out.push('\\');
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                }
+                ']' => {
+                    out.push(']');
+                    in_char_class = false;
+                }
+                other => out.push(other),
+            }
+        } else {
+            match ch {
+                '\\' => match chars.peek().copied() {
+                    Some(next) if is_glob_metachar(next) || (brace_depth > 0 && next == ',') => {
+                        out.push('\\');
+                        out.push(next);
+                        let _ = chars.next();
+                    }
+                    Some(_) => {
+                        out.push('/');
+                    }
+                    None => {
+                        out.push('\\');
+                    }
+                },
+                '[' => {
+                    out.push('[');
+                    in_char_class = true;
+                }
+                '{' => {
+                    out.push('{');
+                    brace_depth = brace_depth.saturating_add(1);
+                }
+                '}' => {
+                    out.push('}');
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                other => out.push(other),
+            }
+        }
+    }
+
+    out
+}
+
+fn build_glob(raw: &str, pattern: &str) -> Result<Glob, DataSourceError> {
+    GlobBuilder::new(pattern)
+        .backslash_escape(true)
+        .build()
+        .map_err(|e| DataSourceError::CorruptFormat(format!("invalid glob '{raw}': {e}")))
+}
+
 fn add_glob_pattern(
     builder: &mut GlobSetBuilder,
     raw: &str,
@@ -833,23 +904,15 @@ fn add_glob_pattern(
     if for_directories {
         if let Some(prefix) = normalized.strip_suffix("/**") {
             if !prefix.is_empty() {
-                let g = Glob::new(prefix).map_err(|e| {
-                    DataSourceError::CorruptFormat(format!("invalid glob '{raw}': {e}"))
-                })?;
-                builder.add(g);
+                builder.add(build_glob(raw, prefix)?);
             }
         } else if let Some(prefix) = normalized.strip_suffix('/')
             && !prefix.is_empty()
         {
-            let g = Glob::new(prefix).map_err(|e| {
-                DataSourceError::CorruptFormat(format!("invalid glob '{raw}': {e}"))
-            })?;
-            builder.add(g);
+            builder.add(build_glob(raw, prefix)?);
         }
     }
-    let glob = Glob::new(normalized)
-        .map_err(|e| DataSourceError::CorruptFormat(format!("invalid glob '{raw}': {e}")))?;
-    builder.add(glob);
+    builder.add(build_glob(raw, normalized)?);
     Ok(())
 }
 
@@ -867,7 +930,7 @@ fn compile_glob_set(
     let mut has_abs = false;
 
     for raw in patterns {
-        let normalized = raw.replace('\\', "/");
+        let normalized = normalize_glob_pattern(raw);
         if is_absolute_glob_pattern(&normalized) {
             has_abs = true;
             add_glob_pattern(&mut abs_builder, raw, &normalized, for_directories)?;
@@ -1143,5 +1206,109 @@ fn acquire_dir_identity(
                 Ok(ResolveOutcome::Stop)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_compile_preserves_posix_escapes_and_converts_path_separators() {
+        assert_eq!(normalize_glob_pattern(r"foo\[bar.txt"), r"foo\[bar.txt");
+        assert_eq!(normalize_glob_pattern(r"dir\{a,b\}.txt"), r"dir\{a,b\}.txt");
+        assert_eq!(normalize_glob_pattern(r"foo[A-\]].txt"), r"foo[A-\]].txt");
+        assert_eq!(normalize_glob_pattern(r"foo[a\-z].txt"), r"foo[a\-z].txt");
+        assert_eq!(
+            normalize_glob_pattern(r"dir\sub\file.txt"),
+            "dir/sub/file.txt"
+        );
+        assert_eq!(normalize_glob_pattern(r"dir\sub\*.tmp"), r"dir/sub\*.tmp");
+        assert_eq!(
+            normalize_glob_pattern(r"dir/{a\,b,c}.txt"),
+            r"dir/{a\,b,c}.txt"
+        );
+
+        let globs = compile_glob_set(
+            &[
+                String::from(r"foo\[bar.txt"),
+                String::from(r"dir\{a,b\}.txt"),
+                String::from(r"foo[A-\]].txt"),
+                String::from(r"dir\sub\*.tmp"),
+                String::from(r"dir\sub\file.txt"),
+                String::from(r"dir/{a\,b,c}.txt"),
+            ],
+            false,
+        )
+        .expect("compile_glob_set must succeed for all validated patterns");
+
+        assert!(globs.matches(
+            Some(Path::new("foo[bar.txt")),
+            Path::new("/foo[bar.txt"),
+            Some("foo[bar.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("dir{a,b}.txt")),
+            Path::new("/dir{a,b}.txt"),
+            Some("dir{a,b}.txt"),
+            false
+        ));
+        assert!(!globs.matches(
+            Some(Path::new("dir/a.txt")),
+            Path::new("/dir/a.txt"),
+            Some("a.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("fooA].txt")),
+            Path::new("/fooA].txt"),
+            Some("fooA].txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("dir/sub/file.txt")),
+            Path::new("/dir/sub/file.txt"),
+            Some("file.txt"),
+            false
+        ));
+        // `\*` is preserved as an escaped literal `*` (not a path separator before wildcard).
+        assert!(!globs.matches(
+            Some(Path::new("dir/sub/foo.tmp")),
+            Path::new("/dir/sub/foo.tmp"),
+            Some("foo.tmp"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("dir/sub*.tmp")),
+            Path::new("/dir/sub*.tmp"),
+            Some("sub*.tmp"),
+            false
+        ));
+        // `\,` inside `{...}` is preserved as a literal comma rather than rewritten to `/,`.
+        assert!(globs.matches(
+            Some(Path::new("dir/a,b.txt")),
+            Path::new("/dir/a,b.txt"),
+            Some("a,b.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("dir/c.txt")),
+            Path::new("/dir/c.txt"),
+            Some("c.txt"),
+            false
+        ));
+        assert!(!globs.matches(
+            Some(Path::new("dir/a/.txt")),
+            Path::new("/dir/a/.txt"),
+            Some(".txt"),
+            false
+        ));
+        assert!(!globs.matches(
+            Some(Path::new("dir/b.txt")),
+            Path::new("/dir/b.txt"),
+            Some("b.txt"),
+            false
+        ));
     }
 }
