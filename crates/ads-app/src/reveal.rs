@@ -40,6 +40,10 @@ pub const DEFAULT_DISTINCT_REVEAL_MAX_FALLBACK: usize = 5;
 /// [`RevealContextService::reveal_distinct_value_hmac`].
 pub const MAX_DISTINCT_REVEAL_FALLBACK: usize = 20;
 
+/// Maximum number of matching findings attempted within a single candidate file by
+/// [`RevealContextService::reveal_distinct_value_hmac`].
+const MAX_DISTINCT_FINDINGS_PER_FILE: usize = 16;
+
 /// Sanitized record of a candidate file skipped while resolving a distinct `value_hmac`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DistinctRevealSkipReason {
@@ -453,7 +457,12 @@ impl<'a> RevealContextService<'a> {
                     continue;
                 }
             };
-            let Some(target) = all_findings.iter().find(|f| f.value_hmac == value_hmac) else {
+            let matching_targets: Vec<&FindingRecord> = all_findings
+                .iter()
+                .filter(|f| f.value_hmac == value_hmac)
+                .take(MAX_DISTINCT_FINDINGS_PER_FILE)
+                .collect();
+            if matching_targets.is_empty() {
                 let reason = String::from("no matching value_hmac finding in object ledger");
                 skipped_reasons.push(DistinctRevealSkipReason {
                     object_id: candidate.object_id,
@@ -463,39 +472,7 @@ impl<'a> RevealContextService<'a> {
                 fallback_attempts += 1;
                 last_outcome = RevealContextOutcome::IoError(reason);
                 continue;
-            };
-
-            let effective_provider = if let Some(provider) = options.source_provider.as_ref() {
-                Some(Arc::clone(provider))
-            } else if !is_non_file_uri(&summary.uri)
-                || ws_provider
-                    .as_ref()
-                    .is_some_and(|p| p.supports(&summary.uri, &target.locator))
-            {
-                ws_provider.clone()
-            } else {
-                let cached = scan_connector_provider.get_or_insert_with(|| {
-                    let opened = match self.workspace.store().try_load_scan_spec(scan_ulid) {
-                        Ok(Some(spec)) => open_scan_source_provider(self.workspace, &spec),
-                        Ok(None) => Ok(None),
-                        Err(err) => Err(AppError::from(err)),
-                    };
-                    opened.map_err(|err| sanitize_error_or_detail_text(&err.to_string()))
-                });
-                match cached {
-                    Ok(provider) => provider.clone().or_else(|| ws_provider.clone()),
-                    Err(reason) => {
-                        skipped_reasons.push(DistinctRevealSkipReason {
-                            object_id: candidate.object_id,
-                            uri: sanitized_uri,
-                            reason: reason.clone(),
-                        });
-                        fallback_attempts += 1;
-                        last_outcome = RevealContextOutcome::IoError(reason.clone());
-                        continue;
-                    }
-                }
-            };
+            }
 
             let parsed_path = if is_non_file_uri(&summary.uri) {
                 None
@@ -516,119 +493,156 @@ impl<'a> RevealContextService<'a> {
                 }
             };
 
-            let detector_key = resolve_detector_key(
-                &target.detector_key,
-                target.detector_id,
-                &meta.detector_manifest,
-                plan,
-            );
             let siblings = build_sibling_findings(&all_findings, &meta, plan);
-            let scan_had_analyzers = options.scan_had_analyzers.unwrap_or_else(|| {
-                !meta.active_analyzers.is_empty()
-                    || target.flags.contains(FindingFlags::EXTERNAL_ANALYZER)
-                    || has_trailing_utf8_span(&target.locator)
-            });
             let ledger_truncated = summary
                 .object_flags
                 .contains(ObjectFlags::LOCATORS_TRUNCATED);
-            let req = RevealContextRequest {
-                file_path: parsed_path.as_deref().unwrap_or_else(|| Path::new("")),
-                source_uri: Some(summary.uri.as_str()),
-                locator: &target.locator,
-                detector_key,
-                key_id: meta.key_id,
-                expected_value_hmac: target.value_hmac,
-                finding_flags: target.flags,
-                encoding: summary.encoding.clone(),
-                mode: options.mode,
-                context_radius_chars: options.context_radius_chars,
-                custom_validator: effective_validator,
-                sibling_findings: &siblings,
-                scan_had_analyzers,
-                ledger_unavailable_or_truncated: ledger_truncated,
-            };
 
-            let outcome = service
-                .reveal_contexts_batch_with_provider(
-                    std::slice::from_ref(&req),
-                    self.workspace.key_registry(),
-                    effective_provider,
-                    &is_cancelled,
-                )
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| {
-                    RevealContextOutcome::IoError(String::from(REVEAL_CANCELLED_MESSAGE))
-                });
-
-            if is_cancelled()
-                && matches!(
-                    &outcome,
-                    RevealContextOutcome::IoError(msg) if msg == REVEAL_CANCELLED_MESSAGE
-                )
-            {
-                return Ok(DistinctValueRevealResult {
-                    outcome,
-                    resolved_object_id: None,
-                    resolved_uri: None,
-                    fallback_attempts,
-                    skipped_reasons,
-                });
-            }
-
-            match outcome {
-                RevealContextOutcome::KeyUnavailable => {
+            let mut file_skip_reason: Option<String> = None;
+            for target in matching_targets {
+                if is_cancelled() {
                     return Ok(DistinctValueRevealResult {
-                        outcome: RevealContextOutcome::KeyUnavailable,
+                        outcome: RevealContextOutcome::IoError(String::from(
+                            REVEAL_CANCELLED_MESSAGE,
+                        )),
                         resolved_object_id: None,
                         resolved_uri: None,
                         fallback_attempts,
                         skipped_reasons,
                     });
                 }
-                RevealContextOutcome::Revealed {
-                    status: SpanVerifyStatus::Verified | SpanVerifyStatus::UnverifiedPluginError,
-                    ..
-                } => {
+
+                let effective_provider = if let Some(provider) = options.source_provider.as_ref() {
+                    Some(Arc::clone(provider))
+                } else if !is_non_file_uri(&summary.uri)
+                    || ws_provider
+                        .as_ref()
+                        .is_some_and(|p| p.supports(&summary.uri, &target.locator))
+                {
+                    ws_provider.clone()
+                } else {
+                    let cached = scan_connector_provider.get_or_insert_with(|| {
+                        let opened = match self.workspace.store().try_load_scan_spec(scan_ulid) {
+                            Ok(Some(spec)) => open_scan_source_provider(self.workspace, &spec),
+                            Ok(None) => Ok(None),
+                            Err(err) => Err(AppError::from(err)),
+                        };
+                        opened.map_err(|err| sanitize_error_or_detail_text(&err.to_string()))
+                    });
+                    match cached {
+                        Ok(provider) => provider.clone().or_else(|| ws_provider.clone()),
+                        Err(reason) => {
+                            file_skip_reason = Some(reason.clone());
+                            last_outcome = RevealContextOutcome::IoError(reason.clone());
+                            break;
+                        }
+                    }
+                };
+
+                let detector_key = resolve_detector_key(
+                    &target.detector_key,
+                    target.detector_id,
+                    &meta.detector_manifest,
+                    plan,
+                );
+                let scan_had_analyzers = options.scan_had_analyzers.unwrap_or_else(|| {
+                    !meta.active_analyzers.is_empty()
+                        || target.flags.contains(FindingFlags::EXTERNAL_ANALYZER)
+                        || has_trailing_utf8_span(&target.locator)
+                });
+                let req = RevealContextRequest {
+                    file_path: parsed_path.as_deref().unwrap_or_else(|| Path::new("")),
+                    source_uri: Some(summary.uri.as_str()),
+                    locator: &target.locator,
+                    detector_key,
+                    key_id: meta.key_id,
+                    expected_value_hmac: target.value_hmac,
+                    finding_flags: target.flags,
+                    encoding: summary.encoding.clone(),
+                    mode: options.mode,
+                    context_radius_chars: options.context_radius_chars,
+                    custom_validator: effective_validator,
+                    sibling_findings: &siblings,
+                    scan_had_analyzers,
+                    ledger_unavailable_or_truncated: ledger_truncated,
+                };
+
+                let outcome = service
+                    .reveal_contexts_batch_with_provider(
+                        std::slice::from_ref(&req),
+                        self.workspace.key_registry(),
+                        effective_provider,
+                        &is_cancelled,
+                    )
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| {
+                        RevealContextOutcome::IoError(String::from(REVEAL_CANCELLED_MESSAGE))
+                    });
+
+                if is_cancelled()
+                    && matches!(
+                        &outcome,
+                        RevealContextOutcome::IoError(msg) if msg == REVEAL_CANCELLED_MESSAGE
+                    )
+                {
                     return Ok(DistinctValueRevealResult {
                         outcome,
-                        resolved_object_id: Some(candidate.object_id),
-                        resolved_uri: Some(sanitize_error_or_detail_text(&summary.uri)),
+                        resolved_object_id: None,
+                        resolved_uri: None,
                         fallback_attempts,
                         skipped_reasons,
                     });
                 }
-                RevealContextOutcome::Revealed { status, .. } => {
-                    let reason =
-                        sanitize_error_or_detail_text(&format!("verify_status={status:?}"));
-                    skipped_reasons.push(DistinctRevealSkipReason {
-                        object_id: candidate.object_id,
-                        uri: sanitized_uri,
-                        reason,
-                    });
-                    fallback_attempts += 1;
-                    last_outcome = outcome;
+
+                match outcome {
+                    RevealContextOutcome::KeyUnavailable => {
+                        return Ok(DistinctValueRevealResult {
+                            outcome: RevealContextOutcome::KeyUnavailable,
+                            resolved_object_id: None,
+                            resolved_uri: None,
+                            fallback_attempts,
+                            skipped_reasons,
+                        });
+                    }
+                    RevealContextOutcome::Revealed {
+                        status: SpanVerifyStatus::Verified | SpanVerifyStatus::UnverifiedPluginError,
+                        ..
+                    } => {
+                        return Ok(DistinctValueRevealResult {
+                            outcome,
+                            resolved_object_id: Some(candidate.object_id),
+                            resolved_uri: Some(sanitize_error_or_detail_text(&summary.uri)),
+                            fallback_attempts,
+                            skipped_reasons,
+                        });
+                    }
+                    RevealContextOutcome::Revealed { status, .. } => {
+                        file_skip_reason = Some(sanitize_error_or_detail_text(&format!(
+                            "verify_status={status:?}"
+                        )));
+                        last_outcome = outcome;
+                    }
+                    RevealContextOutcome::IoError(msg) => {
+                        let sanitized_msg = sanitize_error_or_detail_text(&msg);
+                        file_skip_reason = Some(sanitized_msg.clone());
+                        last_outcome = RevealContextOutcome::IoError(sanitized_msg);
+                    }
+                    other => {
+                        file_skip_reason =
+                            Some(sanitize_error_or_detail_text(&format!("{other:?}")));
+                        last_outcome = other;
+                    }
                 }
-                RevealContextOutcome::IoError(msg) => {
-                    let sanitized_msg = sanitize_error_or_detail_text(&msg);
-                    skipped_reasons.push(DistinctRevealSkipReason {
-                        object_id: candidate.object_id,
-                        uri: sanitized_uri,
-                        reason: sanitized_msg.clone(),
-                    });
-                    fallback_attempts += 1;
-                    last_outcome = RevealContextOutcome::IoError(sanitized_msg);
-                }
-                other => {
-                    let reason = sanitize_error_or_detail_text(&format!("{other:?}"));
-                    skipped_reasons.push(DistinctRevealSkipReason {
-                        object_id: candidate.object_id,
-                        uri: sanitized_uri,
-                        reason,
-                    });
-                    fallback_attempts += 1;
-                    last_outcome = other;
-                }
+            }
+
+            if let Some(reason) = file_skip_reason {
+                skipped_reasons.push(DistinctRevealSkipReason {
+                    object_id: candidate.object_id,
+                    uri: sanitized_uri,
+                    reason,
+                });
+                fallback_attempts += 1;
             }
         }
 

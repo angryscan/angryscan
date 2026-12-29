@@ -64,7 +64,7 @@ fn is_explicit_config_path(raw: &str) -> bool {
         || Path::new(raw).is_file()
 }
 
-fn validate_job_for_scan(job: &JobConfig) -> Result<(), AppError> {
+fn validate_job_options_for_scan(job: &JobConfig) -> Result<(), AppError> {
     if job.schema_version != CONFIG_SCHEMA_VERSION {
         return Err(AppError::InvalidInput(format!(
             "unsupported job schema_version {} (expected {CONFIG_SCHEMA_VERSION})",
@@ -77,6 +77,32 @@ fn validate_job_for_scan(job: &JobConfig) -> Result<(), AppError> {
         )));
     }
     validate_optional_display_name("job.name", job.name.as_deref())?;
+    if let Some(depth) = job.archive_max_depth
+        && !(1..=64).contains(&depth)
+    {
+        return Err(AppError::InvalidInput(format!(
+            "job.archive_max_depth must be between 1 and 64 (got {depth})"
+        )));
+    }
+    for pack_id in &job.disabled_packs {
+        ads_config::validate_safe_id(pack_id).map_err(|err| {
+            AppError::InvalidInput(format!(
+                "invalid pack id '{pack_id}' in job.disabled_packs: {err}"
+            ))
+        })?;
+    }
+    if let Some(ref fmt) = job.export_format
+        && fmt.trim().is_empty()
+    {
+        return Err(AppError::InvalidInput(String::from(
+            "job.export_format must not be empty when specified",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_job_for_scan(job: &JobConfig) -> Result<(), AppError> {
+    validate_job_options_for_scan(job)?;
     if !job.targets.is_empty() && job.connection_id.is_some() {
         return Err(AppError::InvalidInput(String::from(
             "job.targets and job.connection_id are mutually exclusive",
@@ -126,20 +152,6 @@ fn validate_job_for_scan(job: &JobConfig) -> Result<(), AppError> {
             )));
         }
     }
-    if let Some(depth) = job.archive_max_depth
-        && !(1..=64).contains(&depth)
-    {
-        return Err(AppError::InvalidInput(format!(
-            "job.archive_max_depth must be between 1 and 64 (got {depth})"
-        )));
-    }
-    for pack_id in &job.disabled_packs {
-        ads_config::validate_safe_id(pack_id).map_err(|err| {
-            AppError::InvalidInput(format!(
-                "invalid pack id '{pack_id}' in job.disabled_packs: {err}"
-            ))
-        })?;
-    }
     if let Some(ref conn_sel) = job.connection_id {
         if conn_sel.is_empty() || conn_sel.trim().is_empty() || conn_sel.contains('\0') {
             return Err(AppError::InvalidInput(String::from(
@@ -152,41 +164,21 @@ fn validate_job_for_scan(job: &JobConfig) -> Result<(), AppError> {
             })?;
         }
     }
-    if let Some(ref fmt) = job.export_format
-        && fmt.trim().is_empty()
-    {
-        return Err(AppError::InvalidInput(String::from(
-            "job.export_format must not be empty when specified",
-        )));
-    }
     Ok(())
 }
 
-/// Converts a [`JobConfig`] into a `(ScanSource, StartScanOptions)` pair, preserving
-/// explicit caller overrides already set in `base_options` (except `job.archive_max_depth`,
-/// which updates `anti_bomb_limits.max_depth` while preserving all other [`ads_mem::AntiBombLimits`] fields).
-pub fn prepare_scan_from_job(
+/// Applies non-source [`JobConfig`] options onto `base_options`, preserving explicit caller
+/// overrides already set in `base_options` (except `job.archive_max_depth`, which updates
+/// `anti_bomb_limits.max_depth` while preserving all other [`ads_mem::AntiBombLimits`] fields).
+///
+/// Unlike [`prepare_scan_from_job`], this does not require `job.targets` or `job.connection_id`
+/// to be set, allowing callers to combine a template job with an explicit source such as
+/// [`ScanSource::Stdin`].
+pub fn apply_job_options_to_start_options(
     job: &JobConfig,
     mut base_options: StartScanOptions,
-) -> Result<(ScanSource, StartScanOptions), AppError> {
-    validate_job_for_scan(job)?;
-
-    let source = if let Some(ref connection_id) = job.connection_id {
-        let scope_override = (!job.selected_roots.is_empty()).then(|| ConnectorScopeOverride {
-            selected_roots: job.selected_roots.clone(),
-        });
-        ScanSource::Connector {
-            connection_id: connection_id.clone(),
-            scope_override,
-        }
-    } else {
-        let fs_cfg = FsDiscoveryConfig::new(job.targets.clone())
-            .with_include_globs(job.include_globs.clone())
-            .with_exclude_globs(job.exclude_globs.clone())
-            .with_max_file_size(job.max_file_size_bytes)
-            .with_follow_symlinks(job.follow_symlinks);
-        ScanSource::Fs(fs_cfg)
-    };
+) -> Result<StartScanOptions, AppError> {
+    validate_job_options_for_scan(job)?;
 
     if base_options.job_id.is_none() {
         base_options.job_id = Some(job.id.clone());
@@ -221,7 +213,41 @@ pub fn prepare_scan_from_job(
         base_options.export_out.clone_from(&job.export_out);
     }
 
-    Ok((source, base_options))
+    Ok(base_options)
+}
+
+/// Converts a [`JobConfig`] into a `(ScanSource, StartScanOptions)` pair, preserving
+/// explicit caller overrides already set in `base_options` (except `job.archive_max_depth`,
+/// which updates `anti_bomb_limits.max_depth` while preserving all other [`ads_mem::AntiBombLimits`] fields).
+///
+/// Filesystem discovery fields (`targets`, `include_globs`, `exclude_globs`, `max_file_size_bytes`,
+/// `follow_symlinks`) apply to filesystem jobs, whereas `connection_id` and `selected_roots` apply
+/// to connector jobs.
+pub fn prepare_scan_from_job(
+    job: &JobConfig,
+    base_options: StartScanOptions,
+) -> Result<(ScanSource, StartScanOptions), AppError> {
+    validate_job_for_scan(job)?;
+
+    let source = if let Some(ref connection_id) = job.connection_id {
+        let scope_override = (!job.selected_roots.is_empty()).then(|| ConnectorScopeOverride {
+            selected_roots: job.selected_roots.clone(),
+        });
+        ScanSource::Connector {
+            connection_id: connection_id.clone(),
+            scope_override,
+        }
+    } else {
+        let fs_cfg = FsDiscoveryConfig::new(job.targets.clone())
+            .with_include_globs(job.include_globs.clone())
+            .with_exclude_globs(job.exclude_globs.clone())
+            .with_max_file_size(job.max_file_size_bytes)
+            .with_follow_symlinks(job.follow_symlinks);
+        ScanSource::Fs(fs_cfg)
+    };
+
+    let options = apply_job_options_to_start_options(job, base_options)?;
+    Ok((source, options))
 }
 
 struct CompositeFsDataSource {
@@ -1010,21 +1036,38 @@ pub(crate) fn read_plan_for_profile(profile: &ScanProfileConfig) -> ReadPlan {
 
 pub(super) fn resolve_start_run_options(
     options: &StartScanOptions,
+    retry_parent_spec: Option<&ScanSpec>,
     profile: &ScanProfileConfig,
 ) -> (ReadPlan, bool, Option<usize>, Option<Duration>) {
-    let read_plan = options
-        .read_plan
-        .unwrap_or_else(|| read_plan_for_profile(profile));
-    let include_raw_bool = options
-        .include_raw_values
-        .unwrap_or(profile.include_raw_values);
+    let read_plan = options.read_plan.unwrap_or_else(|| {
+        retry_parent_spec.map_or_else(|| read_plan_for_profile(profile), |s| s.read_plan)
+    });
+    let include_raw_bool = options.include_raw_values.unwrap_or_else(|| {
+        retry_parent_spec.map_or(profile.include_raw_values, |s| s.include_raw_values)
+    });
     let context_radius = options
         .store_context_radius
+        .or_else(|| retry_parent_spec.and_then(|s| s.store_context_radius))
+        .or_else(|| retry_parent_spec.and_then(|s| s.profile_snapshot.store_context_radius))
         .or(profile.store_context_radius);
     let object_stall_timeout = match options.object_stall_timeout {
         StallTimeoutOverride::Disable | StallTimeoutOverride::Seconds(0) => None,
         StallTimeoutOverride::Seconds(n) => Some(Duration::from_secs(n)),
-        StallTimeoutOverride::Inherit => secs_to_nonzero_duration(profile.stall_timeout_secs),
+        StallTimeoutOverride::Inherit => match resolve_stall_timeout_secs(
+            retry_parent_spec.and_then(|s| s.object_stall_timeout_secs),
+        ) {
+            ResolvedTimeout::Disabled => None,
+            ResolvedTimeout::Seconds(d) => Some(d),
+            ResolvedTimeout::Unspecified => match resolve_stall_timeout_secs(
+                retry_parent_spec.and_then(|s| s.profile_snapshot.stall_timeout_secs),
+            ) {
+                ResolvedTimeout::Disabled => None,
+                ResolvedTimeout::Seconds(d) => Some(d),
+                ResolvedTimeout::Unspecified => {
+                    secs_to_nonzero_duration(profile.stall_timeout_secs)
+                }
+            },
+        },
     };
     (
         read_plan,
@@ -1261,7 +1304,7 @@ mod tests {
                 object_stall_timeout: override_mode,
                 ..StartScanOptions::default()
             };
-            let (_, _, _, resolved) = resolve_start_run_options(&opts, &profile_with_stall);
+            let (_, _, _, resolved) = resolve_start_run_options(&opts, None, &profile_with_stall);
             assert_eq!(resolved, None);
             assert_eq!(
                 encode_start_stall_timeout_secs(override_mode, resolved),
@@ -1274,7 +1317,7 @@ mod tests {
             object_stall_timeout: StallTimeoutOverride::Seconds(45),
             ..StartScanOptions::default()
         };
-        let (_, _, _, resolved) = resolve_start_run_options(&opts_sec, &profile_with_stall);
+        let (_, _, _, resolved) = resolve_start_run_options(&opts_sec, None, &profile_with_stall);
         assert_eq!(resolved, Some(Duration::from_secs(45)));
         assert_eq!(
             encode_start_stall_timeout_secs(opts_sec.object_stall_timeout, resolved),
@@ -1283,18 +1326,70 @@ mod tests {
 
         // Inherit uses profile.stall_timeout_secs (None -> None in both runtime and spec).
         let opts_inherit = StartScanOptions::default();
-        let (_, _, _, resolved_none) = resolve_start_run_options(&opts_inherit, &profile_none);
+        let (_, _, _, resolved_none) =
+            resolve_start_run_options(&opts_inherit, None, &profile_none);
         assert_eq!(resolved_none, None);
         assert_eq!(
             encode_start_stall_timeout_secs(opts_inherit.object_stall_timeout, resolved_none),
             None
         );
 
-        let (_, _, _, resolved_60) = resolve_start_run_options(&opts_inherit, &profile_with_stall);
+        let (_, _, _, resolved_60) =
+            resolve_start_run_options(&opts_inherit, None, &profile_with_stall);
         assert_eq!(resolved_60, Some(Duration::from_secs(60)));
         assert_eq!(
             encode_start_stall_timeout_secs(opts_inherit.object_stall_timeout, resolved_60),
             Some(60)
+        );
+    }
+
+    #[test]
+    fn resolve_start_run_options_inherits_retry_parent_spec_with_explicit_overrides() {
+        let profile = ScanProfileConfig {
+            include_raw_values: false,
+            store_context_radius: Some(8),
+            stall_timeout_secs: Some(60),
+            ..ScanProfileConfig::default()
+        };
+        let parent_fast = ReadPlan::FastScan {
+            seed: 7,
+            num_windows: 4,
+            window_size: 4096,
+        };
+        let mut parent_spec = spec_with_overrides(Some(32), Some(16), Some(90), Some(45));
+        parent_spec.read_plan = parent_fast;
+        parent_spec.include_raw_values = true;
+
+        // Default StartScanOptions inherits all 4 runtime fields from parent_spec.
+        let default_opts = StartScanOptions::default();
+        assert_eq!(
+            resolve_start_run_options(&default_opts, Some(&parent_spec), &profile),
+            (parent_fast, true, Some(32), Some(Duration::from_secs(90)))
+        );
+
+        // Explicit StartScanOptions overrides take precedence over parent_spec.
+        let explicit_opts = StartScanOptions {
+            read_plan: Some(ReadPlan::Full),
+            include_raw_values: Some(false),
+            store_context_radius: Some(12),
+            object_stall_timeout: StallTimeoutOverride::Seconds(15),
+            ..StartScanOptions::default()
+        };
+        assert_eq!(
+            resolve_start_run_options(&explicit_opts, Some(&parent_spec), &profile),
+            (
+                ReadPlan::Full,
+                false,
+                Some(12),
+                Some(Duration::from_secs(15))
+            )
+        );
+
+        // Parent spec with object_stall_timeout_secs = Some(0) disables stall watchdog on Inherit.
+        let parent_disabled = spec_with_overrides(None, Some(24), Some(0), Some(45));
+        assert_eq!(
+            resolve_start_run_options(&default_opts, Some(&parent_disabled), &profile),
+            (ReadPlan::Full, false, Some(24), None)
         );
     }
 

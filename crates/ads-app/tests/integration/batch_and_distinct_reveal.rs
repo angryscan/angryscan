@@ -889,3 +889,67 @@ fn reveal_distinct_value_hmac_caches_connector_open_error_across_candidates() {
         "connector open error must be cached after the first failure"
     );
 }
+
+#[test]
+fn reveal_distinct_value_hmac_falls_back_to_second_occurrence_in_same_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = open_test_workspace(&tmp.path().join("ws_same_file"), Vec::new());
+
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let file_path = data_dir.join("dup_email.txt");
+    let email = "repeat.user@samefile.example";
+    fs::write(&file_path, format!("first={email}\nsecond={email}\n")).expect("write dup_email.txt");
+
+    let scan_ulid = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan")
+    .scan_ulid
+    .expect("scan_ulid");
+
+    let store = ScanStore::open_readonly(ws.paths().scan_dir(&scan_ulid).unwrap()).unwrap();
+    let findings = store.read_object_findings(1).expect("read findings");
+    assert_eq!(findings.len(), 2, "expected two occurrences in same file");
+    let target_hmac = findings[0].value_hmac;
+    assert_eq!(findings[1].value_hmac, target_hmac);
+
+    // Corrupt only the FIRST occurrence in place (same byte length so second occurrence offset stays valid).
+    let overwritten = "XXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+    assert_eq!(overwritten.len(), email.len());
+    fs::write(&file_path, format!("first={overwritten}\nsecond={email}\n"))
+        .expect("modify first occurrence");
+
+    let res = ws
+        .reveal_service()
+        .reveal_distinct_value_hmac(
+            &scan_ulid,
+            target_hmac,
+            5,
+            &RevealContextOptions {
+                mode: ContextDisplayMode::Raw,
+                ..RevealContextOptions::default()
+            },
+            &|| false,
+        )
+        .expect("reveal_distinct_value_hmac");
+
+    assert_eq!(res.resolved_object_id, Some(1));
+    assert_eq!(res.fallback_attempts, 0);
+    assert_eq!(res.skipped_reasons.len(), 0);
+    match res.outcome {
+        RevealContextOutcome::Revealed {
+            matched_value,
+            status,
+            ..
+        } => {
+            assert_eq!(status, SpanVerifyStatus::Verified);
+            assert_eq!(matched_value.as_deref().map(String::as_str), Some(email));
+        }
+        other => panic!("expected Verified reveal from second occurrence, got {other:?}"),
+    }
+}

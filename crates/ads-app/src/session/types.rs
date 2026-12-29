@@ -363,6 +363,8 @@ pub struct ResumeScanOptions {
     pub ocr_enabled: Option<bool>,
     /// Optional load profile override on resume (`None` inherits `scan_spec.json`); explicit `io_threads`/`cpu_threads`/`memory_profile` take precedence.
     pub load_profile: Option<ads_config::ScanLoadProfile>,
+    /// When `true`, bypasses workspace `allowlist.toml` `ignored_values` during automatic post-scan export (`false` by default).
+    pub ignore_allowlist: bool,
 }
 
 impl Default for ResumeScanOptions {
@@ -389,6 +391,7 @@ impl Default for ResumeScanOptions {
             export_include_value_hmac: false,
             ocr_enabled: None,
             load_profile: None,
+            ignore_allowlist: false,
         }
     }
 }
@@ -420,6 +423,7 @@ impl fmt::Debug for ResumeScanOptions {
             .field("export_include_value_hmac", &self.export_include_value_hmac)
             .field("ocr_enabled", &self.ocr_enabled)
             .field("load_profile", &self.load_profile)
+            .field("ignore_allowlist", &self.ignore_allowlist)
             .finish()
     }
 }

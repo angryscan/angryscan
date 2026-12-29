@@ -2,7 +2,7 @@
 //! `plugins/modules/`, and `plugins/config/<id>.toml` directly over `WorkspaceStore`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,6 +12,8 @@ use ads_config::{
     ScanSpec, ScanSpecSource, SecretRef, WorkspaceStore, expand_tilde,
     validate_plugin_registry_config, validate_safe_id,
 };
+use ads_extract::RandomAccessSource;
+use ads_flow::FsFileReader;
 use ads_pack::{builtin_pubkeys, parse_pubkey_hex};
 use ads_plugin::tuf::{
     MAX_ROOT_BYTES, TargetsMetadata, TufError, TufModuleDescriptor, verify_bootstrap_root,
@@ -1623,6 +1625,7 @@ const fn is_active_or_paused(status: ScanLifecycleState) -> bool {
         status,
         ScanLifecycleState::Running
             | ScanLifecycleState::Paused { .. }
+            | ScanLifecycleState::Interrupted { .. }
             | ScanLifecycleState::Resumed { .. }
     )
 }
@@ -1640,125 +1643,31 @@ fn read_nofollow_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, S
         return Err(format!("exceeds maximum size of {max_bytes} bytes"));
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-
-    #[cfg(unix)]
-    let o_nofollow = unix_o_nofollow_flag();
-    #[cfg(unix)]
-    if o_nofollow != 0 {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow);
-    }
-
-    let file = opts.open(path).map_err(|err| {
-        if is_symlink_loop_error(&err) {
-            String::from("refusing to follow symbolic link")
-        } else {
-            format!("open failed: {err}")
-        }
-    })?;
-
-    let fmeta = file
-        .metadata()
-        .map_err(|err| format!("fstat failed: {err}"))?;
-    if !fmeta.file_type().is_file() {
-        return Err(String::from("not a regular file"));
-    }
-    #[cfg(unix)]
-    if o_nofollow == 0 {
-        use std::os::unix::fs::MetadataExt;
-        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-            return Err(String::from("file changed identity concurrently"));
-        }
-    }
-    if fmeta.len() > max_u64 {
+    // Opens with `O_NOFOLLOW | O_NONBLOCK` on Unix and re-verifies `file.metadata()?.is_file()`
+    // on the opened descriptor to eliminate symlink / FIFO TOCTOU races without `unsafe`.
+    let reader = FsFileReader::open_nofollow(path).map_err(|err| format!("open failed: {err}"))?;
+    if reader.len() > max_u64 {
         return Err(format!("exceeds maximum size of {max_bytes} bytes"));
     }
 
-    let mut bytes = Vec::new();
-    file.take(max_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("read failed: {err}"))?;
-    if bytes.len() > max_bytes {
-        return Err(format!("exceeds maximum size of {max_bytes} bytes"));
+    let expected = usize::try_from(reader.len()).unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity(expected.min(max_bytes));
+    let mut offset = 0u64;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read_at(offset, &mut chunk)
+            .map_err(|err| format!("read failed: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(n) > max_bytes {
+            return Err(format!("exceeds maximum size of {max_bytes} bytes"));
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        offset = offset.saturating_add(n as u64);
     }
     String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))
-}
-
-#[cfg(unix)]
-const fn unix_o_nofollow_flag() -> i32 {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "riscv32",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_arch = "sparc",
-            target_arch = "sparc64"
-        )
-    ))]
-    {
-        0o400_000 // 0x20000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        0o100_000 // 0x8000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "riscv64",
-                target_arch = "riscv32",
-                target_arch = "loongarch64",
-                target_arch = "s390x",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64"
-            )
-        ),
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
 }
 
 fn format_toml_parse_diagnostic(label: &str, err: &toml::de::Error) -> String {
@@ -1778,31 +1687,6 @@ fn format_json_parse_diagnostic(label: &str, err: &serde_json::Error) -> String 
         err.line(),
         err.column()
     )
-}
-
-fn is_symlink_loop_error(err: &std::io::Error) -> bool {
-    #[cfg(target_os = "linux")]
-    if err.raw_os_error() == Some(40) {
-        return true;
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    if err.raw_os_error() == Some(62) {
-        return true;
-    }
-    // FreeBSD returns ELOOP (62) for symlink loops and EMLINK (31) specifically when open(O_NOFOLLOW)
-    // encounters a symbolic link.
-    #[cfg(target_os = "freebsd")]
-    if matches!(err.raw_os_error(), Some(62 | 31)) {
-        return true;
-    }
-    let _ = err;
-    false
 }
 
 #[cfg(test)]
@@ -2242,5 +2126,20 @@ requires_random_access = false
             .expect_err("must reject symlinked config file");
         assert!(matches!(err2, AppError::InvalidInput(_)));
         assert!(outside_cfg.is_file());
+    }
+
+    #[test]
+    fn is_active_or_paused_includes_interrupted_scans() {
+        assert!(is_active_or_paused(ScanLifecycleState::Running));
+        assert!(is_active_or_paused(ScanLifecycleState::Paused { epoch: 0 }));
+        assert!(is_active_or_paused(ScanLifecycleState::Interrupted {
+            epoch: 1
+        }));
+        assert!(is_active_or_paused(ScanLifecycleState::Resumed {
+            epoch: 1
+        }));
+        assert!(!is_active_or_paused(ScanLifecycleState::Completed));
+        assert!(!is_active_or_paused(ScanLifecycleState::Cancelled));
+        assert!(!is_active_or_paused(ScanLifecycleState::Failed));
     }
 }

@@ -188,25 +188,26 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
         args.uri.as_deref(),
         localizer,
     )?;
-    let all_findings = view
-        .object_findings(&args.scan, object_id)
-        .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
-
-    let targets: Vec<(usize, &FindingRecord)> = match args.finding {
-        Some(idx) => {
-            let Some(finding) = all_findings.get(idx) else {
-                return Err(localize_and_emit_app_hint(
-                    AppError::InvalidInput(format!(
-                        "finding index {idx} out of bounds (object {object_id} has {} findings)",
-                        all_findings.len()
-                    )),
-                    localizer,
-                ));
-            };
-            vec![(idx, finding)]
+    let owned_targets: Vec<(usize, FindingRecord)> = if let Some(idx) = args.finding {
+        let mut raw_findings = view
+            .object_findings_with_allowlist(&args.scan, object_id, true)
+            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+        if idx >= raw_findings.len() {
+            return Err(localize_and_emit_app_hint(
+                AppError::InvalidInput(format!(
+                    "finding index {idx} out of bounds (object {object_id} has {} findings)",
+                    raw_findings.len()
+                )),
+                localizer,
+            ));
         }
-        None => all_findings.iter().enumerate().collect(),
+        vec![(idx, raw_findings.swap_remove(idx))]
+    } else {
+        view.object_findings_with_canonical_indices(&args.scan, object_id, false)
+            .map_err(|err| localize_and_emit_app_hint(err, localizer))?
     };
+    let targets: Vec<(usize, &FindingRecord)> =
+        owned_targets.iter().map(|(idx, rec)| (*idx, rec)).collect();
 
     let mut entries = Vec::with_capacity(targets.len());
     let mut had_failure = false;

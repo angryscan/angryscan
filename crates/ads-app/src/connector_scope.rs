@@ -1,21 +1,34 @@
 //! Per-scan connector scope narrowing (`ConnectorScopeOverride`) and `list_children` `parent_key`
 //! root-bound validation for all 10 connector types.
 
+use std::fmt;
+
 use ads_config::{ConnectionConfig, ConnectorScopeOverride};
 use ads_plugin_runtime::validate_and_normalize_selected_roots;
-use serde_json::{Map, Value};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
 
 use crate::error::AppError;
 use crate::sanitize::sanitize_error_or_detail_text;
 
+const MAX_PERCENT_DECODE_ITERATIONS: usize = 16;
+const MAX_GLOB_BRACE_DEPTH: usize = 8;
+const MAX_GLOB_NFA_STATES: usize = 4096;
+
 const FORBIDDEN_SCOPE_JSON_KEYS: &[&str] = &[
     "endpoint",
+    "endpoints",
     "url",
+    "urls",
     "base_url",
     "seed_urls",
     "host",
+    "hosts",
     "hostname",
+    "server",
     "port",
+    "user",
+    "username",
     "auth",
     "secrets",
     "secret",
@@ -29,6 +42,90 @@ const FORBIDDEN_SCOPE_JSON_KEYS: &[&str] = &[
     "connection_string",
     "credentials",
 ];
+
+/// Strict JSON value parser that rejects duplicate object keys at any nesting level.
+struct StrictJsonValue(Value);
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(Number::from(v))))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Number(Number::from(v))))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Number::from_f64(v)
+                    .map(|n| StrictJsonValue(Value::Number(n)))
+                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(elem) = seq.next_element::<StrictJsonValue>()? {
+                    items.push(elem.0);
+                }
+                Ok(StrictJsonValue(Value::Array(items)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut obj = Map::new();
+                while let Some((key, val)) = map.next_entry::<String, StrictJsonValue>()? {
+                    if obj.contains_key(&key) {
+                        return Err(de::Error::custom(format!("duplicate JSON key '{key}'")));
+                    }
+                    obj.insert(key, val.0);
+                }
+                Ok(StrictJsonValue(Value::Object(obj)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
 
 /// Validates and normalizes `scope` against `conn`, enforcing path safety, segment-boundary
 /// subsumption, anti-override checks, and the 10-connector root-bounds table.
@@ -84,12 +181,21 @@ fn validate_key_within_connection_root(
                 "{field_name} JSON object key must not have leading or trailing whitespace"
             )));
         }
-        match serde_json::from_str::<Value>(trimmed) {
-            Ok(Value::Object(map)) => {
+        match serde_json::from_str::<StrictJsonValue>(trimmed) {
+            Ok(StrictJsonValue(Value::Object(map))) => {
                 reject_forbidden_scope_json_value(&Value::Object(map.clone()), field_name)?;
                 Some(map)
             }
-            _ => None,
+            Ok(_) => {
+                return Err(AppError::InvalidInput(format!(
+                    "{field_name} JSON key must be a JSON object"
+                )));
+            }
+            Err(err) => {
+                return Err(AppError::InvalidInput(format!(
+                    "{field_name} contains invalid JSON object: {err}"
+                )));
+            }
         }
     } else {
         None
@@ -149,7 +255,7 @@ fn reject_forbidden_scope_json_value(val: &Value, field_name: &str) -> Result<()
     Ok(())
 }
 
-fn decode_percent_once(input: &str) -> String {
+fn decode_percent_once(input: &str, field_name: &str) -> Result<String, AppError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -165,7 +271,11 @@ fn decode_percent_once(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| {
+        AppError::InvalidInput(format!(
+            "{field_name} contains invalid UTF-8 bytes after percent-decoding"
+        ))
+    })
 }
 
 const fn hex_val(b: u8) -> Option<u8> {
@@ -177,9 +287,9 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Applies full path-safety validation (including fixed-point percent-decoding, NUL/CRLF, `\`,
-/// UNC `//`, drive letters, URI schemes, `..` traversal, and encoded dangerous sequences) to any
-/// path/prefix string, including values extracted from JSON objects.
+/// Applies full path-safety validation (including bounded fixed-point percent-decoding, NUL/CRLF,
+/// `\`, UNC/double-slash `//`, drive letters, URI schemes, `..` traversal, and encoded dangerous
+/// sequences) to any path/prefix string, including values extracted from JSON objects.
 fn validate_path_string_safe(candidate: &str, field_name: &str) -> Result<(), AppError> {
     let check_variant = |s: &str| -> Result<(), AppError> {
         if s.contains('\0') || s.contains('\r') || s.contains('\n') {
@@ -192,12 +302,16 @@ fn validate_path_string_safe(candidate: &str, field_name: &str) -> Result<(), Ap
                 "{field_name} contains forbidden backslash"
             )));
         }
-        if s.starts_with("//") {
+        if s.contains("//") {
             return Err(AppError::InvalidInput(format!(
-                "{field_name} contains forbidden UNC/scheme-relative prefix"
+                "{field_name} contains forbidden UNC/double-slash sequence '//'"
             )));
         }
-        if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        let drive_candidate = s.trim_start_matches(|c: char| c == '/' || c.is_whitespace());
+        if drive_candidate.len() >= 2
+            && drive_candidate.as_bytes()[0].is_ascii_alphabetic()
+            && drive_candidate.as_bytes()[1] == b':'
+        {
             return Err(AppError::InvalidInput(format!(
                 "{field_name} contains forbidden drive prefix"
             )));
@@ -224,12 +338,19 @@ fn validate_path_string_safe(candidate: &str, field_name: &str) -> Result<(), Ap
     };
 
     let mut current = candidate.to_owned();
+    let mut iterations = 0usize;
     loop {
         check_variant(&current)?;
-        let next = decode_percent_once(&current);
+        let next = decode_percent_once(&current, field_name)?;
         if next == current {
             break;
         }
+        if iterations >= MAX_PERCENT_DECODE_ITERATIONS {
+            return Err(AppError::InvalidInput(format!(
+                "{field_name} exceeds maximum percent-decoding depth ({MAX_PERCENT_DECODE_ITERATIONS})"
+            )));
+        }
+        iterations += 1;
         current = next;
     }
     Ok(())
@@ -320,8 +441,8 @@ fn path_within_base(candidate: &str, base: &str, case_insensitive: bool) -> bool
         return true;
     }
     if case_insensitive {
-        let b = norm_base.to_ascii_lowercase();
-        let c = norm_cand.to_ascii_lowercase();
+        let b = norm_base.to_lowercase();
+        let c = norm_cand.to_lowercase();
         c == b || (c.starts_with(&b) && c.as_bytes().get(b.len()) == Some(&b'/'))
     } else {
         norm_cand == norm_base
@@ -352,12 +473,15 @@ fn validate_smb_key(
         key
     };
     validate_path_string_safe(candidate_path, field_name)?;
-    if let Some(base) = cfg_base
-        && !path_within_base(candidate_path, base, true)
-    {
-        return Err(AppError::InvalidInput(format!(
-            "{field_name} '{candidate_path}' escapes configured SMB base_path '{base}'"
-        )));
+    if let Some(base) = cfg_base {
+        // Normalize Windows backslashes ONLY on the trusted configured `base_path`,
+        // never on the untrusted `candidate_path`.
+        let normalized_base = base.replace('\\', "/");
+        if !path_within_base(candidate_path, &normalized_base, true) {
+            return Err(AppError::InvalidInput(format!(
+                "{field_name} '{candidate_path}' escapes configured SMB base_path '{base}'"
+            )));
+        }
     }
     Ok(())
 }
@@ -450,10 +574,332 @@ fn split_pg_mssql_string_key<'a>(
     }
 }
 
-fn table_matches_allowlist(allowlist: &[String], parent: Option<&str>, table: &str) -> bool {
-    allowlist.iter().any(|allowed| {
-        allowed == table || parent.is_some_and(|p| allowed == &format!("{p}.{table}"))
-    })
+#[derive(Debug, Clone)]
+enum GlobToken {
+    Literal(char),
+    AnyChar,
+    AnySeq,
+    CharClass {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+    Alternation(Vec<Vec<GlobToken>>),
+}
+
+fn compile_glob_pattern(pattern: &str) -> Result<Vec<GlobToken>, AppError> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut pos = 0usize;
+    let tokens = parse_glob_tokens(&chars, &mut pos, 0, false)?;
+    if pos != chars.len() {
+        return Err(AppError::InvalidInput(format!(
+            "invalid table allowlist glob '{pattern}': unexpected trailing characters"
+        )));
+    }
+    Ok(tokens)
+}
+
+fn parse_glob_tokens(
+    chars: &[char],
+    pos: &mut usize,
+    brace_depth: usize,
+    in_brace: bool,
+) -> Result<Vec<GlobToken>, AppError> {
+    let mut tokens = Vec::new();
+    while *pos < chars.len() {
+        let ch = chars[*pos];
+        if in_brace && (ch == ',' || ch == '}') {
+            break;
+        }
+        match ch {
+            '*' => {
+                *pos += 1;
+                if !matches!(tokens.last(), Some(GlobToken::AnySeq)) {
+                    tokens.push(GlobToken::AnySeq);
+                }
+            }
+            '?' => {
+                *pos += 1;
+                tokens.push(GlobToken::AnyChar);
+            }
+            '\\' => {
+                *pos += 1;
+                let Some(&escaped) = chars.get(*pos) else {
+                    return Err(AppError::InvalidInput(String::from(
+                        "invalid table allowlist glob: trailing escape '\\'",
+                    )));
+                };
+                *pos += 1;
+                tokens.push(GlobToken::Literal(escaped));
+            }
+            '[' => {
+                *pos += 1;
+                tokens.push(parse_glob_char_class(chars, pos)?);
+            }
+            '{' => {
+                if brace_depth >= MAX_GLOB_BRACE_DEPTH {
+                    return Err(AppError::InvalidInput(format!(
+                        "invalid table allowlist glob: brace nesting exceeds max depth {MAX_GLOB_BRACE_DEPTH}"
+                    )));
+                }
+                *pos += 1;
+                let mut alts = Vec::new();
+                loop {
+                    let alt = parse_glob_tokens(chars, pos, brace_depth + 1, true)?;
+                    alts.push(alt);
+                    match chars.get(*pos) {
+                        Some(',') => {
+                            *pos += 1;
+                        }
+                        Some('}') => {
+                            *pos += 1;
+                            break;
+                        }
+                        _ => {
+                            return Err(AppError::InvalidInput(String::from(
+                                "invalid table allowlist glob: unclosed '{'",
+                            )));
+                        }
+                    }
+                }
+                tokens.push(GlobToken::Alternation(alts));
+            }
+            '}' => {
+                return Err(AppError::InvalidInput(String::from(
+                    "invalid table allowlist glob: unmatched '}'",
+                )));
+            }
+            lit => {
+                *pos += 1;
+                tokens.push(GlobToken::Literal(lit));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+fn parse_glob_char_class(chars: &[char], pos: &mut usize) -> Result<GlobToken, AppError> {
+    let negated = match chars.get(*pos) {
+        Some('!' | '^') => {
+            *pos += 1;
+            true
+        }
+        _ => false,
+    };
+    let mut ranges = Vec::new();
+    let mut first = true;
+    while let Some(&ch) = chars.get(*pos) {
+        if ch == ']' && !first {
+            *pos += 1;
+            return Ok(GlobToken::CharClass { negated, ranges });
+        }
+        first = false;
+        *pos += 1;
+        if chars.get(*pos) == Some(&'-')
+            && let Some(&end) = chars.get(*pos + 1)
+            && end != ']'
+        {
+            if ch > end {
+                return Err(AppError::InvalidInput(format!(
+                    "invalid table allowlist glob: reversed character range '{ch}-{end}'"
+                )));
+            }
+            *pos += 2;
+            ranges.push((ch, end));
+        } else {
+            ranges.push((ch, ch));
+        }
+    }
+    Err(AppError::InvalidInput(String::from(
+        "invalid table allowlist glob: unclosed character class '['",
+    )))
+}
+
+#[derive(Debug, Clone)]
+enum GlobNfaState {
+    Literal {
+        expected: char,
+        next: usize,
+    },
+    AnyChar {
+        next: usize,
+    },
+    CharClass {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        next: usize,
+    },
+    Split {
+        a: usize,
+        b: usize,
+    },
+    Accept,
+}
+
+struct CompiledGlob {
+    states: Vec<GlobNfaState>,
+    start: usize,
+}
+
+fn push_nfa_state(states: &mut Vec<GlobNfaState>, state: GlobNfaState) -> Result<usize, AppError> {
+    if states.len() >= MAX_GLOB_NFA_STATES {
+        return Err(AppError::InvalidInput(format!(
+            "invalid table allowlist glob: compiled state count exceeds max {MAX_GLOB_NFA_STATES}"
+        )));
+    }
+    let id = states.len();
+    states.push(state);
+    Ok(id)
+}
+
+fn emit_tokens_to_nfa(
+    tokens: &[GlobToken],
+    end_state: usize,
+    states: &mut Vec<GlobNfaState>,
+) -> Result<usize, AppError> {
+    let mut next = end_state;
+    for token in tokens.iter().rev() {
+        next = match token {
+            GlobToken::Literal(expected) => push_nfa_state(
+                states,
+                GlobNfaState::Literal {
+                    expected: *expected,
+                    next,
+                },
+            )?,
+            GlobToken::AnyChar => push_nfa_state(states, GlobNfaState::AnyChar { next })?,
+            GlobToken::CharClass { negated, ranges } => push_nfa_state(
+                states,
+                GlobNfaState::CharClass {
+                    negated: *negated,
+                    ranges: ranges.clone(),
+                    next,
+                },
+            )?,
+            GlobToken::AnySeq => {
+                let split_id = states.len();
+                let _ = push_nfa_state(
+                    states,
+                    GlobNfaState::Split {
+                        a: split_id + 1,
+                        b: next,
+                    },
+                )?;
+                let _ = push_nfa_state(states, GlobNfaState::AnyChar { next: split_id })?;
+                split_id
+            }
+            GlobToken::Alternation(alts) => {
+                if alts.is_empty() {
+                    next
+                } else {
+                    let mut alt_starts = Vec::with_capacity(alts.len());
+                    for alt in alts {
+                        alt_starts.push(emit_tokens_to_nfa(alt, next, states)?);
+                    }
+                    let mut cur = alt_starts.pop().expect("non-empty alts");
+                    while let Some(prev) = alt_starts.pop() {
+                        cur = push_nfa_state(states, GlobNfaState::Split { a: prev, b: cur })?;
+                    }
+                    cur
+                }
+            }
+        };
+    }
+    Ok(next)
+}
+
+fn compile_glob_nfa(pattern: &str) -> Result<CompiledGlob, AppError> {
+    let tokens = compile_glob_pattern(pattern)?;
+    let mut states = Vec::with_capacity(tokens.len().saturating_add(2));
+    let accept = push_nfa_state(&mut states, GlobNfaState::Accept)?;
+    let start = emit_tokens_to_nfa(&tokens, accept, &mut states)?;
+    Ok(CompiledGlob { states, start })
+}
+
+fn epsilon_closure(
+    states: &[GlobNfaState],
+    start: usize,
+    visited: &mut [bool],
+    stack: &mut Vec<usize>,
+) {
+    if visited[start] {
+        return;
+    }
+    visited[start] = true;
+    stack.push(start);
+    while let Some(s) = stack.pop() {
+        if let GlobNfaState::Split { a, b } = states[s] {
+            if !visited[a] {
+                visited[a] = true;
+                stack.push(a);
+            }
+            if !visited[b] {
+                visited[b] = true;
+                stack.push(b);
+            }
+        }
+    }
+}
+
+impl CompiledGlob {
+    fn matches(&self, text: &str) -> bool {
+        let n = self.states.len();
+        let mut current = vec![false; n];
+        let mut next = vec![false; n];
+        let mut stack = Vec::new();
+        epsilon_closure(&self.states, self.start, &mut current, &mut stack);
+
+        for ch in text.chars() {
+            next.fill(false);
+            let mut any_active = false;
+            for (idx, &active) in current.iter().enumerate() {
+                if !active {
+                    continue;
+                }
+                match &self.states[idx] {
+                    GlobNfaState::Literal { expected, next: t } if *expected == ch => {
+                        epsilon_closure(&self.states, *t, &mut next, &mut stack);
+                        any_active = true;
+                    }
+                    GlobNfaState::AnyChar { next: t } => {
+                        epsilon_closure(&self.states, *t, &mut next, &mut stack);
+                        any_active = true;
+                    }
+                    GlobNfaState::CharClass {
+                        negated,
+                        ranges,
+                        next: t,
+                    } => {
+                        let in_range = ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                        if in_range != *negated {
+                            epsilon_closure(&self.states, *t, &mut next, &mut stack);
+                            any_active = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !any_active {
+                return false;
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        current[0]
+    }
+}
+
+fn table_matches_allowlist(
+    allowlist: &[String],
+    parent: Option<&str>,
+    table: &str,
+) -> Result<bool, AppError> {
+    let mut compiled = Vec::with_capacity(allowlist.len());
+    for pattern in allowlist {
+        compiled.push(compile_glob_nfa(pattern)?);
+    }
+    let qualified = parent.map(|p| format!("{p}.{table}"));
+    Ok(compiled
+        .iter()
+        .any(|nfa| nfa.matches(table) || qualified.as_deref().is_some_and(|q| nfa.matches(q))))
 }
 
 fn validate_pg_mssql_key(
@@ -497,7 +943,7 @@ fn validate_pg_mssql_key(
     }
     if !cfg_tables.is_empty()
         && let Some(table) = key_table
-        && !table_matches_allowlist(&cfg_tables, key_schema, table)
+        && !table_matches_allowlist(&cfg_tables, key_schema, table)?
     {
         return Err(AppError::InvalidInput(format!(
             "{field_name} table '{table}' is outside configured include_tables"
@@ -555,7 +1001,7 @@ fn validate_ch_mongo_key(
 
     if !cfg_targets.is_empty()
         && let Some(target) = key_target
-        && !table_matches_allowlist(&cfg_targets, key_db, target)
+        && !table_matches_allowlist(&cfg_targets, key_db.or(cfg_single_db), target)?
     {
         return Err(AppError::InvalidInput(format!(
             "{field_name} target '{target}' is outside configured include list"
@@ -580,8 +1026,14 @@ fn validate_mysql_hive_key(
         )
     } else if key.contains('.') || key.contains('/') {
         split_two_level_key(key)
-    } else if cfg_db.is_some_and(|d| d == key) {
-        (Some(key), None)
+    } else if let Some(expected_db) = cfg_db {
+        if key == expected_db {
+            (Some(key), None)
+        } else {
+            return Err(AppError::InvalidInput(format!(
+                "{field_name} '{key}' escapes configured database '{expected_db}'; specify '{expected_db}.<table>' or a JSON object"
+            )));
+        }
     } else {
         (None, Some(key))
     };
@@ -595,7 +1047,7 @@ fn validate_mysql_hive_key(
     }
     if !cfg_tables.is_empty()
         && let Some(table) = key_table
-        && !table_matches_allowlist(&cfg_tables, key_db, table)
+        && !table_matches_allowlist(&cfg_tables, key_db.or(cfg_db), table)?
     {
         return Err(AppError::InvalidInput(format!(
             "{field_name} table '{table}' is outside configured include_tables"
@@ -626,4 +1078,185 @@ fn validate_generic_key(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn(plugin_id: &str, cfg_toml: &str) -> ConnectionConfig {
+        let config: std::collections::BTreeMap<String, toml::Value> =
+            toml::from_str::<toml::Table>(cfg_toml)
+                .expect("valid test config toml")
+                .into_iter()
+                .collect();
+        ConnectionConfig {
+            schema_version: ads_config::CONFIG_SCHEMA_VERSION,
+            id: String::from("test-conn"),
+            name: None,
+            description: None,
+            plugin_id: plugin_id.to_owned(),
+            config,
+            secrets: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn scope(roots: &[&str]) -> ConnectorScopeOverride {
+        ConnectorScopeOverride {
+            selected_roots: roots.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn table_matches_allowlist_supports_globs_and_fails_closed_on_invalid_syntax() {
+        let allow = vec![
+            String::from("dw.ord_*"),
+            String::from("emp_[0-9]?"),
+            String::from("hr.{users,admins}"),
+        ];
+        assert!(table_matches_allowlist(&allow, Some("dw"), "ord_2026").unwrap());
+        assert!(!table_matches_allowlist(&allow, Some("dw"), "inv_2026").unwrap());
+        assert!(table_matches_allowlist(&allow, None, "emp_1a").unwrap());
+        assert!(!table_matches_allowlist(&allow, None, "emp_1ab").unwrap());
+        assert!(table_matches_allowlist(&allow, Some("hr"), "admins").unwrap());
+        assert!(!table_matches_allowlist(&allow, Some("hr"), "guests").unwrap());
+
+        for bad in [
+            "[unclosed",
+            "[z-a]",
+            "{unclosed",
+            "unmatched}",
+            "trailing\\",
+        ] {
+            let err = table_matches_allowlist(&[String::from(bad)], Some("dw"), "orders")
+                .expect_err(&format!("expected invalid glob error for {bad}"));
+            assert!(matches!(err, AppError::InvalidInput(_)));
+        }
+
+        // Long input against wildcard pattern must not overflow the stack.
+        let long_table = "a".repeat(60_000);
+        assert!(table_matches_allowlist(&[String::from("dw.*")], Some("dw"), &long_table).unwrap());
+
+        // Sequential brace alternations must run in linear time without exponential backtracking.
+        let seq_braces = "{a,a}".repeat(30);
+        let mismatch_input = format!("{}b", "a".repeat(30));
+        assert!(!table_matches_allowlist(&[seq_braces], None, &mismatch_input).unwrap());
+
+        // Excessively large glob pattern fails closed on state limit.
+        let huge_pattern = "a".repeat(MAX_GLOB_NFA_STATES + 10);
+        assert!(matches!(
+            table_matches_allowlist(&[huge_pattern], None, "a"),
+            Err(AppError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn mysql_hive_uses_cfg_db_for_table_allowlist_and_blocks_bare_other_db() {
+        let hive = test_conn(
+            "ads-connector-hive",
+            r#"
+database = "dw"
+include_tables = ["dw.orders", "dw.ord_*"]
+"#,
+        );
+        assert!(
+            validate_scope_override_for_connection(&hive, &scope(&[r#"{"table":"orders"}"#]))
+                .is_ok()
+        );
+        assert!(
+            validate_scope_override_for_connection(&hive, &scope(&[r#"{"table":"ord_2026"}"#]))
+                .is_ok()
+        );
+        assert!(
+            validate_scope_override_for_connection(&hive, &scope(&[r#"{"table":"secrets"}"#]))
+                .is_err()
+        );
+        assert!(validate_parent_key_within_connection(&hive, Some("dw")).is_ok());
+
+        // Bare string not matching cfg_db must be rejected even when include_tables is empty.
+        let mysql_no_tables = test_conn("ads-connector-mysql", r#"database = "shop""#);
+        assert!(validate_parent_key_within_connection(&mysql_no_tables, Some("shop")).is_ok());
+        assert!(
+            validate_parent_key_within_connection(&mysql_no_tables, Some("shop.orders")).is_ok()
+        );
+        let err = validate_parent_key_within_connection(&mysql_no_tables, Some("other_db"))
+            .expect_err("bare other_db must not bypass cfg_db");
+        assert!(matches!(err, AppError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn smb_normalizes_configured_base_backslashes_and_folds_unicode_case() {
+        let smb_win = test_conn(
+            "ads-connector-smb",
+            r#"
+share = "corp"
+base_path = 'corp\hr'
+"#,
+        );
+        assert!(validate_parent_key_within_connection(&smb_win, Some("corp/hr/2026")).is_ok());
+        assert!(
+            validate_scope_override_for_connection(&smb_win, &scope(&["/CORP/HR/payroll"])).is_ok()
+        );
+        // Untrusted candidate with backslash is still rejected.
+        assert!(validate_parent_key_within_connection(&smb_win, Some(r"corp\hr\2026")).is_err());
+        assert!(validate_parent_key_within_connection(&smb_win, Some("corp/finance")).is_err());
+
+        let smb_cyr = test_conn(
+            "ads-connector-smb",
+            r#"
+share = "docs"
+base_path = "Отдел/Кадры"
+"#,
+        );
+        assert!(validate_parent_key_within_connection(&smb_cyr, Some("ОТДЕЛ/КАДРЫ/2026")).is_ok());
+        assert!(validate_parent_key_within_connection(&smb_cyr, Some("ОТДЕЛ/КАДРЫ2")).is_err());
+    }
+
+    #[test]
+    fn path_safety_rejects_deep_percent_encoding_invalid_utf8_double_slash_and_drive_prefixes() {
+        // Exactly 16 layers of percent-encoding ('%' -> "%25") around 'a' ("%61") reaches fixed point and is accepted.
+        let mut exact_16 = String::from("%61");
+        for _ in 0..15 {
+            exact_16 = exact_16.replace('%', "%25");
+        }
+        assert!(validate_path_string_safe(&exact_16, "selected_roots").is_ok());
+
+        // 17 layers exceeds MAX_PERCENT_DECODE_ITERATIONS (16) and is rejected.
+        let over_16 = exact_16.replace('%', "%25");
+        assert!(validate_path_string_safe(&over_16, "selected_roots").is_err());
+
+        // Invalid UTF-8 byte sequence (%FF).
+        assert!(validate_path_string_safe("corp/%FF/file", "selected_roots").is_err());
+
+        // Embedded double slash (not just leading //).
+        assert!(validate_path_string_safe("corp//hr", "selected_roots").is_err());
+
+        // Leading '/' or whitespace before Windows drive letter.
+        assert!(validate_path_string_safe("/C:/Windows", "selected_roots").is_err());
+        assert!(validate_path_string_safe(" C:/Windows", "selected_roots").is_err());
+        assert!(validate_path_string_safe("  /D:/secret", "selected_roots").is_err());
+    }
+
+    #[test]
+    fn strict_json_rejects_duplicate_keys_and_expanded_forbidden_keys() {
+        let pg = test_conn(
+            "ads-connector-postgres",
+            r#"
+database = "prod"
+schemas = ["public"]
+"#,
+        );
+        let dup_top = r#"{"schema":"secret","schema":"public"}"#;
+        assert!(validate_parent_key_within_connection(&pg, Some(dup_top)).is_err());
+
+        let dup_nested = r#"{"schema":"public","meta":{"a":1,"a":2}}"#;
+        assert!(validate_parent_key_within_connection(&pg, Some(dup_nested)).is_err());
+
+        for key in ["endpoints", "hosts", "urls", "server", "user", "username"] {
+            let payload = format!(r#"{{"schema":"public","{key}":"evil"}}"#);
+            let err = validate_parent_key_within_connection(&pg, Some(&payload))
+                .expect_err(&format!("expected forbidden key '{key}' to be rejected"));
+            assert!(matches!(err, AppError::InvalidInput(_)));
+        }
+    }
 }

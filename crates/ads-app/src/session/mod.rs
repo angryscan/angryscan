@@ -46,13 +46,13 @@ use events::{
     run_event_observer,
 };
 use sink::{CoordinatedSink, StoreCreateParams, build_sinks};
-pub use spec::prepare_scan_from_job;
 use spec::{
     StartScanSpecArgs, index_entry_from_meta, persist_start_scan_metadata,
     resolve_resume_runtime_overrides, resolve_resume_source, resolve_retry_errored_source,
     resolve_scan_source_with_spec, resolve_start_run_options, validate_optional_display_name,
     validate_retryable_spec_source,
 };
+pub use spec::{apply_job_options_to_start_options, prepare_scan_from_job};
 pub(crate) use spec::{labels_from_spec, read_plan_for_profile};
 use types::DEFAULT_EVENT_TICK_INTERVAL;
 
@@ -559,6 +559,7 @@ pub fn start_scan(
         effective_ocr_enabled,
         effective_load_profile,
         retry_of_scan_ulid,
+        retry_parent_spec,
     ) = if let Some(parent_ulid) = retry_parent_ulid {
         let parent_dir = workspace.scan_dir(&parent_ulid)?;
         let parent_spec = workspace
@@ -605,6 +606,7 @@ pub fn start_scan(
             effective_ocr_enabled,
             effective_load_profile,
             Some(parent_ulid),
+            Some(parent_spec),
         )
     } else {
         let effective_disabled_packs = options.disabled_packs.clone();
@@ -634,6 +636,7 @@ pub fn start_scan(
             effective_disabled_packs,
             effective_ocr_enabled,
             effective_load_profile,
+            None,
             None,
         )
     };
@@ -671,7 +674,18 @@ pub fn start_scan(
     let (memory_profile, governor) =
         build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
     let (read_plan, include_raw_bool, context_radius, object_stall_timeout) =
-        resolve_start_run_options(&options, profile);
+        resolve_start_run_options(&options, retry_parent_spec.as_ref(), profile);
+    let effective_stall_timeout_override = match options.object_stall_timeout {
+        StallTimeoutOverride::Inherit
+            if retry_parent_spec
+                .as_ref()
+                .and_then(|s| s.object_stall_timeout_secs)
+                == Some(0) =>
+        {
+            StallTimeoutOverride::Disable
+        }
+        other => other,
+    };
 
     let incremental_baseline =
         resolve_incremental_baseline(workspace, &options.incremental, plan_fingerprint)?;
@@ -720,7 +734,7 @@ pub fn start_scan(
                 read_plan,
                 include_raw_values: include_raw_bool,
                 store_context_radius: context_radius,
-                object_stall_timeout_override: options.object_stall_timeout,
+                object_stall_timeout_override: effective_stall_timeout_override,
                 object_stall_timeout,
                 job_id: options.job_id,
                 trigger: options.trigger,
@@ -834,7 +848,7 @@ pub fn resume_scan(
         options.export_format.take(),
         options.export_out.take(),
         options.export_include_value_hmac,
-        false,
+        options.ignore_allowlist,
     )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.materialized_profile;

@@ -68,7 +68,11 @@ impl WorkspaceKeyRegistry {
         guard.contains(key_id)
     }
 
-    /// Removes and zeroizes all loaded master keys from the in-memory registry.
+    /// Removes and zeroizes all loaded master keys in this registry (affecting [`KeyLookup`]
+    /// callers such as [`crate::RevealContextService`] and [`crate::MaskService`]).
+    ///
+    /// Note that [`Workspace::active_key`] remains live on the [`Workspace`] instance until
+    /// `Workspace` itself is dropped.
     pub fn clear(&self) {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         guard.clear();

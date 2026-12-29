@@ -26,7 +26,6 @@ use ads_flow::{
     ScanPipeline,
 };
 use ads_mask::{MaskConfig, MaskStrategy, mask_str_with_label};
-use ads_mem::AntiBombLimits;
 use ads_reveal::DEFAULT_CONTEXT_RADIUS_CHARS;
 use ads_sink::{
     ErrorKind as SinkErrorKind, FindingBatch, FindingRecord, ObjectScanSummary, ObjectStatus,
@@ -388,7 +387,7 @@ impl<'a> SandboxService<'a> {
                 radius_chars: options.context_radius_chars,
             },
             master_key: [0u8; 32],
-            anti_bomb_limits: AntiBombLimits::default(),
+            anti_bomb_limits: self.workspace.governor().quota_guard().limits(),
             plan_fingerprint: plan_state.plan_fingerprint,
             analyzer_backends: self.workspace.analyzer_backends().to_vec(),
             custom_validator: self.workspace.custom_validator().cloned(),

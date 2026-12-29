@@ -30,6 +30,7 @@ use fs4::fs_std::FileExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
 use crate::allowlist_index::CompiledAllowlist;
 use crate::error::AppError;
@@ -414,6 +415,7 @@ impl<'a> MaskService<'a> {
         encoding: Option<String>,
         options: &MaskRequestOptions<'_>,
     ) -> Result<MaskOutcome, AppError> {
+        validate_mask_request_options(options)?;
         let resolved_out = match &options.mode {
             MaskMode::DryRun | MaskMode::InPlace { .. } => None,
             MaskMode::Out { path, .. } => Some(resolve_single_out_path(file_path, path)?),
@@ -443,6 +445,7 @@ impl<'a> MaskService<'a> {
         object_id: u64,
         options: &MaskRequestOptions<'_>,
     ) -> Result<MaskObjectResult, AppError> {
+        validate_mask_request_options(options)?;
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let meta = store.meta();
@@ -540,6 +543,7 @@ impl<'a> MaskService<'a> {
         object_id: u64,
         options: &MaskRequestOptions<'_>,
     ) -> Result<MaskDryRunObjectSummary, AppError> {
+        validate_mask_request_options(options)?;
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let meta = store.meta();
@@ -569,6 +573,7 @@ impl<'a> MaskService<'a> {
         scan_ulid: &str,
         options: &MaskRequestOptions<'_>,
     ) -> Result<MaskDryRunSummary, AppError> {
+        validate_mask_request_options(options)?;
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let meta = store.meta();
@@ -649,6 +654,7 @@ impl<'a> MaskService<'a> {
         scan_ulid: &str,
         options: &MaskRequestOptions<'_>,
     ) -> Result<MaskScanReport, AppError> {
+        validate_mask_request_options(options)?;
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let meta = store.meta();
@@ -971,13 +977,27 @@ impl<'a> MaskService<'a> {
             RemoteConnectorClass::NoConnector | RemoteConnectorClass::Tabular => {
                 unsupported_format = true;
                 planned_replacements = 0;
-                push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                if !items.is_empty() {
+                    push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                }
+            }
+            RemoteConnectorClass::FileObjectOrUnknown if items.is_empty() => {
+                // Do not open the connector when there are no matching findings to mask.
+                planned_replacements = 0;
+                let max_stage_bytes = options
+                    .max_remote_stage_bytes
+                    .unwrap_or(DEFAULT_MAX_REMOTE_STAGE_BYTES);
+                if summary.total_bytes > max_stage_bytes {
+                    exceeds_remote_stage_limit = true;
+                }
             }
             RemoteConnectorClass::FileObjectOrUnknown => {
                 let Some(opened) = lazy_conn.get_or_open()? else {
                     unsupported_format = true;
                     planned_replacements = 0;
-                    push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                    if !items.is_empty() {
+                        push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                    }
                     let samples = build_preview_samples(
                         self.workspace,
                         meta,
@@ -1007,7 +1027,9 @@ impl<'a> MaskService<'a> {
                 if is_opened_connector_tabular(opened) {
                     unsupported_format = true;
                     planned_replacements = 0;
-                    push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                    if !items.is_empty() {
+                        push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                    }
                 } else {
                     supports_write_back = opened.adapter.capabilities().supports_write_back();
                     let max_stage_bytes = options
@@ -2073,6 +2095,24 @@ fn truncated_for_hmac_result(summary: &ObjectScanSummary) -> Result<MaskObjectRe
         disposition: MaskObjectDisposition::Processed(MaskOutcome::AbortedTruncatedForHmac),
         remediation_recorded: false,
     })
+}
+
+fn validate_mask_request_options(options: &MaskRequestOptions<'_>) -> Result<(), AppError> {
+    if let Some(ch) = options.mask_char_override
+        && (ch == '\0' || ch.is_control())
+    {
+        return Err(AppError::InvalidInput(String::from(
+            "mask_char_override must not be NUL or a control character",
+        )));
+    }
+    if let Some(cfg) = options.mask_config
+        && (cfg.mask_char == '\0' || cfg.mask_char.is_control())
+    {
+        return Err(AppError::InvalidInput(String::from(
+            "mask_config.mask_char must not be NUL or a control character",
+        )));
+    }
+    Ok(())
 }
 
 fn validate_value_hmacs_scan_status(
@@ -3303,7 +3343,7 @@ fn download_remote_to_stage(
     let (staged_path, mut staged_file) = guard.create_staged_file("src", virtual_path)?;
     let mut downloaded = 0u64;
     let mut limited_reader = reader.as_mut().take(max_stage_bytes.saturating_add(1));
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
     loop {
         let n = match limited_reader.read(&mut buf) {
             Ok(0) => break,
@@ -3350,7 +3390,7 @@ fn download_remote_to_stage(
 fn compute_file_sha256_and_len(path: &Path) -> Result<(u64, [u8; 32]), std::io::Error> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
     let mut total = 0u64;
     loop {
         let n = file.read(&mut buf)?;

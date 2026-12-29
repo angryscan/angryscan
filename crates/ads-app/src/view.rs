@@ -856,6 +856,38 @@ impl<'a> ScanView<'a> {
         Ok(findings)
     }
 
+    /// Reads Stage B [`FindingRecord`] items for `object_id` in `scan_ulid` paired with their
+    /// canonical 0-based `ScanStore` indices in a single pass, optionally applying workspace
+    /// `allowlist.toml` `ignored_values` suppression when `ignore_allowlist` is `false`.
+    pub fn object_findings_with_canonical_indices(
+        &self,
+        scan_ulid: &str,
+        object_id: u64,
+        ignore_allowlist: bool,
+    ) -> Result<Vec<(usize, FindingRecord)>, AppError> {
+        let store = self.open_store_only(scan_ulid)?;
+        let findings = store.read_object_findings(object_id)?;
+        let mut indexed: Vec<(usize, FindingRecord)> = findings.into_iter().enumerate().collect();
+        if !ignore_allowlist {
+            let allowlist = self.registry.load_allowlist()?;
+            if !allowlist.ignored_values.is_empty() {
+                let meta = store.meta();
+                let compiled = CompiledAllowlist::for_key_id(&allowlist, &meta.key_id);
+                if !compiled.is_empty() {
+                    indexed.retain(|(_, finding)| {
+                        let det_key = resolve_manifest_detector_key(
+                            &finding.detector_key,
+                            finding.detector_id,
+                            &meta,
+                        );
+                        !compiled.matches(&finding.value_hmac, det_key)
+                    });
+                }
+            }
+        }
+        Ok(indexed)
+    }
+
     /// Streams `distinct/p{00..63}.seg` for `scan_ulid` and returns a sorted page of
     /// [`DistinctValueRow`] items, honoring `request.ignore_allowlist`.
     pub fn query_distinct_values(

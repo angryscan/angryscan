@@ -1720,3 +1720,178 @@ fn dry_run_stale_local_file_with_zero_matching_findings_has_no_blockers() {
     assert_eq!(summary.blocked_objects, 0);
     assert_eq!(summary.stale_objects, 1);
 }
+
+#[test]
+fn mask_service_rejects_control_mask_char_in_override_and_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = setup_workspace(&tmp.path().join("ws_ctrl_char"), 47);
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    let file_path = data_dir.join("sample.txt");
+    fs::write(&file_path, "inn=770708389312\n").expect("write sample.txt");
+
+    let scan_ulid = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan")
+    .scan_ulid
+    .expect("scan_ulid");
+
+    let svc = ws.mask_service();
+
+    for bad_ch in ['\0', '\n', '\r', '\x1b'] {
+        let mut override_opts = MaskRequestOptions::new(MaskMode::DryRun);
+        override_opts.mask_char_override = Some(bad_ch);
+        assert!(matches!(
+            svc.dry_run_object(&scan_ulid, 1, &override_opts),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            svc.dry_run_scan(&scan_ulid, &override_opts),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            svc.mask_object_in_scan(&scan_ulid, 1, &override_opts),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            svc.mask_scan(&scan_ulid, &override_opts),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            svc.mask_file(
+                &file_path,
+                &[],
+                ads_types::ObjectFlags::default(),
+                None,
+                &override_opts
+            ),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        let mut cfg_opts = MaskRequestOptions::new(MaskMode::DryRun);
+        cfg_opts.mask_config = Some(ads_mask::MaskConfig {
+            mask_char: bad_ch,
+            ..ads_mask::MaskConfig::default()
+        });
+        assert!(matches!(
+            svc.dry_run_object(&scan_ulid, 1, &cfg_opts),
+            Err(AppError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn dry_run_remote_object_with_zero_matching_findings_has_no_blockers_and_does_not_open_connector() {
+    struct CountingOpenFactory {
+        inner: MockDryRunFactory,
+        factory_open_calls: Arc<AtomicUsize>,
+    }
+
+    impl ConnectorFactory for CountingOpenFactory {
+        fn open(
+            &self,
+            plugin_id: &str,
+            connection_id: &str,
+            runtime_config_json: &[u8],
+        ) -> Result<Arc<PluginConnectorAdapter>, AppError> {
+            self.factory_open_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .open(plugin_id, connection_id, runtime_config_json)
+        }
+
+        fn metadata(&self) -> Option<ConnectorManifestMetadata> {
+            self.inner.metadata()
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let factory_open_calls = Arc::new(AtomicUsize::new(0));
+    let remote_backend = Arc::new(MockDryRunConnector {
+        caps: ConnectorCapabilities {
+            cap_flags: ADS_CONNECTOR_CAP_BYTE_READ | ADS_CONNECTOR_CAP_RANDOM_ACCESS,
+            max_concurrent_opens: 4,
+            uri_schemes: vec![String::from("s3")],
+        },
+        objects: Mutex::new(BTreeMap::from([(
+            String::from("k1"),
+            (
+                String::from("s3://bucket/doc.txt"),
+                b"inn=770708389312\n".to_vec(),
+            ),
+        )])),
+        tabular_rows: Mutex::new(BTreeMap::new()),
+        open_object_calls: Arc::new(AtomicUsize::new(0)),
+        downloaded_bytes: Arc::new(AtomicU64::new(0)),
+    });
+
+    let mut factories: BTreeMap<String, Arc<dyn ConnectorFactory>> = BTreeMap::new();
+    factories.insert(
+        String::from("ads-connector-s3"),
+        Arc::new(CountingOpenFactory {
+            inner: MockDryRunFactory {
+                backend: Arc::clone(&remote_backend),
+                category: ConnectorCategory::FileObject,
+            },
+            factory_open_calls: Arc::clone(&factory_open_calls),
+        }),
+    );
+
+    let ws_root = tmp.path().join("ws_remote_empty");
+    let ws = setup_workspace_with_factories(&ws_root, 48, factories);
+    ws.connections()
+        .create(&ads_config::ConnectionConfig {
+            schema_version: ads_config::CONFIG_SCHEMA_VERSION,
+            id: String::from("s3_empty_test"),
+            name: None,
+            description: None,
+            plugin_id: String::from("ads-connector-s3"),
+            config: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+        })
+        .expect("create connection");
+
+    let scan_ulid = start_scan(
+        &ws,
+        ScanSource::Connector {
+            connection_id: String::from("s3_empty_test"),
+            scope_override: None,
+        },
+        StartScanOptions::default(),
+    )
+    .expect("start scan")
+    .wait()
+    .expect("wait scan")
+    .scan_ulid
+    .expect("scan_ulid");
+    assert_eq!(
+        factory_open_calls.load(Ordering::SeqCst),
+        1,
+        "scan itself opens connector once"
+    );
+
+    // Filter to a detector with 0 matching findings -> dry_run_remote_object must NOT open connector
+    // and must NOT emit blockers.
+    let mut opts = MaskRequestOptions::new(MaskMode::DryRun);
+    opts.detector_keys = vec![String::from("test.card")];
+
+    let obj = ws
+        .mask_service()
+        .dry_run_object(&scan_ulid, 1, &opts)
+        .expect("dry_run_object");
+    assert_eq!(obj.planned_replacements, 0);
+    assert!(
+        obj.blockers.is_empty(),
+        "remote connector object with 0 matching findings must not emit blockers, got {:?}",
+        obj.blockers
+    );
+    assert_eq!(
+        factory_open_calls.load(Ordering::SeqCst),
+        1,
+        "dry_run_object with items.is_empty() must not open the connector"
+    );
+}

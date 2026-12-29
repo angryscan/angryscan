@@ -66,7 +66,7 @@ pub use secrets::{
 pub use session::{
     EMA_ALPHA, IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome,
     ScanSession, ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions,
-    prepare_scan_from_job, resume_scan, start_scan,
+    apply_job_options_to_start_options, prepare_scan_from_job, resume_scan, start_scan,
 };
 pub use uri::parse_file_uri_to_path;
 pub use view::{

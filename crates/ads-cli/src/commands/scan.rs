@@ -499,12 +499,11 @@ fn run_new_scan(
     policy: TerminalPolicy,
     signals: &SignalController,
 ) -> Result<ScanRunOutcome, Box<dyn Error>> {
-    let source = build_scan_source(args, job)?;
     let output = build_output_target(args, stream_format)?;
 
     let incremental = if let Some(from_ulid) = &args.incremental_from {
         IncrementalMode::FromScan(from_ulid.clone())
-    } else if args.incremental || job.is_some_and(|j| j.incremental) {
+    } else if args.incremental {
         IncrementalMode::LatestCompleted
     } else {
         IncrementalMode::Off
@@ -524,7 +523,7 @@ fn run_new_scan(
         None
     };
 
-    let options = StartScanOptions {
+    let base_options = StartScanOptions {
         output,
         read_plan,
         memory_profile: args.memory_profile.map(Into::into),
@@ -538,6 +537,29 @@ fn run_new_scan(
         object_telemetry_path: args.object_telemetry.clone(),
         ..StartScanOptions::default()
     };
+
+    let (source, mut options) = if let Some(j) = job {
+        let dash_present = args.paths.iter().any(|p| p == Path::new("-"));
+        if args.stdin || dash_present {
+            let source = build_scan_source(args, Some(j))?;
+            let job_options = ads_app::apply_job_options_to_start_options(j, base_options)
+                .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
+            (source, job_options)
+        } else {
+            let mut effective_job = j.clone();
+            if !args.paths.is_empty() && effective_job.connection_id.is_none() {
+                effective_job.targets.clone_from(&args.paths);
+            }
+            ads_app::prepare_scan_from_job(&effective_job, base_options)
+                .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?
+        }
+    } else {
+        (build_scan_source(args, None)?, base_options)
+    };
+    // Post-scan export is executed explicitly by `execute_scan` after `run_new_scan`
+    // (preserving CLI `--excel-bom`, `--include-raw-values`, `--include-value-hmac`, and stdout streaming).
+    options.export_format = None;
+    options.export_out = None;
 
     let starting_guard = signals.begin_starting_scan();
     let session = start_scan(workspace, source, options)
