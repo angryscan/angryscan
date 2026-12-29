@@ -250,14 +250,18 @@ const fn decode_hex_nibble(byte: u8) -> Option<u8> {
 /// Validates an allowlist path glob pattern (non-empty, bounded length, no NUL/control chars,
 /// balanced `[...]` character classes and `{...}` brace alternations).
 ///
-/// # Backslash (`\`) contract (synchronized with `ads_flow::FsDataSource`)
+/// # Backslash (`\`) contract (synchronized with `ads_flow::FsDataSource` and `globset`)
 /// - `/` is the canonical cross-platform path separator — always use `/` before wildcards
 ///   (`dir/sub/*.tmp`, `dir/sub/**`) and for UNC paths (`//server/share/**`).
-/// - `\` followed by a glob metacharacter (`[`, `]`, `{`, `}`, `*`, `?`, `\`), `\,` inside
-///   `{...}` brace alternations, or any `\c` inside a `[...]` character class (e.g., `\]`,
-///   `\-`, `\\`) is preserved as a POSIX glob escape rather than rewritten to `/`.
-/// - `\` followed by any other character (e.g., `dir\sub\file.txt`) is normalized to `/` as a
-///   path separator during glob compilation.
+/// - Outside `[...]` character classes, `\` followed by a glob metacharacter (`[`, `]`, `{`, `}`,
+///   `*`, `?`, `\`) or `\,` inside `{...}` brace alternations is preserved as a POSIX glob escape
+///   rather than rewritten to `/`.
+/// - Inside `[...]` character classes, `\` is always a literal character (matching `globset`
+///   semantics — it does NOT escape `]`, `-`, or range endpoints). To match a literal `-`, place
+///   it at the start or end of the class (`[-a]`, `[a-]`); to match a literal `]`, use `\]`
+///   outside a class or place `]` first in the class (`[]a]`, `[!]a]`, `[^]a]`).
+/// - Outside `[...]`, `\` followed by any other character (e.g., `dir\sub\file.txt`) is normalized
+///   to `/` as a path separator during glob compilation.
 /// - A dangling trailing `\` is rejected.
 pub fn validate_allowlist_glob(glob: &str) -> Result<(), ConfigError> {
     if glob.is_empty() || glob.trim().is_empty() {
@@ -327,6 +331,8 @@ fn validate_allowlist_char_class(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
 ) -> Result<(), ConfigError> {
     // Character class: optional '!' or '^' negation, then at least one member char before ']'.
+    // Matches `globset` semantics: `\` is always literal inside `[...]`, and `]` immediately
+    // after `[` / `[!` / `[^` is a literal member rather than closing the class.
     if matches!(chars.peek(), Some('!' | '^')) {
         let _ = chars.next();
     }
@@ -334,41 +340,16 @@ fn validate_allowlist_char_class(
     let mut prev_char: Option<char> = None;
     let mut member_count: usize = 0;
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            let Some(escaped) = chars.next() else {
-                return Err(ConfigError::InvalidConfig {
-                    reason: format!(
-                        "invalid allowlist glob '{glob}': trailing escape character '\\'"
-                    ),
-                });
-            };
-            prev_char = Some(escaped);
-            member_count += 1;
-            continue;
-        }
-        if c == ']' {
-            if member_count == 0 {
-                return Err(ConfigError::InvalidConfig {
-                    reason: format!("invalid allowlist glob '{glob}': empty character class '[]'"),
-                });
-            }
+        if c == ']' && member_count > 0 {
             closed = true;
             break;
         }
         if c == '-'
             && let Some(start) = prev_char
-            && let Some(&next_c) = chars.peek()
-            && next_c != ']'
+            && let Some(&end) = chars.peek()
+            && end != ']'
         {
             let _ = chars.next();
-            let end = if next_c == '\\' {
-                let Some(escaped) = chars.next() else {
-                    break;
-                };
-                escaped
-            } else {
-                next_c
-            };
             if start > end {
                 return Err(ConfigError::InvalidConfig {
                     reason: format!(

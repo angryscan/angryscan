@@ -828,33 +828,33 @@ fn is_glob_metachar(ch: char) -> bool {
     matches!(ch, '[' | ']' | '{' | '}' | '*' | '?' | '\\')
 }
 
-/// Normalizes path separators `\` -> `/` while preserving POSIX glob escapes (`\c`)
-/// before glob metacharacters (`[`, `]`, `{`, `}`, `*`, `?`, `\`), `\,` inside `{...}`
-/// brace alternations, and any escaped character inside `[...]` character classes
-/// (e.g., `\]`, `\-`, `\\`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClassState {
+    Outside,
+    /// Immediately after `[`: `!` or `^` is negation, `]` is a literal member.
+    AfterOpen,
+    /// Immediately after `[!` or `[^`: `]` is a literal member.
+    AfterNegation,
+    /// After at least one member char: `]` closes the class.
+    InBody,
+}
+
+/// Normalizes path separators `\` -> `/` outside `[...]` while preserving POSIX glob escapes
+/// (`\c`) before glob metacharacters (`[`, `]`, `{`, `}`, `*`, `?`, `\`) and `\,` inside `{...}`
+/// brace alternations.
+///
+/// Inside `[...]` character classes, `\` is emitted verbatim as a literal character (matching
+/// `globset`, where `\` does not escape `]`), and `]` immediately after `[` / `[!` / `[^` is
+/// treated as a literal member rather than closing the class.
 fn normalize_glob_pattern(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
-    let mut in_char_class = false;
+    let mut char_class = CharClassState::Outside;
     let mut brace_depth: usize = 0;
 
     while let Some(ch) = chars.next() {
-        if in_char_class {
-            match ch {
-                '\\' => {
-                    out.push('\\');
-                    if let Some(escaped) = chars.next() {
-                        out.push(escaped);
-                    }
-                }
-                ']' => {
-                    out.push(']');
-                    in_char_class = false;
-                }
-                other => out.push(other),
-            }
-        } else {
-            match ch {
+        match char_class {
+            CharClassState::Outside => match ch {
                 '\\' => match chars.peek().copied() {
                     Some(next) if is_glob_metachar(next) || (brace_depth > 0 && next == ',') => {
                         out.push('\\');
@@ -870,7 +870,7 @@ fn normalize_glob_pattern(raw: &str) -> String {
                 },
                 '[' => {
                     out.push('[');
-                    in_char_class = true;
+                    char_class = CharClassState::AfterOpen;
                 }
                 '{' => {
                     out.push('{');
@@ -881,6 +881,24 @@ fn normalize_glob_pattern(raw: &str) -> String {
                     brace_depth = brace_depth.saturating_sub(1);
                 }
                 other => out.push(other),
+            },
+            CharClassState::AfterOpen => {
+                out.push(ch);
+                char_class = if matches!(ch, '!' | '^') {
+                    CharClassState::AfterNegation
+                } else {
+                    CharClassState::InBody
+                };
+            }
+            CharClassState::AfterNegation => {
+                out.push(ch);
+                char_class = CharClassState::InBody;
+            }
+            CharClassState::InBody => {
+                out.push(ch);
+                if ch == ']' {
+                    char_class = CharClassState::Outside;
+                }
             }
         }
     }
@@ -1217,8 +1235,6 @@ mod tests {
     fn normalize_and_compile_preserves_posix_escapes_and_converts_path_separators() {
         assert_eq!(normalize_glob_pattern(r"foo\[bar.txt"), r"foo\[bar.txt");
         assert_eq!(normalize_glob_pattern(r"dir\{a,b\}.txt"), r"dir\{a,b\}.txt");
-        assert_eq!(normalize_glob_pattern(r"foo[A-\]].txt"), r"foo[A-\]].txt");
-        assert_eq!(normalize_glob_pattern(r"foo[a\-z].txt"), r"foo[a\-z].txt");
         assert_eq!(
             normalize_glob_pattern(r"dir\sub\file.txt"),
             "dir/sub/file.txt"
@@ -1233,7 +1249,6 @@ mod tests {
             &[
                 String::from(r"foo\[bar.txt"),
                 String::from(r"dir\{a,b\}.txt"),
-                String::from(r"foo[A-\]].txt"),
                 String::from(r"dir\sub\*.tmp"),
                 String::from(r"dir\sub\file.txt"),
                 String::from(r"dir/{a\,b,c}.txt"),
@@ -1258,12 +1273,6 @@ mod tests {
             Some(Path::new("dir/a.txt")),
             Path::new("/dir/a.txt"),
             Some("a.txt"),
-            false
-        ));
-        assert!(globs.matches(
-            Some(Path::new("fooA].txt")),
-            Path::new("/fooA].txt"),
-            Some("fooA].txt"),
             false
         ));
         assert!(globs.matches(
@@ -1308,6 +1317,65 @@ mod tests {
             Some(Path::new("dir/b.txt")),
             Path::new("/dir/b.txt"),
             Some("b.txt"),
+            false
+        ));
+    }
+
+    #[test]
+    fn normalize_and_compile_character_classes_match_globset_semantics() {
+        assert_eq!(normalize_glob_pattern("foo[-az].txt"), "foo[-az].txt");
+        assert_eq!(normalize_glob_pattern("foo[az-].txt"), "foo[az-].txt");
+        assert_eq!(normalize_glob_pattern("foo[]a].txt"), "foo[]a].txt");
+        assert_eq!(
+            normalize_glob_pattern(r"foo[\]\sub\file.txt"),
+            r"foo[\]/sub/file.txt"
+        );
+        assert_eq!(
+            normalize_glob_pattern(r"foo[]a]\sub\file.txt"),
+            "foo[]a]/sub/file.txt"
+        );
+        assert_eq!(
+            normalize_glob_pattern(r"foo[!]a]\sub\file.txt"),
+            "foo[!]a]/sub/file.txt"
+        );
+        assert_eq!(
+            normalize_glob_pattern(r"foo[^]a]\sub\file.txt"),
+            "foo[^]a]/sub/file.txt"
+        );
+
+        let globs = compile_glob_set(
+            &[
+                String::from("foo[-az].txt"),
+                String::from("foo[az-].txt"),
+                String::from("foo[]a].txt"),
+            ],
+            false,
+        )
+        .expect("compile_glob_set must succeed for character classes");
+
+        // `foo[-az].txt` / `foo[az-].txt` / `foo[]a].txt` match literal `-`, `a`, `z`, `]`, NOT `b`.
+        assert!(globs.matches(
+            Some(Path::new("foo-.txt")),
+            Path::new("/foo-.txt"),
+            Some("foo-.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("fooa.txt")),
+            Path::new("/fooa.txt"),
+            Some("fooa.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("foo].txt")),
+            Path::new("/foo].txt"),
+            Some("foo].txt"),
+            false
+        ));
+        assert!(!globs.matches(
+            Some(Path::new("foob.txt")),
+            Path::new("/foob.txt"),
+            Some("foob.txt"),
             false
         ));
     }

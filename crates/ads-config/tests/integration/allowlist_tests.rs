@@ -517,17 +517,20 @@ fn crud_value_and_path_operations_idempotency_and_validation() {
             .expect("remove absent glob")
     );
 
-    // Valid character classes (ranges, leading/trailing '-') and escaped metacharacters are accepted
+    // Valid character classes (ranges, leading/trailing '-', leading ']') and escaped metacharacters are accepted
     for valid_glob in [
         "logs/[a-z]*.csv",
         "logs/[-a].csv",
         "logs/[a-].csv",
+        "foo[-az].txt",
+        "foo[az-].txt",
+        "foo[]a].txt",
+        "foo[!]a].txt",
+        "foo[^]a].txt",
         r"foo\[bar.txt",
         r"foo\{bar.txt",
         r"foo\}bar.txt",
-        r"foo[\]]bar.txt",
-        r"foo[a\-z]bar.txt",
-        r"foo[A-\]]bar.txt",
+        r"foo[\]].txt",
     ] {
         assert!(
             store.add_allowlist_path(valid_glob).expect("valid glob"),
@@ -543,11 +546,15 @@ fn crud_value_and_path_operations_idempotency_and_validation() {
         "bad\rglob",
         "[unclosed_glob",
         "[]",
+        "[!]",
+        "[^]",
         "[z-a]",
         "[9-0]",
         "{a,b",
         "a}",
-        r"foo[A-\]bar.txt",
+        r"foo[0\-9].txt",
+        r"foo[a\-Z].txt",
+        r"foo[a-\z].txt",
         r"foo[a-\",
         r"foo[a\",
         r"foo\",

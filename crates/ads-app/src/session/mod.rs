@@ -408,10 +408,11 @@ fn apply_ocr_override(
 
 fn detector_manifest_has_pack_detectors(manifest: &[ads_store::DetectorManifestEntry]) -> bool {
     manifest.iter().any(|entry| {
-        !matches!(
-            entry.category.as_str(),
-            "user_signature" | "user_regex" | "user_dictionary"
-        )
+        entry.jurisdiction.is_some()
+            || !matches!(
+                entry.category.as_str(),
+                "user_signature" | "user_regex" | "user_dictionary"
+            )
     })
 }
 
@@ -2186,5 +2187,32 @@ mod tests {
             resolve_thread_counts_for_cores(plan, Some(ScanLoadProfile::Max), Some(2), Some(1), 8),
             (2, 1)
         );
+    }
+
+    #[test]
+    fn detector_manifest_has_pack_detectors_treats_jurisdiction_as_pack_detector() {
+        let make_entry =
+            |category: &str, jurisdiction: Option<&str>| ads_store::DetectorManifestEntry {
+                detector_id: ads_types::DetectorId(1),
+                key: String::from("test.det"),
+                category: String::from(category),
+                severity: ads_types::Severity::Medium,
+                jurisdiction: jurisdiction.map(String::from),
+                normalizer: ads_types::Normalizer::default(),
+                normalizer_version: 1,
+            };
+
+        assert!(!detector_manifest_has_pack_detectors(&[
+            make_entry("user_signature", None),
+            make_entry("user_regex", None),
+            make_entry("user_dictionary", None),
+        ]));
+        assert!(detector_manifest_has_pack_detectors(&[make_entry(
+            "user_signature",
+            Some("RU")
+        )]));
+        assert!(detector_manifest_has_pack_detectors(&[make_entry(
+            "pii", None
+        )]));
     }
 }

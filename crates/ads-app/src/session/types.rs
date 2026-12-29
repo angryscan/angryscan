@@ -357,7 +357,9 @@ pub struct ResumeScanOptions {
     pub export_out: Option<PathBuf>,
     /// Whether automatic post-scan export includes 64-character hex `value_hmac` (default `false`).
     pub export_include_value_hmac: bool,
-    /// Optional OCR toggle override on resume (`None` inherits `scan_spec.json`).
+    /// Optional OCR toggle override on resume (`None` inherits `scan_spec.json`; when `None` and
+    /// `extractor_registry` is explicitly provided, the supplied registry is used as-is without
+    /// applying `spec.ocr_enabled`).
     pub ocr_enabled: Option<bool>,
     /// Optional load profile override on resume (`None` inherits `scan_spec.json`); explicit `io_threads`/`cpu_threads`/`memory_profile` take precedence.
     pub load_profile: Option<ads_config::ScanLoadProfile>,

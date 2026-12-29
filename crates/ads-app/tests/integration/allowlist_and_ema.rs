@@ -1434,8 +1434,9 @@ fn allowlist_escaped_glob_metacharacters_and_backslash_separators_fs_scan() {
 
     let corpus = tmp.path().join("corpus");
     let dir = corpus.join("dir");
+    let dir_sub = dir.join("sub");
     let sub = corpus.join("sub");
-    fs::create_dir_all(&dir).expect("mkdir dir");
+    fs::create_dir_all(&dir_sub).expect("mkdir dir/sub");
     fs::create_dir_all(&sub).expect("mkdir sub");
 
     // File with literal '[' in its name -> MUST be excluded by `foo\[bar.txt`
@@ -1446,8 +1447,17 @@ fn allowlist_escaped_glob_metacharacters_and_backslash_separators_fs_scan() {
     fs::write(corpus.join("dir{a,b}.txt"), "phone=+79991234567\n").expect("write dir{a,b}.txt");
     // File `sub/skip.txt` -> MUST be excluded by Windows-style separator `sub\skip.txt`
     fs::write(sub.join("skip.txt"), "phone=+79991234567\n").expect("write sub/skip.txt");
-    // File `fooA].txt` -> MUST be excluded by `foo[A-\]].txt` (and must compile cleanly)
-    fs::write(corpus.join("fooA].txt"), "phone=+79991234567\n").expect("write fooA].txt");
+    // Files for character classes `foo[-az].txt` and `foo[]a].txt`:
+    // `foo-.txt`, `fooa.txt`, `foo].txt` MUST be excluded; `foob.txt` MUST be scanned.
+    fs::write(corpus.join("foo-.txt"), "phone=+79991234567\n").expect("write foo-.txt");
+    fs::write(corpus.join("fooa.txt"), "phone=+79991234567\n").expect("write fooa.txt");
+    fs::write(corpus.join("foo].txt"), "phone=+79991234567\n").expect("write foo].txt");
+    fs::write(corpus.join("foob.txt"), "phone=+79991234567\n").expect("write foob.txt");
+    // `dir\sub\*.tmp` normalizes to `dir/sub\*.tmp` (escaped literal `*`, NOT a wildcard):
+    // `dir/sub/keep.tmp` MUST be scanned; `dir/sub*.tmp` (on Unix) MUST be excluded.
+    fs::write(dir_sub.join("keep.tmp"), "phone=+79991234567\n").expect("write dir/sub/keep.tmp");
+    #[cfg(unix)]
+    fs::write(dir.join("sub*.tmp"), "phone=+79991234567\n").expect("write dir/sub*.tmp");
 
     ws.store()
         .add_allowlist_path(r"foo\[bar.txt")
@@ -1459,8 +1469,11 @@ fn allowlist_escaped_glob_metacharacters_and_backslash_separators_fs_scan() {
         .add_allowlist_path(r"sub\skip.txt")
         .expect("add sub\\skip.txt");
     ws.store()
-        .add_allowlist_path(r"foo[A-\]].txt")
-        .expect("add foo[A-\\]].txt");
+        .add_allowlist_path("foo[-az].txt")
+        .expect("add foo[-az].txt");
+    ws.store()
+        .add_allowlist_path("foo[]a].txt")
+        .expect("add foo[]a].txt");
     ws.store()
         .add_allowlist_path(r"dir\sub\*.tmp")
         .expect("add dir\\sub\\*.tmp");
@@ -1485,21 +1498,28 @@ fn allowlist_escaped_glob_metacharacters_and_backslash_separators_fs_scan() {
         limit: 50,
         ..ads_app::ObjectPageRequest::default()
     });
+    let mut scanned: Vec<&str> = objects.rows.iter().map(|r| r.uri.as_str()).collect();
+    scanned.sort_unstable();
     assert_eq!(
-        objects.rows.len(),
-        1,
-        "only dir/a.txt should be scanned; got: {:?}",
-        objects.rows.iter().map(|r| &r.uri).collect::<Vec<_>>()
+        scanned.len(),
+        3,
+        "only dir/a.txt, dir/sub/keep.tmp, and foob.txt should be scanned; got: {scanned:?}"
     );
     assert!(
-        objects.rows[0].uri.ends_with("dir/a.txt"),
-        "expected dir/a.txt, got {}",
-        objects.rows[0].uri
+        scanned.iter().any(|u| u.ends_with("dir/a.txt")),
+        "expected dir/a.txt in {scanned:?}"
     );
-    assert_eq!(
-        objects.rows[0].finding_count, 1,
-        "PII in dir/a.txt must be detected"
+    assert!(
+        scanned.iter().any(|u| u.ends_with("dir/sub/keep.tmp")),
+        "expected dir/sub/keep.tmp in {scanned:?}"
     );
+    assert!(
+        scanned.iter().any(|u| u.ends_with("foob.txt")),
+        "expected foob.txt in {scanned:?}"
+    );
+    for row in &objects.rows {
+        assert_eq!(row.finding_count, 1, "PII in {} must be detected", row.uri);
+    }
 }
 
 #[test]
