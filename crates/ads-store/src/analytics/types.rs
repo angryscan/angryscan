@@ -69,6 +69,18 @@ pub struct ObjectFilter {
     /// Optional case-sensitive substring filter on canonical object URI.
     #[serde(default)]
     pub uri_substring: Option<String>,
+    /// Require all specified [`ObjectFlags`] bits to be set on the object.
+    #[serde(default)]
+    pub object_flags_all: Option<ObjectFlags>,
+    /// Filter objects containing a specific distinct `value_hmac` (resolved on `Completed` scans).
+    #[serde(default)]
+    pub value_hmac: Option<Hmac256>,
+    /// Restrict results to an explicit set of `object_id`s (`Some(empty)` matches nothing).
+    #[serde(default)]
+    pub object_ids: Option<Vec<u64>>,
+    /// Exclude specific `object_id`s from the result set.
+    #[serde(default)]
+    pub excluded_object_ids: Vec<u64>,
 }
 
 impl ObjectFilter {
@@ -88,6 +100,10 @@ impl ObjectFilter {
                 .as_deref()
                 .is_none_or(|p| p.is_empty() || p == "/")
             && self.uri_substring.as_deref().is_none_or(str::is_empty)
+            && self.object_flags_all.is_none_or(ObjectFlags::is_empty)
+            && self.value_hmac.is_none()
+            && self.object_ids.is_none()
+            && self.excluded_object_ids.is_empty()
     }
 }
 
@@ -145,6 +161,9 @@ pub struct ObjectRow {
     pub skip_reason: Option<SkipReason>,
     /// Detector IDs that matched this object.
     pub detector_ids: Vec<DetectorId>,
+    /// Number of persisted remediation events recorded for this object.
+    #[serde(default)]
+    pub remediation_count: u64,
 }
 
 /// Disjunctive facet counts computed across all other active filters (excluding each facet's own axis).

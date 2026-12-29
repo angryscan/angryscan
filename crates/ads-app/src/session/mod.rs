@@ -461,6 +461,8 @@ pub fn start_scan(
             trigger: options.trigger.clone(),
             active_analyzers: active_analyzers_store,
             active_engines: crate::workspace::active_engine_metas_from_plan(&plan),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
     )?;
 
@@ -1213,6 +1215,8 @@ mod tests {
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         }
     }
 

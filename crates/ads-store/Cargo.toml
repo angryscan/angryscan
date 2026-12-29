@@ -14,6 +14,7 @@ doctest = false
 
 [dependencies]
 ads-mem = { version = "0.1.0", path = "../ads-mem" }
+ads-reveal = { version = "0.1.0", path = "../ads-reveal" }
 ads-sink = { version = "0.1.0", path = "../ads-sink" }
 ads-types = { version = "0.1.0", path = "../ads-types" }
 arc-swap = "1"

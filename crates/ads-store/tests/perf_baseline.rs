@@ -127,6 +127,8 @@ fn make_store_config() -> ScanStoreConfig {
         trigger: ads_sink::ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 

@@ -402,7 +402,11 @@ impl ManifestMetaTable {
     }
 }
 
-fn materialize_object_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> ObjectRow {
+fn materialize_object_row(
+    row: &IndexedRowRef<'_>,
+    snapshot: &IndexSnapshot,
+    remediation_count: u64,
+) -> ObjectRow {
     ObjectRow {
         row_id: row.row_id,
         object_id: row.object_id,
@@ -418,10 +422,11 @@ fn materialize_object_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> 
         error_kind: row.error_kind,
         skip_reason: row.skip_reason.cloned(),
         detector_ids: row.detector_ids.to_vec(),
+        remediation_count,
     }
 }
 
-fn object_row_from_summary(summary: &ObjectScanSummary) -> ObjectRow {
+fn object_row_from_summary(summary: &ObjectScanSummary, remediation_count: u64) -> ObjectRow {
     ObjectRow {
         row_id: 0,
         object_id: summary.object_id,
@@ -437,6 +442,7 @@ fn object_row_from_summary(summary: &ObjectScanSummary) -> ObjectRow {
         error_kind: summary.error_kind,
         skip_reason: summary.skip_reason.clone(),
         detector_ids: summary.detector_ids.clone(),
+        remediation_count,
     }
 }
 
@@ -458,16 +464,17 @@ where
     }
 
     store.for_each_object_checkpoint(|summary| {
+        let rem_count = store.object_remediation_count(summary.object_id);
         let row = if summary.status == ObjectStatus::Clean {
-            object_row_from_summary(&summary)
+            object_row_from_summary(&summary, rem_count)
         } else {
             indexed_row_ids
                 .get(&summary.object_id)
                 .copied()
                 .and_then(|row_id| snapshot.get_row(row_id))
                 .map_or_else(
-                    || object_row_from_summary(&summary),
-                    |row_ref| materialize_object_row(&row_ref, &snapshot),
+                    || object_row_from_summary(&summary, rem_count),
+                    |row_ref| materialize_object_row(&row_ref, &snapshot, rem_count),
                 )
         };
         f(&row, Some(&summary))
@@ -507,7 +514,11 @@ where
         let Some(row_ref) = snapshot.get_row(row_id) else {
             continue;
         };
-        let row = materialize_object_row(&row_ref, &snapshot);
+        let row = materialize_object_row(
+            &row_ref,
+            &snapshot,
+            store.object_remediation_count(object_id),
+        );
         let summary = session.object_summary(object_id);
         f(&row, summary.as_ref())?;
     }
@@ -530,7 +541,11 @@ where
         let Some(row_ref) = snapshot.get_row(row_id) else {
             continue;
         };
-        let row = materialize_object_row(&row_ref, &snapshot);
+        let row = materialize_object_row(
+            &row_ref,
+            &snapshot,
+            store.object_remediation_count(object_id),
+        );
         let (summary, occ_refs) = session.object_checkpoint_with_refs(object_id);
         session.read_findings_into(object_id, &occ_refs, &mut findings_buf)?;
         f(&row, summary.as_ref(), &findings_buf)?;
@@ -551,7 +566,11 @@ where
         let Some(row_ref) = snapshot.get_row(row_id) else {
             continue;
         };
-        let row = materialize_object_row(&row_ref, &snapshot);
+        let row = materialize_object_row(
+            &row_ref,
+            &snapshot,
+            store.object_remediation_count(object_id),
+        );
         let (summary, occ_refs) = session.object_checkpoint_with_refs(object_id);
         let summary_ref = summary.as_ref();
         session.try_for_each_finding(object_id, &occ_refs, |finding| {

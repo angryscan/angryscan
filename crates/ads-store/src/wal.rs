@@ -21,6 +21,10 @@ pub const WAL_MAGIC: &[u8; 8] = b"ADSWAL01";
 /// Maximum permitted payload length for a single WAL frame (64 MiB).
 pub const MAX_WAL_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 
+const fn slice_is_empty<T>(slice: &[T]) -> bool {
+    slice.is_empty()
+}
+
 /// Persisted remediation event recorded when an object's findings are remediated/masked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemediationEvent {
@@ -34,6 +38,24 @@ pub struct RemediationEvent {
     pub replaced_count: u64,
     /// Event timestamp in nanoseconds since Unix epoch.
     pub timestamp_ns: u64,
+    /// Remediation mode label (e.g. `"in_place"`, `"out_dir"`), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Detector keys targeted by this remediation, if recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detector_keys: Vec<String>,
+    /// Number of distinct `value_hmac` filters applied, if any.
+    #[serde(default)]
+    pub value_hmac_count: u64,
+    /// Number of findings/objects excluded from this remediation.
+    #[serde(default)]
+    pub excluded_count: u64,
+    /// Whether a backup file was created prior to in-place modification.
+    #[serde(default)]
+    pub backup_created: bool,
+    /// Whether digital signatures were stripped during remediation.
+    #[serde(default)]
+    pub signatures_stripped: bool,
 }
 
 /// Framed records stored sequentially in `ledger/wal.seg`.
@@ -83,6 +105,24 @@ pub enum WalRecord {
         replaced_count: u64,
         /// Event timestamp in nanoseconds since Unix epoch.
         timestamp_ns: u64,
+        /// Remediation mode label, if recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        /// Detector keys targeted by this remediation, if recorded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        detector_keys: Vec<String>,
+        /// Number of distinct `value_hmac` filters applied, if any.
+        #[serde(default)]
+        value_hmac_count: u64,
+        /// Number of findings/objects excluded from this remediation.
+        #[serde(default)]
+        excluded_count: u64,
+        /// Whether a backup file was created prior to in-place modification.
+        #[serde(default)]
+        backup_created: bool,
+        /// Whether digital signatures were stripped during remediation.
+        #[serde(default)]
+        signatures_stripped: bool,
     },
     /// Staged object findings discarded prior to commit (e.g. mid-stream tier escalation).
     ObjectDiscarded {
@@ -177,6 +217,20 @@ pub enum WalRecordRef<'a> {
         replaced_count: u64,
         /// Event timestamp in nanoseconds since Unix epoch.
         timestamp_ns: u64,
+        /// Remediation mode label, if recorded.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<&'a str>,
+        /// Detector keys targeted by this remediation, if recorded.
+        #[serde(skip_serializing_if = "slice_is_empty")]
+        detector_keys: &'a [String],
+        /// Number of distinct `value_hmac` filters applied, if any.
+        value_hmac_count: u64,
+        /// Number of findings/objects excluded from this remediation.
+        excluded_count: u64,
+        /// Whether a backup file was created prior to in-place modification.
+        backup_created: bool,
+        /// Whether digital signatures were stripped during remediation.
+        signatures_stripped: bool,
     },
     /// Staged object findings discarded prior to commit (e.g. mid-stream tier escalation).
     ObjectDiscarded {
@@ -246,12 +300,24 @@ impl<'a> From<&'a WalRecord> for WalRecordRef<'a> {
                 new_fingerprint,
                 replaced_count,
                 timestamp_ns,
+                mode,
+                detector_keys,
+                value_hmac_count,
+                excluded_count,
+                backup_created,
+                signatures_stripped,
             } => Self::RemediationEvent {
                 object_id: *object_id,
                 source_uri: source_uri.as_str(),
                 new_fingerprint,
                 replaced_count: *replaced_count,
                 timestamp_ns: *timestamp_ns,
+                mode: mode.as_deref(),
+                detector_keys: detector_keys.as_slice(),
+                value_hmac_count: *value_hmac_count,
+                excluded_count: *excluded_count,
+                backup_created: *backup_created,
+                signatures_stripped: *signatures_stripped,
             },
             WalRecord::ObjectDiscarded {
                 object_id,
@@ -1336,6 +1402,12 @@ mod tests {
                 },
                 replaced_count: 1,
                 timestamp_ns: 100,
+                mode: Some(String::from("in_place")),
+                detector_keys: vec![String::from("ru.inn.12")],
+                value_hmac_count: 1,
+                excluded_count: 0,
+                backup_created: true,
+                signatures_stripped: false,
             },
             WalRecord::ObjectDiscarded {
                 object_id: 11,

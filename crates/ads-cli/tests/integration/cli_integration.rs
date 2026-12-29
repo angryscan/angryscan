@@ -1964,6 +1964,8 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         std::sync::Arc::clone(facade_ws.governor()),
     )
@@ -1990,6 +1992,8 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         std::sync::Arc::clone(facade_ws.governor()),
     )
@@ -2515,6 +2519,8 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         std::sync::Arc::clone(ws.governor()),
     )
@@ -2963,6 +2969,8 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
                 ),
             }],
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         std::sync::Arc::clone(ws.governor()),
     )

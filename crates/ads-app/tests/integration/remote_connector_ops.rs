@@ -879,6 +879,8 @@ fn mask_service_zero_download_preflight_for_pdf_and_stage_limit() {
         trigger: ScanTrigger::Manual,
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     };
     let pdf_store = ScanStore::create(
         ws.paths().data_dir(),
@@ -1807,6 +1809,8 @@ fn mask_service_enforces_streaming_download_cap_when_size_is_underreported() {
             trigger: ScanTrigger::Manual,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         Arc::clone(ws.governor()),
     )

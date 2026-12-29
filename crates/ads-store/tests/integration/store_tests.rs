@@ -73,6 +73,8 @@ fn make_config(plan_fingerprint: [u8; 32], started_at_ns: u64) -> ScanStoreConfi
         trigger: ads_sink::ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 

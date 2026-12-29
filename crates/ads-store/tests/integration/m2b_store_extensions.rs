@@ -70,6 +70,8 @@ fn make_config(untrusted_packs_allowed: bool, untrusted_pack_ids: Vec<String>) -
         trigger: ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 
@@ -202,6 +204,12 @@ fn append_remediation_event_concurrent_preserves_meta_and_updates_valid_manifest
                     new_fingerprint: make_fp(tag),
                     replaced_count: tag,
                     timestamp_ns: 2_000_000_000 + tag,
+                    mode: None,
+                    detector_keys: Vec::new(),
+                    value_hmac_count: 0,
+                    excluded_count: 0,
+                    backup_created: false,
+                    signatures_stripped: false,
                 };
                 ScanStore::append_remediation_event(&dir, event).expect("append_remediation_event");
             }
@@ -286,6 +294,12 @@ fn append_remediation_event_truncates_corrupt_tail_with_valid_manifest() {
             new_fingerprint: make_fp(1),
             replaced_count: 1,
             timestamp_ns: 3_000_000_001,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect("append after corrupt tail");
@@ -297,6 +311,7 @@ fn append_remediation_event_truncates_corrupt_tail_with_valid_manifest() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn append_remediation_event_protects_stale_and_corrupt_manifest_and_errors_on_missing_dir() {
     let tmp = TempDir::new().expect("tempdir");
     let store = ScanStore::create(tmp.path(), make_config(false, Vec::new()), make_governor())
@@ -342,6 +357,12 @@ fn append_remediation_event_protects_stale_and_corrupt_manifest_and_errors_on_mi
             new_fingerprint: make_fp(2),
             replaced_count: 2,
             timestamp_ns: 3_000_000_002,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect("append with stale manifest");
@@ -373,6 +394,12 @@ fn append_remediation_event_protects_stale_and_corrupt_manifest_and_errors_on_mi
             new_fingerprint: make_fp(3),
             replaced_count: 3,
             timestamp_ns: 3_000_000_003,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect("append with corrupt manifest");
@@ -394,6 +421,12 @@ fn append_remediation_event_protects_stale_and_corrupt_manifest_and_errors_on_mi
             new_fingerprint: make_fp(99),
             replaced_count: 1,
             timestamp_ns: 1,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect_err("missing scan dir must fail");
@@ -1135,6 +1168,12 @@ fn uri_sanitization_strips_credentials_and_preserves_file_uris_everywhere() {
                 new_fingerprint: make_fp(30 + object_id),
                 replaced_count: 1,
                 timestamp_ns: ts,
+                mode: None,
+                detector_keys: Vec::new(),
+                value_hmac_count: 0,
+                excluded_count: 0,
+                backup_created: false,
+                signatures_stripped: false,
             },
         )
         .expect("append remediation event");

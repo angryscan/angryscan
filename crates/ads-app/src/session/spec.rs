@@ -513,8 +513,8 @@ pub(super) fn index_entry_from_meta(
         untrusted_pack_ids: meta.untrusted_pack_ids.clone(),
         include_raw_values: meta.include_raw_values,
         targets: sanitized_targets,
-        display_name: None,
-        retry_of_scan_ulid: None,
+        display_name: meta.display_name.clone(),
+        retry_of_scan_ulid: meta.retry_of_scan_ulid.clone(),
     }
 }
 
@@ -813,8 +813,15 @@ mod tests {
             trigger: ScanTrigger::Manual,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: Some(String::from("Nightly Audit")),
+            retry_of_scan_ulid: Some(String::from("01TESTPREVIOUS000000000000")),
         };
         let entry = index_entry_from_meta(&meta, raw_targets);
+        assert_eq!(entry.display_name.as_deref(), Some("Nightly Audit"));
+        assert_eq!(
+            entry.retry_of_scan_ulid.as_deref(),
+            Some("01TESTPREVIOUS000000000000")
+        );
         assert_eq!(
             entry.targets,
             vec![

@@ -27,7 +27,8 @@ use crate::distinct::{
 };
 use crate::index::persist::{
     PersistedStoreSummary, load_snapshot_from_manifest, read_manifest_from_dir,
-    try_load_index_from_dir, try_update_manifest_after_remediation, verify_object_dir_file,
+    read_remediations_from_dir, try_load_index_from_dir, try_update_manifest_after_remediation,
+    verify_object_dir_file, write_remediations_atomic,
 };
 use crate::index::{IndexSnapshot, LiveIndexBuilder, SEGMENT_CAPACITY};
 use crate::meta::{
@@ -62,7 +63,12 @@ pub(crate) fn sanitize_uri_in_place(uri: &mut String) {
 fn try_open_readonly_lazy(
     index_dir: &Path,
     wal_path: &Path,
-) -> Option<(IndexSnapshot, PersistedStoreSummary, u64)> {
+) -> Option<(
+    IndexSnapshot,
+    PersistedStoreSummary,
+    BTreeMap<u64, u64>,
+    u64,
+)> {
     let manifest = read_manifest_from_dir(index_dir)?;
     let object_dir_crc = manifest.object_dir_crc32c?;
     let persisted_summary = manifest.persisted_summary.clone()?;
@@ -98,8 +104,24 @@ fn try_open_readonly_lazy(
     ) {
         return None;
     }
+    let remediation_counts = match read_remediations_from_dir(index_dir) {
+        Some(counts) => {
+            let sum: u64 = counts.values().copied().fold(0u64, u64::saturating_add);
+            if sum != persisted_summary.remediation_count {
+                return None;
+            }
+            counts
+        }
+        None if persisted_summary.remediation_count == 0 => BTreeMap::new(),
+        None => return None,
+    };
     let snap = load_snapshot_from_manifest(index_dir, &manifest)?;
-    Some((snap, persisted_summary, manifest.wal_valid_len))
+    Some((
+        snap,
+        persisted_summary,
+        remediation_counts,
+        manifest.wal_valid_len,
+    ))
 }
 
 fn export_lazy_resume_state(wal_path: &Path, wal_valid_len: u64, meta: &ScanMeta) -> ResumeState {
@@ -379,6 +401,8 @@ impl ScanStore {
             trigger: config.trigger,
             active_analyzers: config.active_analyzers,
             active_engines: config.active_engines,
+            display_name: config.display_name,
+            retry_of_scan_ulid: config.retry_of_scan_ulid,
         };
         ScanMeta::write_atomic(&scan_dir, &meta)?;
 
@@ -422,6 +446,7 @@ impl ScanStore {
                 wal_valid_len,
                 wal_truncated_bytes: 0,
                 persisted_summary: None,
+                lazy_remediation_counts: BTreeMap::new(),
                 governor,
                 telemetry,
                 encoder_dict: build_encoder_dictionary(),
@@ -443,6 +468,7 @@ impl ScanStore {
 
     /// Opens an existing scan directory in read-only mode (O(1) lazy load when `index/` + WAL tail match,
     /// falling back to streaming WAL replay without truncating on any mismatch).
+    #[allow(clippy::too_many_lines)]
     pub fn open_readonly(scan_dir: impl AsRef<Path>) -> Result<Self, SinkError> {
         let scan_dir = scan_dir.as_ref().to_path_buf();
         let meta = ScanMeta::read(&scan_dir)?;
@@ -457,7 +483,8 @@ impl ScanStore {
             wal_valid_len,
             wal_truncated_bytes,
             persisted_summary,
-        ) = if let Some((snap, persisted, valid_len)) =
+            lazy_remediation_counts,
+        ) = if let Some((snap, persisted, remediation_counts, valid_len)) =
             try_open_readonly_lazy(&index_dir, &wal_path)
         {
             (
@@ -468,6 +495,7 @@ impl ScanStore {
                 valid_len,
                 0,
                 Some(persisted),
+                remediation_counts,
             )
         } else {
             let mut runtime = RuntimeState::default();
@@ -488,6 +516,7 @@ impl ScanStore {
                 summary.valid_len,
                 summary.truncated_bytes,
                 None,
+                BTreeMap::new(),
             )
         };
 
@@ -528,6 +557,7 @@ impl ScanStore {
                 wal_valid_len,
                 wal_truncated_bytes,
                 persisted_summary,
+                lazy_remediation_counts,
                 governor,
                 telemetry: Arc::new(TelemetryTracker::new()),
                 encoder_dict: build_encoder_dictionary(),
@@ -648,6 +678,7 @@ impl ScanStore {
                 wal_valid_len,
                 wal_truncated_bytes: stream_summary.truncated_bytes,
                 persisted_summary: None,
+                lazy_remediation_counts: BTreeMap::new(),
                 governor,
                 telemetry,
                 encoder_dict: build_encoder_dictionary(),
@@ -671,6 +702,12 @@ impl ScanStore {
     #[must_use]
     pub fn scan_dir(&self) -> &Path {
         &self.inner.scan_dir
+    }
+
+    /// Returns a [`crate::ScanTriageStore`] handle for this scan's `triage.json`.
+    #[must_use]
+    pub fn triage_store(&self) -> crate::triage::ScanTriageStore {
+        crate::triage::ScanTriageStore::new(&self.inner.scan_dir)
     }
 
     pub(crate) fn distinct_dir(&self) -> &Path {
@@ -725,38 +762,97 @@ impl ScanStore {
         replaced_count: u64,
         timestamp_ns: u64,
     ) -> Result<(), SinkError> {
-        let wal_mutex = self.inner.ensure_writable()?;
-        let mut source_uri = source_uri.into();
-        sanitize_uri_in_place(&mut source_uri);
-        let event = RemediationEvent {
+        self.record_remediation_event_full(RemediationEvent {
             object_id,
-            source_uri,
+            source_uri: source_uri.into(),
             new_fingerprint,
             replaced_count,
             timestamp_ns,
-        };
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
+        })
+    }
 
-        let mut runtime = self
+    /// Appends a full [`RemediationEvent`] (including enriched M3.6 audit fields) to
+    /// `ledger/wal.seg` and atomically updates `index/remediations.json`.
+    pub fn record_remediation_event_full(
+        &self,
+        mut event: RemediationEvent,
+    ) -> Result<(), SinkError> {
+        let wal_mutex = self.inner.ensure_writable()?;
+        sanitize_uri_in_place(&mut event.source_uri);
+
+        // Lock ordering matches `publish_and_persist_index`: `index_io_lock` -> `runtime` -> `wal`,
+        // preventing stale `index/remediations.json` overwrites under concurrent remediation writes.
+        let _io_guard = self
             .inner
-            .runtime
+            .index_io_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        wal.append_ref(&WalRecordRef::RemediationEvent {
-            object_id: event.object_id,
-            source_uri: &event.source_uri,
-            new_fingerprint: &event.new_fingerprint,
-            replaced_count: event.replaced_count,
-            timestamp_ns: event.timestamp_ns,
-        })?;
-        wal.sync()?;
-        runtime.remediation_events.push(event);
+        let counts_snapshot = {
+            let mut runtime = self
+                .inner
+                .runtime
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut wal = wal_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+            wal.append_ref(&WalRecordRef::RemediationEvent {
+                object_id: event.object_id,
+                source_uri: &event.source_uri,
+                new_fingerprint: &event.new_fingerprint,
+                replaced_count: event.replaced_count,
+                timestamp_ns: event.timestamp_ns,
+                mode: event.mode.as_deref(),
+                detector_keys: event.detector_keys.as_slice(),
+                value_hmac_count: event.value_hmac_count,
+                excluded_count: event.excluded_count,
+                backup_created: event.backup_created,
+                signatures_stripped: event.signatures_stripped,
+            })?;
+            wal.sync()?;
+            let entry = runtime
+                .remediation_counts
+                .entry(event.object_id)
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            runtime.remediation_events.push(event);
+            runtime.remediation_counts.clone()
+        };
+
+        if self.inner.index_dir.is_dir() {
+            write_remediations_atomic(&self.inner.index_dir, &counts_snapshot)?;
+        }
         Ok(())
     }
 
+    /// Returns the number of persisted remediation events recorded for `object_id` in O(1).
+    #[must_use]
+    pub fn object_remediation_count(&self, object_id: u64) -> u64 {
+        if self.inner.lazy_readonly {
+            return self
+                .inner
+                .lazy_remediation_counts
+                .get(&object_id)
+                .copied()
+                .unwrap_or(0);
+        }
+        self.inner
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remediation_counts
+            .get(&object_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Appends a [`WalRecord::RemediationEvent`] to `ledger/wal.seg` under a cross-process
-    /// `fs4` file lock without modifying `meta.json`, updating `index/manifest.json` only
-    /// when its `wal_valid_len` matches the pre-append valid WAL prefix.
+    /// `fs4` file lock without modifying `meta.json`, updating `index/remediations.json` and
+    /// `index/manifest.json` only when its `wal_valid_len` matches the pre-append valid WAL prefix.
     pub fn append_remediation_event(
         scan_dir: impl AsRef<Path>,
         mut event: RemediationEvent,
@@ -791,7 +887,14 @@ impl ScanStore {
             let meta = ScanMeta::read(scan_dir)?;
             let _scan_lock = ScanLockGuard::try_acquire(scan_dir, &meta.scan_ulid)?;
             let wal_path = ledger_dir.join("wal.seg");
-            let stream_summary = stream_wal_and_truncate(&wal_path, |_, _, _| Ok(()))?;
+            let mut remediation_counts: BTreeMap<u64, u64> = BTreeMap::new();
+            let stream_summary = stream_wal_and_truncate(&wal_path, |record, _, _| {
+                if let WalRecord::RemediationEvent { object_id, .. } = record {
+                    let entry = remediation_counts.entry(object_id).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                Ok(())
+            })?;
             let prev_wal_valid_len = stream_summary.valid_len;
 
             let (new_wal_valid_len, new_last_frame_offset, new_last_frame_crc32c) = {
@@ -806,6 +909,12 @@ impl ScanStore {
                     new_fingerprint: &event.new_fingerprint,
                     replaced_count: event.replaced_count,
                     timestamp_ns: event.timestamp_ns,
+                    mode: event.mode.as_deref(),
+                    detector_keys: event.detector_keys.as_slice(),
+                    value_hmac_count: event.value_hmac_count,
+                    excluded_count: event.excluded_count,
+                    backup_created: event.backup_created,
+                    signatures_stripped: event.signatures_stripped,
                 })?;
                 wal.sync()?;
                 (
@@ -815,8 +924,15 @@ impl ScanStore {
                 )
             };
 
+            let entry = remediation_counts.entry(event.object_id).or_insert(0);
+            *entry = entry.saturating_add(1);
+
+            let index_dir = scan_dir.join("index");
+            if index_dir.is_dir() {
+                write_remediations_atomic(&index_dir, &remediation_counts)?;
+            }
             try_update_manifest_after_remediation(
-                &scan_dir.join("index"),
+                &index_dir,
                 prev_wal_valid_len,
                 stream_summary.last_frame_offset,
                 stream_summary.last_frame_crc32c,
@@ -855,6 +971,12 @@ impl ScanStore {
                         new_fingerprint,
                         replaced_count,
                         timestamp_ns,
+                        mode,
+                        detector_keys,
+                        value_hmac_count,
+                        excluded_count,
+                        backup_created,
+                        signatures_stripped,
                     } = record
                     {
                         events.push(RemediationEvent {
@@ -863,6 +985,12 @@ impl ScanStore {
                             new_fingerprint,
                             replaced_count,
                             timestamp_ns,
+                            mode,
+                            detector_keys,
+                            value_hmac_count,
+                            excluded_count,
+                            backup_created,
+                            signatures_stripped,
                         });
                     }
                     Ok(())
@@ -1771,6 +1899,8 @@ mod tests {
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         };
         let store = ScanStore::create(dir.path(), cfg, governor).unwrap();
         let scan_dir = store.scan_dir().to_path_buf();
@@ -1875,6 +2005,8 @@ mod tests {
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         };
         ScanStore::create(dir, cfg, governor).unwrap()
     }

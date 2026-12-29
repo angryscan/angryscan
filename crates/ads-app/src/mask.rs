@@ -1189,6 +1189,12 @@ fn mask_and_maybe_record_remediation(
             new_fingerprint: new_fingerprint.clone(),
             replaced_count: u64::try_from(*replaced_count).unwrap_or(u64::MAX),
             timestamp_ns: now_unix_ns(),
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         };
         ScanStore::append_remediation_event(scan_dir, event)?;
         remediation_recorded = true;
@@ -2076,6 +2082,12 @@ fn handle_remote_write_back_result(
                 new_fingerprint: remote_fp.clone(),
                 replaced_count: u64::try_from(replaced_count).unwrap_or(u64::MAX),
                 timestamp_ns: now_unix_ns(),
+                mode: None,
+                detector_keys: Vec::new(),
+                value_hmac_count: 0,
+                excluded_count: 0,
+                backup_created: false,
+                signatures_stripped: false,
             };
             ScanStore::append_remediation_event(scan_dir, event)?;
             Ok(MaskObjectResult {
@@ -2369,6 +2381,8 @@ mod tests {
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         };
         let store = ScanStore::create(tmp.path(), cfg, gov).expect("create store");
         let scan_dir = store.scan_dir().to_path_buf();

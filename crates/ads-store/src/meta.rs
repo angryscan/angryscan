@@ -142,6 +142,12 @@ pub struct ScanMeta {
     /// Active external `Engine` plugins that participated in this scan.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_engines: Vec<ActiveEngineMeta>,
+    /// Optional human-readable display name for this scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Optional ULID of the prior scan that this scan is retrying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of_scan_ulid: Option<String>,
 }
 
 /// Configuration for creating a new [`crate::ScanStore`].
@@ -179,6 +185,10 @@ pub struct ScanStoreConfig {
     pub active_analyzers: Vec<ActiveAnalyzerMeta>,
     /// Active external `Engine` plugins that participated in this scan.
     pub active_engines: Vec<ActiveEngineMeta>,
+    /// Optional human-readable display name for this scan.
+    pub display_name: Option<String>,
+    /// Optional ULID of the prior scan that this scan is retrying.
+    pub retry_of_scan_ulid: Option<String>,
 }
 
 impl Default for ScanStoreConfig {
@@ -200,6 +210,8 @@ impl Default for ScanStoreConfig {
             trigger: ScanTrigger::default(),
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         }
     }
 }

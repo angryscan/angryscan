@@ -12,8 +12,8 @@ use ads_sink::{DiscoveryStats, FindingRecord, ObjectScanSummary, ScanLifecycleSt
 use ads_store::{
     CooccurrenceMatrix, DetectorFormatHeatmap, DiffOptions, DistinctIndexSummary,
     DistinctStreamError, FacetCounts, IntersectionResult, ObjectFilter, ObjectPageRequest,
-    ObjectPageResponse, ObjectRow, ObjectSort, ScanDiff, ScanMeta, ScanStore, TreemapResult,
-    diff_scans_with_options, distinct_partition,
+    ObjectPageResponse, ObjectRow, ObjectSort, ScanDiff, ScanMeta, ScanStore, ScanTriageStore,
+    TreemapResult, diff_scans_with_options, distinct_partition,
 };
 use ads_types::{DetectorId, Hmac256, MaskedPreview, PluginFaultSummary, Severity};
 use serde::{Deserialize, Serialize};
@@ -277,6 +277,18 @@ impl OpenedScan {
     /// Reads all Stage B [`FindingRecord`] items for `object_id`.
     pub fn object_findings(&self, object_id: u64) -> Result<Vec<FindingRecord>, AppError> {
         Ok(self.store.read_object_findings(object_id)?)
+    }
+
+    /// Returns the number of persisted remediation events recorded for `object_id` in O(1).
+    #[must_use]
+    pub fn object_remediation_count(&self, object_id: u64) -> u64 {
+        self.store.object_remediation_count(object_id)
+    }
+
+    /// Returns a [`ScanTriageStore`] handle for this scan's `triage.json`.
+    #[must_use]
+    pub fn triage_store(&self) -> ScanTriageStore {
+        self.store.triage_store()
     }
 
     /// Computes a directory treemap from `root_dir_id` (default `0`) up to `max_depth`.
@@ -691,6 +703,15 @@ impl<'a> ScanView<'a> {
                     scan_ulid: scan_ulid.to_owned(),
                 }));
             };
+            // Remove `meta.json` while still holding exclusive `scan.lock` so concurrent
+            // shared-lock readers/writers (e.g. `ScanTriageStore`) never observe a live scan
+            // after `lock_file` is released prior to `remove_dir_all`.
+            let meta_path = scan_dir.join("meta.json");
+            if let Err(err) = fs::remove_file(&meta_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(AppError::Io(err));
+            }
             drop(lock_file);
             fs::remove_dir_all(&scan_dir)?;
         }

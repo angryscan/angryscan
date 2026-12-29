@@ -11,7 +11,7 @@ use roaring::RoaringBitmap;
 use tempfile::NamedTempFile;
 
 use super::codec::{PayloadCursor, write_crc};
-use super::segment::{FrozenSegment, SEGMENT_CAPACITY};
+use super::segment::{FrozenSegment, SEGMENT_CAPACITY, insert_object_flags};
 use crate::distinct::{persist_temp_file, sync_dir};
 
 const SEGMENT_MAGIC: &[u8; 8] = b"ADSISEG1";
@@ -259,6 +259,15 @@ impl FrozenSegment {
         let object_flags = read_vec(c, len_usize, |cur| {
             Ok(ObjectFlags::from_bits_retain(cur.read_u32()?))
         })?;
+        let mut by_object_flags = [
+            RoaringBitmap::new(),
+            RoaringBitmap::new(),
+            RoaringBitmap::new(),
+            RoaringBitmap::new(),
+        ];
+        for (idx, &flags) in object_flags.iter().enumerate() {
+            insert_object_flags(&mut by_object_flags, flags, u32::try_from(idx).unwrap_or(0));
+        }
         let error_kinds = read_vec(c, len_usize, |cur| decode_opt_error_kind(cur.read_u8()?))?;
         let skip_reasons = decode_skip_reasons(c, len_usize)?;
 
@@ -307,6 +316,7 @@ impl FrozenSegment {
             by_source: BTreeMap::new(),
             by_status: BTreeMap::new(),
             by_dir: BTreeMap::new(),
+            by_object_flags,
         })
     }
 

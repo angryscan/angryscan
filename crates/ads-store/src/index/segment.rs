@@ -200,6 +200,9 @@ pub struct FrozenSegment {
     pub by_status: BTreeMap<ObjectStatus, RoaringBitmap>,
     /// Local row (`0..len`) bitmap indexed by `dir_id`.
     pub by_dir: BTreeMap<u32, RoaringBitmap>,
+    /// In-memory local row (`0..len`) bitmaps indexed by `ObjectFlags` bits `0..4`
+    /// (`LOCATORS_TRUNCATED`, `FAST_SCANNED`, `HAS_UNVERIFIED_FINDINGS`, `DIGITALLY_SIGNED`).
+    pub by_object_flags: [RoaringBitmap; 4],
 }
 
 impl FrozenSegment {
@@ -235,6 +238,12 @@ impl FrozenSegment {
             by_source: BTreeMap::new(),
             by_status: BTreeMap::new(),
             by_dir: BTreeMap::new(),
+            by_object_flags: [
+                RoaringBitmap::new(),
+                RoaringBitmap::new(),
+                RoaringBitmap::new(),
+                RoaringBitmap::new(),
+            ],
         }
     }
 
@@ -417,6 +426,12 @@ impl SegmentBuilder {
             .or_default()
             .insert(local_row);
 
+        insert_object_flags(
+            &mut self.inner.by_object_flags,
+            summary.object_flags,
+            local_row,
+        );
+
         if format_id != UNSET_DICT_ID {
             self.inner
                 .by_format
@@ -470,6 +485,21 @@ impl SegmentBuilder {
     /// Clones the partial tail into a frozen snapshot.
     pub(crate) fn to_frozen_snapshot(&self) -> FrozenSegment {
         self.inner.clone()
+    }
+}
+
+pub(crate) fn insert_object_flags(
+    by_object_flags: &mut [RoaringBitmap; 4],
+    flags: ObjectFlags,
+    local_row: u32,
+) {
+    let bits = flags.bits();
+    if bits != 0 {
+        for (bit, bmp) in by_object_flags.iter_mut().enumerate() {
+            if (bits & (1u32 << bit)) != 0 {
+                bmp.insert(local_row);
+            }
+        }
     }
 }
 

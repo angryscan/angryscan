@@ -111,8 +111,10 @@ pub use ads_sink::{
 pub use ads_store::{
     ActiveEngineMeta, CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
     DetectorFormatHeatmap, DiffOptions, DistinctIndexSummary, DistinctPartitionMeta, FacetCounts,
-    HeatmapCell, IntersectionResult, ObjectFilter, ObjectPageRequest, ObjectPageResponse,
-    ObjectRow, ObjectSort, ScanDiff, ScanMeta, TreemapNode, TreemapResult,
+    HeatmapCell, IntersectionResult, MAX_TRIAGE_FILE_BYTES, MAX_TRIAGE_NOTE_BYTES, ObjectFilter,
+    ObjectPageRequest, ObjectPageResponse, ObjectRow, ObjectSort, ScanDiff, ScanMeta,
+    ScanTriageData, ScanTriageStore, TRIAGE_SCHEMA_VERSION, TreemapNode, TreemapResult,
+    TriageEntry, TriageLoadResult, TriageLoadWarning, TriageStatus,
 };
 pub use ads_types::{
     DetectorId, Hmac256, IncludeRawValues, Locator, MaskedPreview, PluginFaultSummary, ReadPlan,

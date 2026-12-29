@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ads_sink::ObjectStatus;
-use ads_types::{DetectorId, Severity};
+use ads_types::{DetectorId, ObjectFlags, Severity};
 use roaring::RoaringBitmap;
 
 use crate::index::{DirCounters, DirRegistry, FrozenSegment, IndexSnapshot, IndexedRowRef};
@@ -174,10 +174,18 @@ struct ResolvedFilter<'a> {
     source_ids: Option<Vec<u16>>,
     dir_filter: DirSubtreeFilter,
     uri_substring: Option<&'a str>,
+    object_flags_all: Option<ObjectFlags>,
+    value_hmac_rows: Option<&'a RoaringBitmap>,
+    object_ids: Option<HashSet<u64>>,
+    excluded_object_ids: Option<HashSet<u64>>,
 }
 
 impl<'a> ResolvedFilter<'a> {
-    fn new(snapshot: &IndexSnapshot, filter: &'a ObjectFilter) -> Self {
+    fn new(
+        snapshot: &IndexSnapshot,
+        filter: &'a ObjectFilter,
+        value_hmac_rows: Option<&'a RoaringBitmap>,
+    ) -> Self {
         let category_ids = if filter.categories.is_empty() {
             None
         } else {
@@ -213,6 +221,16 @@ impl<'a> ResolvedFilter<'a> {
         };
         let dir_filter = resolve_dir_filter(&snapshot.dir_registry, filter);
         let uri_substring = filter.uri_substring.as_deref().filter(|s| !s.is_empty());
+        let object_flags_all = filter.object_flags_all.filter(|f| !f.is_empty());
+        let object_ids = filter
+            .object_ids
+            .as_ref()
+            .map(|ids| ids.iter().copied().collect());
+        let excluded_object_ids = if filter.excluded_object_ids.is_empty() {
+            None
+        } else {
+            Some(filter.excluded_object_ids.iter().copied().collect())
+        };
 
         Self {
             filter,
@@ -221,6 +239,10 @@ impl<'a> ResolvedFilter<'a> {
             source_ids,
             dir_filter,
             uri_substring,
+            object_flags_all,
+            value_hmac_rows,
+            object_ids,
+            excluded_object_ids,
         }
     }
 }
@@ -334,15 +356,91 @@ fn compute_dir_mask<'a>(seg: &'a FrozenSegment, dir_filter: &DirSubtreeFilter) -
 }
 
 fn compute_base_mask<'a>(seg: &'a FrozenSegment, resolved: &ResolvedFilter<'_>) -> SegmentMask<'a> {
-    let dir_mask = compute_dir_mask(seg, &resolved.dir_filter);
-    if dir_mask.is_empty() {
+    let mut mask = compute_dir_mask(seg, &resolved.dir_filter);
+    if mask.is_empty() {
         return SegmentMask::Empty;
     }
+
+    if let Some(flags) = resolved.object_flags_all {
+        let bits = flags.bits();
+        for (bit, bmp) in seg.by_object_flags.iter().enumerate() {
+            if (bits & (1u32 << bit)) != 0 {
+                mask.intersect_in_place(&SegmentMask::Borrowed(bmp));
+                if mask.is_empty() {
+                    return SegmentMask::Empty;
+                }
+            }
+        }
+        if (bits & !0b1111) != 0 {
+            let mut bmp = RoaringBitmap::new();
+            mask.for_each_local_row(|local| {
+                if seg.object_flags[local as usize].contains(flags) {
+                    bmp.insert(local);
+                }
+            });
+            if bmp.is_empty() {
+                return SegmentMask::Empty;
+            }
+            mask = SegmentMask::Owned(bmp);
+        }
+    }
+
+    if resolved.filter.value_hmac.is_some() {
+        let Some(global_rows) = resolved.value_hmac_rows else {
+            return SegmentMask::Empty;
+        };
+        if global_rows.is_empty() {
+            return SegmentMask::Empty;
+        }
+        let seg_start = seg.global_row_id(0);
+        let seg_end = seg_start.saturating_add(seg.len);
+        let mut bmp = RoaringBitmap::new();
+        for row_id in global_rows.range(seg_start..seg_end) {
+            bmp.insert(row_id - seg_start);
+        }
+        if bmp.is_empty() {
+            return SegmentMask::Empty;
+        }
+        mask.intersect_in_place(&SegmentMask::Owned(bmp));
+        if mask.is_empty() {
+            return SegmentMask::Empty;
+        }
+    }
+
+    if let Some(allowed_ids) = &resolved.object_ids {
+        if allowed_ids.is_empty() {
+            return SegmentMask::Empty;
+        }
+        let mut bmp = RoaringBitmap::new();
+        mask.for_each_local_row(|local| {
+            if allowed_ids.contains(&seg.object_ids[local as usize]) {
+                bmp.insert(local);
+            }
+        });
+        if bmp.is_empty() {
+            return SegmentMask::Empty;
+        }
+        mask = SegmentMask::Owned(bmp);
+    }
+
+    if let Some(excluded_ids) = &resolved.excluded_object_ids {
+        let mut bmp = RoaringBitmap::new();
+        mask.for_each_local_row(|local| {
+            if !excluded_ids.contains(&seg.object_ids[local as usize]) {
+                bmp.insert(local);
+            }
+        });
+        if bmp.is_empty() {
+            return SegmentMask::Empty;
+        }
+        mask = SegmentMask::Owned(bmp);
+    }
+
     let Some(sub) = resolved.uri_substring else {
-        return dir_mask;
+        return mask;
     };
     let mut bmp = RoaringBitmap::new();
-    dir_mask.for_each_local_row(|local| {
+    mask.for_each_local_row(|local| {
         if seg.uri(local as usize).is_some_and(|uri| uri.contains(sub)) {
             bmp.insert(local);
         }
@@ -628,7 +726,11 @@ impl FacetAccumulator {
     }
 }
 
-pub(crate) fn materialize_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> ObjectRow {
+pub(crate) fn materialize_row(
+    row: &IndexedRowRef<'_>,
+    snapshot: &IndexSnapshot,
+    remediation_count: u64,
+) -> ObjectRow {
     ObjectRow {
         row_id: row.row_id,
         object_id: row.object_id,
@@ -644,6 +746,7 @@ pub(crate) fn materialize_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot)
         error_kind: row.error_kind,
         skip_reason: row.skip_reason.cloned(),
         detector_ids: row.detector_ids.to_vec(),
+        remediation_count,
     }
 }
 
@@ -826,10 +929,26 @@ pub fn query_objects_in_snapshot(
     snapshot: &IndexSnapshot,
     request: &ObjectPageRequest,
 ) -> ObjectPageResponse {
+    query_objects_in_snapshot_with_context(snapshot, request, None, |_| 0)
+}
+
+pub(crate) fn query_objects_in_snapshot_with_context<F>(
+    snapshot: &IndexSnapshot,
+    request: &ObjectPageRequest,
+    value_hmac_rows: Option<&RoaringBitmap>,
+    mut remediation_count_for: F,
+) -> ObjectPageResponse
+where
+    F: FnMut(u64) -> u64,
+{
     let resolved = if request.filter.is_empty() {
         None
     } else {
-        Some(ResolvedFilter::new(snapshot, &request.filter))
+        Some(ResolvedFilter::new(
+            snapshot,
+            &request.filter,
+            value_hmac_rows,
+        ))
     };
 
     let mut facet_acc = request.include_facets.then(FacetAccumulator::default);
@@ -889,7 +1008,10 @@ pub fn query_objects_in_snapshot(
     let rows = selected_row_ids
         .into_iter()
         .filter_map(|row_id| snapshot.get_row(row_id))
-        .map(|row_ref| materialize_row(&row_ref, snapshot))
+        .map(|row_ref| {
+            let rem_count = remediation_count_for(row_ref.object_id);
+            materialize_row(&row_ref, snapshot, rem_count)
+        })
         .collect();
 
     ObjectPageResponse {
@@ -928,9 +1050,10 @@ fn add_row_to_counters(dst: &mut DirCounters, status: ObjectStatus, size: u64, f
 fn aggregate_filtered_dir_counters(
     snapshot: &IndexSnapshot,
     filter: &ObjectFilter,
+    value_hmac_rows: Option<&RoaringBitmap>,
 ) -> (Vec<DirCounters>, Vec<DirCounters>) {
     let registry = &snapshot.dir_registry;
-    let resolved = ResolvedFilter::new(snapshot, filter);
+    let resolved = ResolvedFilter::new(snapshot, filter, value_hmac_rows);
     let mut direct = vec![DirCounters::default(); registry.len()];
 
     for (_, seg) in snapshot.iter_segments() {
@@ -969,6 +1092,17 @@ pub fn query_treemap_in_snapshot(
     limit: Option<usize>,
     filter: Option<&ObjectFilter>,
 ) -> TreemapResult {
+    query_treemap_in_snapshot_with_hmac_rows(snapshot, root_dir_id, max_depth, limit, filter, None)
+}
+
+pub(crate) fn query_treemap_in_snapshot_with_hmac_rows(
+    snapshot: &IndexSnapshot,
+    root_dir_id: Option<u32>,
+    max_depth: usize,
+    limit: Option<usize>,
+    filter: Option<&ObjectFilter>,
+    value_hmac_rows: Option<&RoaringBitmap>,
+) -> TreemapResult {
     let root_id = root_dir_id.unwrap_or(0);
     let registry = &snapshot.dir_registry;
     let Some(root_node) = registry.get(root_id) else {
@@ -982,7 +1116,7 @@ pub fn query_treemap_in_snapshot(
 
     let active_filter = filter.filter(|f| !f.is_empty());
     let (direct_slice, subtree_slice) = active_filter.map_or((None, None), |f| {
-        let (d, s) = aggregate_filtered_dir_counters(snapshot, f);
+        let (d, s) = aggregate_filtered_dir_counters(snapshot, f, value_hmac_rows);
         (Some(d), Some(s))
     });
 
@@ -1081,9 +1215,18 @@ pub fn query_detector_format_heatmap_in_snapshot(
     manifest: &[DetectorManifestEntry],
     filter: Option<&ObjectFilter>,
 ) -> DetectorFormatHeatmap {
+    query_detector_format_heatmap_in_snapshot_with_hmac_rows(snapshot, manifest, filter, None)
+}
+
+pub(crate) fn query_detector_format_heatmap_in_snapshot_with_hmac_rows(
+    snapshot: &IndexSnapshot,
+    manifest: &[DetectorManifestEntry],
+    filter: Option<&ObjectFilter>,
+    value_hmac_rows: Option<&RoaringBitmap>,
+) -> DetectorFormatHeatmap {
     let resolved = filter
         .filter(|f| !f.is_empty())
-        .map(|f| ResolvedFilter::new(snapshot, f));
+        .map(|f| ResolvedFilter::new(snapshot, f, value_hmac_rows));
     let mut counts: HashMap<(DetectorId, u16), u64> = HashMap::new();
 
     for (_, seg) in snapshot.iter_segments() {
@@ -1171,6 +1314,22 @@ pub fn query_detector_intersection_in_snapshot(
     filter: Option<&ObjectFilter>,
     sample_limit: usize,
 ) -> IntersectionResult {
+    query_detector_intersection_in_snapshot_with_hmac_rows(
+        snapshot,
+        detectors,
+        filter,
+        sample_limit,
+        None,
+    )
+}
+
+pub(crate) fn query_detector_intersection_in_snapshot_with_hmac_rows(
+    snapshot: &IndexSnapshot,
+    detectors: &[DetectorId],
+    filter: Option<&ObjectFilter>,
+    sample_limit: usize,
+    value_hmac_rows: Option<&RoaringBitmap>,
+) -> IntersectionResult {
     if detectors.is_empty() {
         return IntersectionResult {
             detectors: Vec::new(),
@@ -1183,7 +1342,7 @@ pub fn query_detector_intersection_in_snapshot(
 
     let resolved = filter
         .filter(|f| !f.is_empty())
-        .map(|f| ResolvedFilter::new(snapshot, f));
+        .map(|f| ResolvedFilter::new(snapshot, f, value_hmac_rows));
     let mut object_count = 0u64;
     let mut sample_row_ids =
         Vec::with_capacity(sample_limit.min(DEFAULT_INTERSECTION_SAMPLE_LIMIT));
@@ -1232,6 +1391,16 @@ pub fn query_cooccurrence_matrix_in_snapshot(
     filter: Option<&ObjectFilter>,
     top_k: usize,
 ) -> CooccurrenceMatrix {
+    query_cooccurrence_matrix_in_snapshot_with_hmac_rows(snapshot, manifest, filter, top_k, None)
+}
+
+pub(crate) fn query_cooccurrence_matrix_in_snapshot_with_hmac_rows(
+    snapshot: &IndexSnapshot,
+    manifest: &[DetectorManifestEntry],
+    filter: Option<&ObjectFilter>,
+    top_k: usize,
+    value_hmac_rows: Option<&RoaringBitmap>,
+) -> CooccurrenceMatrix {
     if top_k == 0 {
         return CooccurrenceMatrix {
             pairs: Vec::new(),
@@ -1241,7 +1410,7 @@ pub fn query_cooccurrence_matrix_in_snapshot(
 
     let resolved = filter
         .filter(|f| !f.is_empty())
-        .map(|f| ResolvedFilter::new(snapshot, f));
+        .map(|f| ResolvedFilter::new(snapshot, f, value_hmac_rows));
     let mut pair_counts: HashMap<(DetectorId, DetectorId), u64> = HashMap::new();
 
     for (_, seg) in snapshot.iter_segments() {
