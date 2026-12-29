@@ -2011,6 +2011,26 @@ fn mask_stage_dir_lives_under_data_dir_and_cleanup_respects_lock_and_grace_windo
         !active_run.exists(),
         "unlocked run-* must be removed on subsequent cleanup"
     );
+
+    // (e) Fresh reveal stage/sst files under data_dir/tmp (< 3600s grace) must be preserved
+    let tmp_dir = temp.path().join("tmp");
+    let reveal_stage = tmp_dir.join("ads-reveal-stage-live");
+    let reveal_sst = tmp_dir.join("ads-reveal-sst-live");
+    fs::write(&reveal_stage, b"in-progress").expect("write reveal stage");
+    fs::write(&reveal_sst, b"sst-in-progress").expect("write reveal sst");
+
+    let report3 = store
+        .cleanup_orphaned_temp_files()
+        .expect("cleanup with fresh reveal stage files");
+    assert_eq!(report3.removed_temp_files, 0);
+    assert!(
+        reveal_stage.is_file(),
+        "fresh ads-reveal-stage-* within 3600s grace must survive"
+    );
+    assert!(
+        reveal_sst.is_file(),
+        "fresh ads-reveal-sst-* within 3600s grace must survive"
+    );
 }
 
 #[test]

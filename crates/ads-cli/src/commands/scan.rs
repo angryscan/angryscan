@@ -541,7 +541,7 @@ fn run_new_scan(
     let (source, mut options) = if let Some(j) = job {
         let dash_present = args.paths.iter().any(|p| p == Path::new("-"));
         if args.stdin || dash_present {
-            let source = build_scan_source(args, Some(j))?;
+            let source = build_scan_source(args)?;
             let job_options = ads_app::apply_job_options_to_start_options(j, base_options)
                 .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
             (source, job_options)
@@ -554,7 +554,7 @@ fn run_new_scan(
                 .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?
         }
     } else {
-        (build_scan_source(args, None)?, base_options)
+        (build_scan_source(args)?, base_options)
     };
     // Post-scan export is executed explicitly by `execute_scan` after `run_new_scan`
     // (preserving CLI `--excel-bom`, `--include-raw-values`, `--include-value-hmac`, and stdout streaming).
@@ -600,10 +600,7 @@ fn await_session_with_ux(
         .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))
 }
 
-fn build_scan_source(
-    args: &ScanArgs,
-    job: Option<&JobConfig>,
-) -> Result<ScanSource, Box<dyn Error>> {
+fn build_scan_source(args: &ScanArgs) -> Result<ScanSource, Box<dyn Error>> {
     if let Some(conn_sel) = &args.connection {
         if !args.paths.is_empty() || args.stdin {
             return Err(Box::new(SimpleError(String::from(
@@ -613,19 +610,6 @@ fn build_scan_source(
         return Ok(ScanSource::Connector {
             connection_id: conn_sel.clone(),
             scope_override: None,
-        });
-    }
-    if let Some((j, conn_sel)) = job.and_then(|j| j.connection_id.as_deref().map(|c| (j, c))) {
-        let scope_override = if j.selected_roots.is_empty() {
-            None
-        } else {
-            Some(ads_app::ConnectorScopeOverride {
-                selected_roots: j.selected_roots.clone(),
-            })
-        };
-        return Ok(ScanSource::Connector {
-            connection_id: conn_sel.to_owned(),
-            scope_override,
         });
     }
 
@@ -647,29 +631,13 @@ fn build_scan_source(
         return Ok(ScanSource::Stdin);
     }
 
-    let roots = if !args.paths.is_empty() {
-        args.paths.clone()
-    } else if let Some(j) = job {
-        j.targets.clone()
-    } else {
-        Vec::new()
-    };
-
-    if roots.is_empty() {
+    if args.paths.is_empty() {
         return Err(Box::new(SimpleError(String::from(
             "no scan targets specified; pass PATHS, --stdin, '-', --connection, or --job with targets",
         ))));
     }
 
-    let mut fs_cfg = FsDiscoveryConfig::new(roots);
-    if let Some(j) = job {
-        fs_cfg = fs_cfg
-            .with_include_globs(j.include_globs.clone())
-            .with_exclude_globs(j.exclude_globs.clone())
-            .with_max_file_size(j.max_file_size_bytes)
-            .with_follow_symlinks(j.follow_symlinks);
-    }
-    Ok(ScanSource::Fs(fs_cfg))
+    Ok(ScanSource::Fs(FsDiscoveryConfig::new(args.paths.clone())))
 }
 
 fn build_output_target(
@@ -1094,41 +1062,11 @@ access_key = "plaintext-secret-value"
     }
 
     #[test]
-    fn build_scan_source_forwards_job_selected_roots_to_connector_scope_override() {
+    fn build_scan_source_handles_connection_stdin_and_paths() {
         let (_tmp, ws_root, _store) = setup_passphrase_ws_without_packs();
-        let (_global, args) = parse_scan_for_ws(&ws_root, &["--job", "s3_job"]);
 
-        let job_with_roots = JobConfig {
-            id: String::from("s3_job"),
-            connection_id: Some(String::from("s3_conn")),
-            selected_roots: vec![String::from("corp/hr/"), String::from("corp/legal/")],
-            ..JobConfig::default()
-        };
-        let source = build_scan_source(&args, Some(&job_with_roots)).expect("build_scan_source");
-        match source {
-            ScanSource::Connector {
-                connection_id,
-                scope_override,
-            } => {
-                assert_eq!(connection_id, "s3_conn");
-                assert_eq!(
-                    scope_override,
-                    Some(ads_app::ConnectorScopeOverride {
-                        selected_roots: vec![String::from("corp/hr/"), String::from("corp/legal/")],
-                    })
-                );
-            }
-            other => panic!("expected ScanSource::Connector, got {other:?}"),
-        }
-
-        let job_empty_roots = JobConfig {
-            id: String::from("s3_job_empty"),
-            connection_id: Some(String::from("s3_conn")),
-            ..JobConfig::default()
-        };
-        let source_empty =
-            build_scan_source(&args, Some(&job_empty_roots)).expect("build_scan_source empty");
-        match source_empty {
+        let (_global, args_conn) = parse_scan_for_ws(&ws_root, &["--connection", "s3_conn"]);
+        match build_scan_source(&args_conn).expect("connection source") {
             ScanSource::Connector {
                 connection_id,
                 scope_override,
@@ -1138,5 +1076,31 @@ access_key = "plaintext-secret-value"
             }
             other => panic!("expected ScanSource::Connector, got {other:?}"),
         }
+
+        let (_global, args_stdin) = parse_scan_for_ws(&ws_root, &["--stdin"]);
+        assert!(matches!(
+            build_scan_source(&args_stdin).expect("stdin source"),
+            ScanSource::Stdin
+        ));
+
+        let (_global, args_dash) = parse_scan_for_ws(&ws_root, &["-"]);
+        assert!(matches!(
+            build_scan_source(&args_dash).expect("dash stdin source"),
+            ScanSource::Stdin
+        ));
+
+        let (_global, args_fs) = parse_scan_for_ws(&ws_root, &["/tmp/a", "/tmp/b"]);
+        match build_scan_source(&args_fs).expect("fs source") {
+            ScanSource::Fs(cfg) => {
+                assert_eq!(
+                    cfg.roots,
+                    vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+                );
+            }
+            other => panic!("expected ScanSource::Fs, got {other:?}"),
+        }
+
+        let (_global, args_empty) = parse_scan_for_ws(&ws_root, &[]);
+        assert!(build_scan_source(&args_empty).is_err());
     }
 }

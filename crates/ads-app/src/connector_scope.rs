@@ -173,9 +173,21 @@ fn validate_key_within_connection_root(
             "connector plugin 'ads-connector-http' does not support '{field_name}' narrowing"
         )));
     }
+    if key.trim().is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "{field_name} must not be empty or whitespace-only"
+        )));
+    }
+    if key.contains(['\0', '\r', '\n']) {
+        return Err(AppError::InvalidInput(format!(
+            "{field_name} contains forbidden control character (NUL/CR/LF)"
+        )));
+    }
 
     let trimmed = key.trim();
-    let parsed_json_obj = if trimmed.starts_with('{') {
+    let parsed_json_obj = if trimmed.starts_with('{')
+        && matches!(serde_json::from_str::<Value>(trimmed), Ok(Value::Object(_)))
+    {
         if key != trimmed {
             return Err(AppError::InvalidInput(format!(
                 "{field_name} JSON object key must not have leading or trailing whitespace"
@@ -224,6 +236,16 @@ fn reject_forbidden_scope_json_value(val: &Value, field_name: &str) -> Result<()
     match val {
         Value::Object(map) => {
             for (k, v) in map {
+                if k.contains(['\0', '\r', '\n']) {
+                    return Err(AppError::InvalidInput(format!(
+                        "{field_name} contains forbidden control character (NUL/CR/LF)"
+                    )));
+                }
+                if k.contains("://") {
+                    return Err(AppError::InvalidInput(format!(
+                        "{field_name} JSON object key must not contain a URI scheme"
+                    )));
+                }
                 let lower = k.to_ascii_lowercase();
                 if FORBIDDEN_SCOPE_JSON_KEYS.contains(&lower.as_str()) {
                     return Err(AppError::InvalidInput(format!(
@@ -341,6 +363,19 @@ fn validate_path_string_safe(candidate: &str, field_name: &str) -> Result<(), Ap
     let mut iterations = 0usize;
     loop {
         check_variant(&current)?;
+        if iterations > 0 {
+            let decoded_trimmed = current.trim();
+            if decoded_trimmed.starts_with('{')
+                && matches!(
+                    serde_json::from_str::<Value>(decoded_trimmed),
+                    Ok(Value::Object(_))
+                )
+            {
+                return Err(AppError::InvalidInput(format!(
+                    "{field_name} contains percent-encoded JSON object"
+                )));
+            }
+        }
         let next = decode_percent_once(&current, field_name)?;
         if next == current {
             break;
@@ -1258,5 +1293,83 @@ schemas = ["public"]
                 .expect_err(&format!("expected forbidden key '{key}' to be rejected"));
             assert!(matches!(err, AppError::InvalidInput(_)));
         }
+    }
+
+    #[test]
+    fn three_way_parity_allows_non_json_brace_paths_and_rejects_bad_keys() {
+        // Non-JSON directory/file names starting with '{' must pass as path keys.
+        let smb = test_conn("ads-connector-smb", r#"share = "corp""#);
+        let s3 = test_conn("ads-connector-s3", r#"bucket = "corp-bucket""#);
+        let webdav = test_conn("ads-connector-webdav", "");
+
+        for conn in [&smb, &s3, &webdav] {
+            assert!(
+                validate_parent_key_within_connection(conn, Some("{GUID}")).is_ok(),
+                "{{GUID}} must be accepted for {}",
+                conn.plugin_id
+            );
+            assert!(
+                validate_parent_key_within_connection(conn, Some("{1234-5678}/file.txt")).is_ok(),
+                "{{1234-5678}}/file.txt must be accepted for {}",
+                conn.plugin_id
+            );
+            assert!(
+                validate_scope_override_for_connection(
+                    conn,
+                    &scope(&["{GUID}", "{1234-5678}/file.txt"]),
+                )
+                .is_ok(),
+                "scope override with brace path names must be accepted for {}",
+                conn.plugin_id
+            );
+        }
+
+        // Valid JSON with leading whitespace and duplicate keys must be rejected.
+        let pg_empty = test_conn("ads-connector-postgres", "");
+        assert!(matches!(
+            validate_parent_key_within_connection(&pg_empty, Some(r#" {"schema":"hr"}"#)),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_parent_key_within_connection(
+                &pg_empty,
+                Some(r#"{"schema":"a","schema":"b"}"#),
+            ),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        // Whitespace-only parent_key and DB key with newline must be rejected even with empty allowlists.
+        assert!(matches!(
+            validate_parent_key_within_connection(&pg_empty, Some("   ")),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_parent_key_within_connection(&pg_empty, Some("public\n")),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_parent_key_within_connection(&smb, Some("   ")),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        // JSON object key containing URI scheme "://" or control chars must be rejected.
+        assert!(matches!(
+            validate_parent_key_within_connection(&pg_empty, Some(r#"{"http://evil":"x"}"#)),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_parent_key_within_connection(&pg_empty, Some(r#"{"bad\nkey":"x"}"#)),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        // Percent-encoded JSON object must be rejected by validate_path_string_safe.
+        assert!(matches!(
+            validate_parent_key_within_connection(&smb, Some("%7B%22host%22%3A%22evil%22%7D")),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_path_string_safe("%7B%22host%22%3A%22evil%22%7D", "selected_roots"),
+            Err(AppError::InvalidInput(_))
+        ));
     }
 }

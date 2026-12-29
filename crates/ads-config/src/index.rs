@@ -22,6 +22,7 @@ use crate::paths::{WorkspacePaths, validate_safe_id};
 const TRIAGE_TEMP_PREFIX: &str = ".tmp_triage_";
 const TRIAGE_LOCK_FILE_NAME: &str = ".triage.lock";
 const MASK_STAGE_ORPHAN_GRACE: Duration = Duration::from_secs(60);
+const REVEAL_STAGE_ORPHAN_GRACE: Duration = Duration::from_secs(3600);
 const REVEAL_STAGE_FILE_PREFIX: &str = "ads-reveal-stage-";
 const REVEAL_SST_FILE_PREFIX: &str = "ads-reveal-sst-";
 
@@ -365,7 +366,7 @@ pub(crate) fn cleanup_orphaned_temp_files(
     report.removed_temp_files +=
         cleanup_mask_stage_dir(&paths.mask_stage_dir(), MASK_STAGE_ORPHAN_GRACE)?;
     report.removed_temp_files +=
-        cleanup_reveal_stage_files(&paths.data_dir().join("tmp"), MASK_STAGE_ORPHAN_GRACE)?;
+        cleanup_reveal_stage_files(&paths.data_dir().join("tmp"), REVEAL_STAGE_ORPHAN_GRACE)?;
 
     Ok(report)
 }
@@ -408,7 +409,11 @@ fn cleanup_reveal_stage_files(tmp_dir: &Path, grace: Duration) -> Result<usize, 
         }
         match fs::remove_file(&path) {
             Ok(()) => removed += 1,
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                ) => {}
             Err(err) => return Err(ConfigError::io(&path, err)),
         }
     }
@@ -901,9 +906,10 @@ mod tests {
             std::os::unix::fs::symlink(&target_file, &symlink_path).expect("create symlink");
         }
 
-        // Within grace window -> preserved
+        // Within grace window (1 hour) -> preserved
+        assert_eq!(REVEAL_STAGE_ORPHAN_GRACE, Duration::from_secs(3600));
         let kept =
-            cleanup_reveal_stage_files(&tmp_dir, Duration::from_secs(60)).expect("within grace");
+            cleanup_reveal_stage_files(&tmp_dir, REVEAL_STAGE_ORPHAN_GRACE).expect("within grace");
         assert_eq!(kept, 0);
         assert!(stage_file.is_file());
         assert!(sst_file.is_file());
