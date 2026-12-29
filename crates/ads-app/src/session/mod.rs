@@ -46,7 +46,6 @@ use events::{
     run_event_observer,
 };
 use sink::{CoordinatedSink, StoreCreateParams, build_sinks};
-pub(crate) use spec::labels_from_spec;
 pub use spec::prepare_scan_from_job;
 use spec::{
     StartScanSpecArgs, index_entry_from_meta, persist_start_scan_metadata,
@@ -54,6 +53,7 @@ use spec::{
     resolve_scan_source_with_spec, resolve_start_run_options, validate_optional_display_name,
     validate_retryable_spec_source,
 };
+pub(crate) use spec::{labels_from_spec, read_plan_for_profile};
 use types::DEFAULT_EVENT_TICK_INTERVAL;
 
 pub use types::{

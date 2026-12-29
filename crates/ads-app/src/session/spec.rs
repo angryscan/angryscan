@@ -1001,16 +1001,20 @@ pub(crate) fn labels_from_spec(spec: Option<&ScanSpec>) -> Vec<String> {
     }
 }
 
+pub(crate) fn read_plan_for_profile(profile: &ScanProfileConfig) -> ReadPlan {
+    let window_size = profile
+        .fast_scan_sample_bytes
+        .map_or(65_536, |total| (total / 8).max(4096));
+    profile.read_plan.to_read_plan(1, 8, window_size)
+}
+
 pub(super) fn resolve_start_run_options(
     options: &StartScanOptions,
     profile: &ScanProfileConfig,
 ) -> (ReadPlan, bool, Option<usize>, Option<Duration>) {
-    let read_plan = options.read_plan.unwrap_or_else(|| {
-        let window_size = profile
-            .fast_scan_sample_bytes
-            .map_or(65_536, |total| (total / 8).max(4096));
-        profile.read_plan.to_read_plan(1, 8, window_size)
-    });
+    let read_plan = options
+        .read_plan
+        .unwrap_or_else(|| read_plan_for_profile(profile));
     let include_raw_bool = options
         .include_raw_values
         .unwrap_or(profile.include_raw_values);

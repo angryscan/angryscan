@@ -1137,6 +1137,32 @@ impl Workspace {
         crate::ExportService::new(self)
     }
 
+    /// Returns a [`crate::SandboxService`] bound to this workspace.
+    #[must_use]
+    pub const fn sandbox(&self) -> crate::SandboxService<'_> {
+        crate::SandboxService::new(self)
+    }
+
+    /// Tests a single custom rule against UTF-8 `text` in an isolated synchronous sandbox
+    /// without mutating workspace state or persisting any files.
+    pub fn test_custom_rule_on_text(
+        &self,
+        rule: &crate::SandboxCustomRule,
+        text: &str,
+    ) -> Result<crate::SandboxRuleTestResult, AppError> {
+        self.sandbox().test_custom_rule_on_text(rule, text)
+    }
+
+    /// Tests an unsaved or existing [`ScanProfileConfig`] against a single local regular file
+    /// in an isolated synchronous sandbox without creating a `ScanStore`.
+    pub fn test_profile_on_file(
+        &self,
+        profile: &ScanProfileConfig,
+        file_path: &std::path::Path,
+    ) -> Result<crate::SandboxFileTestResult, AppError> {
+        self.sandbox().test_profile_on_file(profile, file_path)
+    }
+
     /// Returns a [`crate::ConnectionService`] bound to this workspace's [`WorkspaceStore`].
     #[must_use]
     pub const fn connections(&self) -> crate::ConnectionService<'_> {

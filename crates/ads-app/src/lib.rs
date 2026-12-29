@@ -12,6 +12,7 @@ pub mod fingerprint;
 pub mod mask;
 pub mod plugins;
 pub mod reveal;
+pub mod sandbox;
 pub mod sanitize;
 pub mod secrets;
 pub mod session;
@@ -51,6 +52,11 @@ pub use reveal::{
     DEFAULT_DISTINCT_REVEAL_MAX_FALLBACK, DEFAULT_REVEAL_BATCH_CAP, DistinctRevealSkipReason,
     DistinctValueRevealResult, MAX_DISTINCT_REVEAL_FALLBACK, MAX_REVEAL_BATCH_CAP,
     RevealContextOptions, RevealContextService,
+};
+pub use sandbox::{
+    SANDBOX_FILE_TIMEOUT, SANDBOX_MAX_FILE_BYTES, SANDBOX_MAX_MATCHES, SANDBOX_MAX_PATTERN_BYTES,
+    SANDBOX_MAX_TEXT_BYTES, SandboxCustomRule, SandboxFileFinding, SandboxFileTestOptions,
+    SandboxFileTestResult, SandboxRuleMatch, SandboxRuleTestResult, SandboxService,
 };
 pub use sanitize::sanitize_error_or_detail_text;
 pub use secrets::{
