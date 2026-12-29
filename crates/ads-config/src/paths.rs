@@ -272,6 +272,19 @@ impl WorkspacePaths {
         self.config_dir().join("config.toml")
     }
 
+    /// Path to `allowlist.toml` (stored in `config_dir()` next to `config.toml`).
+    #[must_use]
+    pub fn allowlist_file(&self) -> PathBuf {
+        self.config_dir()
+            .join(crate::allowlist::ALLOWLIST_FILE_NAME)
+    }
+
+    /// Path to `.allowlist.lock` cross-process lock file in `config_dir()`.
+    #[must_use]
+    pub fn allowlist_lock_file(&self) -> PathBuf {
+        self.config_dir().join(".allowlist.lock")
+    }
+
     /// Path to `keys/`.
     #[must_use]
     pub fn keys_dir(&self) -> PathBuf {

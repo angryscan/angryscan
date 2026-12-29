@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod allowlist;
 mod atomic;
 pub mod error;
 pub mod index;
@@ -18,6 +19,12 @@ pub mod workspace;
 pub use ads_pack::{MaskConfig, MaskStrategy};
 pub use ads_sink::ScanTrigger;
 
+pub use allowlist::{
+    ALLOWLIST_FILE_NAME, AllowlistConfig, AllowlistValueEntry, MAX_ALLOWLIST_DETECTOR_KEY_BYTES,
+    MAX_ALLOWLIST_FILE_BYTES, MAX_ALLOWLIST_NOTE_BYTES, MAX_ALLOWLIST_PATH_BYTES,
+    MAX_ALLOWLIST_PATHS, MAX_ALLOWLIST_VALUES, canonicalize_hex_32, decode_hex_32, encode_hex_32,
+    validate_allowlist_glob,
+};
 pub use error::ConfigError;
 pub use index::{
     CleanupReport, SCAN_INDEX_SCHEMA_VERSION, SCAN_META_SCHEMA_VERSION, ScanIndex, ScanIndexEntry,

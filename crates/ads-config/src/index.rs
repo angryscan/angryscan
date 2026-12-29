@@ -13,6 +13,7 @@ use ads_types::{ReadPlan, sanitize_uri};
 use fs4::fs_std::FileExt;
 use serde::{Deserialize, Serialize};
 
+use crate::allowlist::ALLOWLIST_TEMP_PREFIX;
 use crate::atomic::write_json_atomic;
 use crate::error::ConfigError;
 use crate::model::validate_optional_display_name;
@@ -258,8 +259,21 @@ pub(crate) fn cleanup_orphaned_temp_files(
 ) -> Result<CleanupReport, ConfigError> {
     let mut report = CleanupReport::default();
 
+    let config_dir = paths.config_dir().to_path_buf();
+    report.removed_temp_files += remove_matching_files_in_dir(&config_dir, |name| {
+        is_orphan_temp_filename(name) && !name.starts_with(ALLOWLIST_TEMP_PREFIX)
+    })?;
+
+    if dir_has_matching_file(&config_dir, |name| name.starts_with(ALLOWLIST_TEMP_PREFIX))?
+        && let Some(_exclusive) =
+            try_acquire_restricted_exclusive_lock(&paths.allowlist_lock_file())?
+    {
+        report.removed_temp_files += remove_matching_files_in_dir(&config_dir, |name| {
+            name.starts_with(ALLOWLIST_TEMP_PREFIX)
+        })?;
+    }
+
     for dir in [
-        paths.config_dir().to_path_buf(),
         paths.packs_dir(),
         paths.jobs_dir(),
         paths.connections_dir(),
@@ -499,11 +513,68 @@ fn is_orphan_temp_filename(name: &str) -> bool {
         && name != ".vault.lock"
         && name != ".registry.lock"
         && name != ".rules.lock"
+        && name != ".allowlist.lock"
         && name != "vault.enc"
         && (name.starts_with(".tmp")
             || Path::new(name)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp")))
+}
+
+fn dir_has_matching_file<F>(dir: &Path, predicate: F) -> Result<bool, ConfigError>
+where
+    F: Fn(&str) -> bool,
+{
+    if !is_real_dir(dir) {
+        return Ok(false);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(ConfigError::io(dir, err)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| ConfigError::io(dir, err))?;
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if entry.file_name().to_str().is_some_and(&predicate) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct UnlockedLockHandle(fs::File);
+
+impl Drop for UnlockedLockHandle {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn try_acquire_restricted_exclusive_lock(
+    lock_path: &Path,
+) -> Result<Option<UnlockedLockHandle>, ConfigError> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(lock_path)
+        .map_err(|err| ConfigError::io(lock_path, err))?;
+    #[cfg(windows)]
+    ads_reveal::set_restricted_file_dacl(lock_path)
+        .map_err(|err| ConfigError::io(lock_path, std::io::Error::other(err.to_string())))?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(true) => Ok(Some(UnlockedLockHandle(file))),
+        Ok(false) => Ok(None),
+        Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(ConfigError::io(lock_path, err)),
+    }
 }
 
 fn is_real_dir(path: &Path) -> bool {
