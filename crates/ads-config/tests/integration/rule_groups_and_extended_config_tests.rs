@@ -576,6 +576,7 @@ fn extended_job_connection_scan_spec_and_index_roundtrip_and_validation() {
             scope_override: Some(ConnectorScopeOverride {
                 selected_roots: vec![String::from("bucket-a")],
             }),
+            exclude_globs: Vec::new(),
         },
         profile_snapshot: ScanProfileConfig::default(),
         packs_snapshot: Vec::new(),

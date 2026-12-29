@@ -32,12 +32,13 @@ use ads_types::{IncludeRawValues, ReadPlan, Severity};
 use ads_validate::CustomValidator;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
+use crate::allowlist_index::CompiledAllowlist;
 use crate::error::AppError;
 use crate::fingerprint::{
     ActiveValidatorFingerprintMeta, collect_active_analyzer_fingerprint_meta,
     compute_profile_plan_fingerprint_with_plugins, detector_manifest_from_plan,
 };
-use crate::view::OpenedScan;
+use crate::view::{OpenedScan, workspace_store_allowlist_loader};
 use crate::workspace::Workspace;
 
 use events::{
@@ -56,8 +57,8 @@ use spec::{
 use types::DEFAULT_EVENT_TICK_INTERVAL;
 
 pub use types::{
-    IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSource,
-    ScanTraySummary, StallTimeoutOverride, StartScanOptions,
+    EMA_ALPHA, IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome,
+    ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions,
 };
 
 /// Active reactive scan session running [`ScanPipeline`] on a dedicated coordinator OS thread.
@@ -71,6 +72,7 @@ pub struct ScanSession {
     scan_ulid: Option<String>,
     scan_dir: Option<PathBuf>,
     store: Option<Arc<ads_store::ScanStore>>,
+    workspace_store: ads_config::WorkspaceStore,
     targets: Vec<String>,
     started_instant: Instant,
     finished_elapsed_ms: Arc<AtomicU64>,
@@ -147,6 +149,9 @@ impl ScanSession {
             scan_ulid.clone(),
             self.targets.clone(),
             Arc::clone(store),
+            Some(workspace_store_allowlist_loader(
+                self.workspace_store.clone(),
+            )),
         ))
     }
 
@@ -177,9 +182,9 @@ impl ScanSession {
     ///   already return `true` while `tray_summary().state` is still `Running` or `Resumed`.
     #[must_use]
     pub fn tray_summary(&self) -> ScanTraySummary {
-        let state = {
+        let (state, bytes_per_sec, files_per_sec, eta_secs) = {
             let guard = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-            match &guard.terminal_event {
+            let state = match &guard.terminal_event {
                 Some(ScanEvent::Completed { .. }) => ScanLifecycleState::Completed,
                 Some(ScanEvent::Paused { epoch, .. }) => {
                     ScanLifecycleState::Paused { epoch: *epoch }
@@ -190,7 +195,13 @@ impl ScanSession {
                     epoch: self.epoch(),
                 },
                 _ => ScanLifecycleState::Running,
-            }
+            };
+            (
+                state,
+                guard.last_bytes_per_sec,
+                guard.last_files_per_sec,
+                guard.last_eta_secs,
+            )
         };
         let snapshot = self.telemetry.snapshot();
         let (affected_objects, total_findings) = self.store.as_ref().map_or((0, 0), |store| {
@@ -198,13 +209,16 @@ impl ScanSession {
             (summary.affected_objects, summary.total_occurrences)
         });
         let elapsed_ms = self.elapsed_ms();
-        ScanTraySummary::from_snapshot(
+        ScanTraySummary::from_snapshot_with_throughput(
             self.scan_ulid.clone(),
             state,
             &snapshot,
             affected_objects,
             total_findings,
             elapsed_ms,
+            bytes_per_sec,
+            files_per_sec,
+            eta_secs,
         )
     }
 
@@ -589,7 +603,13 @@ pub fn start_scan(
                 active_validator_fp,
             )?
         };
-        let resolved_source = resolve_scan_source_with_spec(workspace, source, has_store)?;
+        let allowlist_ignored_paths = if options.ignore_allowlist {
+            Vec::new()
+        } else {
+            workspace.store().load_allowlist()?.ignored_paths
+        };
+        let resolved_source =
+            resolve_scan_source_with_spec(workspace, source, has_store, &allowlist_ignored_paths)?;
         (
             plan_state,
             resolved_source,
@@ -609,6 +629,7 @@ pub fn start_scan(
         options.export_format.take(),
         options.export_out.take(),
         options.export_include_value_hmac,
+        options.ignore_allowlist,
     )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.materialized_profile;
@@ -796,6 +817,7 @@ pub fn resume_scan(
         options.export_format.take(),
         options.export_out.take(),
         options.export_include_value_hmac,
+        false,
     )?;
     let plan = Arc::clone(&plan_state.plan);
     let profile = &plan_state.materialized_profile;
@@ -937,6 +959,8 @@ struct AutoExportSpec {
     format: String,
     out_path: PathBuf,
     include_value_hmac: bool,
+    ignore_allowlist: bool,
+    workspace_store: ads_config::WorkspaceStore,
     exporter_registry: Arc<ExporterRegistry>,
     localizer: ads_config::Localizer,
     shared_packs: Arc<Vec<Arc<ads_pack::Pack>>>,
@@ -959,10 +983,12 @@ struct SpawnSessionArgs {
     auto_export: Option<AutoExportSpec>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
     let scan_ulid = args.store.as_ref().map(|s| s.meta().scan_ulid);
     let scan_dir = args.store.as_ref().map(|s| s.scan_dir().to_path_buf());
     let session_store = args.store.clone();
+    let session_workspace_store = args.workspace_store.clone();
     let session_targets = args
         .target_labels
         .iter()
@@ -982,6 +1008,9 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
         senders: Vec::new(),
         started_instant,
         finished_elapsed_ms: Arc::clone(&finished_elapsed_ms),
+        last_bytes_per_sec: 0.0,
+        last_files_per_sec: 0.0,
+        last_eta_secs: None,
     }));
 
     let (done_tx, done_rx) = bounded::<ScanEvent>(1);
@@ -1043,6 +1072,7 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
         scan_ulid,
         scan_dir,
         store: session_store,
+        workspace_store: session_workspace_store,
         targets: session_targets,
         started_instant,
         finished_elapsed_ms,
@@ -1271,6 +1301,7 @@ fn build_auto_export_spec(
     export_format: Option<String>,
     export_out: Option<PathBuf>,
     include_value_hmac: bool,
+    ignore_allowlist: bool,
 ) -> Result<Option<AutoExportSpec>, AppError> {
     let (format, out_path) = match (export_format, export_out) {
         (None, None) => return Ok(None),
@@ -1308,6 +1339,8 @@ fn build_auto_export_spec(
         format,
         out_path,
         include_value_hmac,
+        ignore_allowlist,
+        workspace_store: workspace.store().clone(),
         exporter_registry: Arc::clone(registry),
         localizer: workspace.localizer().clone(),
         shared_packs: Arc::clone(shared_packs),
@@ -1324,6 +1357,26 @@ fn run_auto_export(
         ExportFormatSelector::Builtin(builtin) => *builtin,
         ExportFormatSelector::Plugin(_) => ExportFormat::Jsonl,
     };
+    let compiled_allowlist = if spec.ignore_allowlist {
+        None
+    } else {
+        let cfg = spec.workspace_store.load_allowlist()?;
+        if cfg.ignored_values.is_empty() {
+            None
+        } else {
+            let compiled = CompiledAllowlist::for_key_id(&cfg, &store.meta().key_id);
+            (!compiled.is_empty()).then_some(compiled)
+        }
+    };
+    let suppress_pred = |hmac: &ads_types::Hmac256, det_key: Option<&str>| {
+        compiled_allowlist
+            .as_ref()
+            .is_some_and(|compiled| compiled.matches(hmac, det_key))
+    };
+    let suppressed_value_predicate: Option<&ads_export::post_scan::SuppressedValuePredicate<'_>> =
+        compiled_allowlist
+            .as_ref()
+            .map(|_| &suppress_pred as &ads_export::post_scan::SuppressedValuePredicate<'_>);
     let post_opts = PostScanExportOptions {
         format: post_format,
         group_by: ExportGroupBy::Occurrence,
@@ -1337,6 +1390,7 @@ fn run_auto_export(
         xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
         tool_version: String::from(env!("CARGO_PKG_VERSION")),
         cancel: Some(Arc::clone(cancel_flag)),
+        suppressed_value_predicate,
     };
     let readonly = ads_store::ScanStore::open_readonly(store.scan_dir())?;
     spec.exporter_registry

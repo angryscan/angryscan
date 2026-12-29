@@ -583,7 +583,7 @@ fn scan_session_events_pause_resume_and_discovery_checkpoint() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ScanEvent::ProgressTick(_))),
+            .any(|e| matches!(e, ScanEvent::ProgressTick { .. })),
         "expected ProgressTick events, got {events:?}"
     );
     assert!(
@@ -2287,6 +2287,7 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
             connection_id: String::from("prod"),
             config_redacted: serde_json::json!({"bucket": "test"}),
             scope_override: None,
+            exclude_globs: Vec::new(),
         },
     );
     assert!(matches!(

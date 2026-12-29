@@ -996,6 +996,7 @@ fn connector_scan_spec_round_trips_with_redacted_secrets_and_sanitized_dsns() {
             connection_id: conn.id.clone(),
             config_redacted,
             scope_override: None,
+            exclude_globs: Vec::new(),
         },
         profile_snapshot: ScanProfileConfig::default(),
         packs_snapshot: Vec::new(),

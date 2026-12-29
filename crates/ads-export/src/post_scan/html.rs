@@ -16,8 +16,9 @@ use crate::format_util::{
 };
 
 use super::{
-    ManifestMetaTable, PostScanExportOptions, completed_distinct_count, for_each_affected_finding,
-    for_each_affected_object, resolve_finding_raw_value,
+    ManifestMetaTable, PostScanExportOptions, VisibleExportCounts, completed_distinct_count,
+    compute_visible_export_counts, for_each_affected_finding, for_each_affected_object,
+    resolve_finding_raw_value,
 };
 
 const MAX_SVG_DETECTORS: usize = 10;
@@ -138,13 +139,14 @@ pub(crate) fn write_post_scan_html<W: Write>(
     let l = &options.localizer;
     let ru = is_ru_locale(l);
     let table = ManifestMetaTable::build(meta, options);
+    let visible = compute_visible_export_counts(store, meta, &table, options)?;
     let (sev_counts, det_counts) = collect_chart_counts(store, &table, options)?;
     let mut out = BufWriter::new(writer);
 
-    write_html_header_and_kpis(&mut out, store, meta, l, ru)?;
+    write_html_header_and_kpis(&mut out, store, meta, l, ru, visible.as_ref())?;
     write_html_charts(&mut out, l, ru, sev_counts, det_counts)?;
     write_html_plugin_faults(&mut out, store, l, ru)?;
-    write_html_affected_objects_table(&mut out, store, l)?;
+    write_html_affected_objects_table(&mut out, store, l, visible.as_ref())?;
     write_html_findings_table(&mut out, store, meta, &table, options)?;
 
     out.write_all(b"</div></body></html>")?;
@@ -160,6 +162,18 @@ fn collect_chart_counts(
     let mut sev_counts = [0u64; 4];
     let mut det_counts: BTreeMap<String, u64> = BTreeMap::new();
     for_each_affected_finding(store, |_row, _obj_sum, finding| {
+        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
+        let detector_key = if finding.detector_key.is_empty() {
+            resolved.key
+        } else {
+            finding.detector_key.as_str()
+        };
+        if options.is_value_suppressed(
+            &finding.value_hmac,
+            (!detector_key.is_empty()).then_some(detector_key),
+        ) {
+            return Ok(());
+        }
         let slot = match finding.severity {
             Severity::Critical => 0,
             Severity::High => 1,
@@ -167,7 +181,6 @@ fn collect_chart_counts(
             Severity::Low => 3,
         };
         sev_counts[slot] = sev_counts[slot].saturating_add(1);
-        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
         *det_counts.entry(resolved.name).or_insert(0) += 1;
         Ok(())
     })?;
@@ -180,6 +193,7 @@ fn write_html_header_and_kpis<W: Write>(
     meta: &ScanMeta,
     l: &Localizer,
     ru: bool,
+    visible: Option<&VisibleExportCounts>,
 ) -> Result<(), ExportError> {
     let discovery = store.discovery_stats();
     let title = l.t("report-title");
@@ -249,7 +263,7 @@ code{{background:#f1f5f9;padding:1px 4px;border-radius:3px;font-size:.82rem;}}\
         )?;
     }
     out.write_all(b"</div>")?;
-    write_html_kpis(out, store, meta, l)
+    write_html_kpis(out, store, meta, l, visible)
 }
 
 fn write_html_kpis<W: Write>(
@@ -257,9 +271,20 @@ fn write_html_kpis<W: Write>(
     store: &ScanStore,
     meta: &ScanMeta,
     l: &Localizer,
+    visible: Option<&VisibleExportCounts>,
 ) -> Result<(), ExportError> {
     let summary = store.scan_summary();
-    let distinct_count = completed_distinct_count(store, meta);
+    let affected_objects = visible.map_or(summary.affected_objects, |v| v.affected_objects);
+    let clean_objects = visible.map_or(summary.clean_objects, |v| {
+        summary
+            .clean_objects
+            .saturating_add(summary.affected_objects.saturating_sub(v.affected_objects))
+    });
+    let total_findings = visible.map_or(summary.total_occurrences, |v| v.total_findings);
+    let distinct_count = match visible {
+        Some(v) => v.distinct_values,
+        None => completed_distinct_count(store, meta),
+    };
     let distinct_display = distinct_count.map_or_else(|| String::from("-"), |v| v.to_string());
     let kpis = [
         (
@@ -268,12 +293,9 @@ fn write_html_kpis<W: Write>(
         ),
         (
             l.t("report-kpi-affected-objects"),
-            summary.affected_objects.to_string(),
+            affected_objects.to_string(),
         ),
-        (
-            l.t("report-kpi-clean-objects"),
-            summary.clean_objects.to_string(),
-        ),
+        (l.t("report-kpi-clean-objects"), clean_objects.to_string()),
         (
             l.t("report-kpi-skipped-objects"),
             summary.skipped_objects.to_string(),
@@ -282,10 +304,7 @@ fn write_html_kpis<W: Write>(
             l.t("report-kpi-errored-objects"),
             summary.errored_objects.to_string(),
         ),
-        (
-            l.t("report-kpi-total-findings"),
-            summary.total_occurrences.to_string(),
-        ),
+        (l.t("report-kpi-total-findings"), total_findings.to_string()),
         (l.t("report-kpi-distinct-values"), distinct_display),
     ];
     out.write_all(b"<section class=\"kpis\">")?;
@@ -417,6 +436,7 @@ fn write_html_affected_objects_table<W: Write>(
     out: &mut W,
     store: &ScanStore,
     l: &Localizer,
+    visible: Option<&VisibleExportCounts>,
 ) -> Result<(), ExportError> {
     write!(
         out,
@@ -431,9 +451,16 @@ fn write_html_affected_objects_table<W: Write>(
         escape_html(&l.t("report-col-status")),
     )?;
     for_each_affected_object(store, |row, obj_sum| {
-        let sev = row
-            .max_severity
-            .map_or_else(String::new, |s| localized_severity(l, s));
+        let (finding_count, max_severity) = match visible {
+            Some(v) => {
+                let Some(stats) = v.per_object.get(&row.object_id) else {
+                    return Ok(());
+                };
+                (stats.finding_count, stats.max_severity)
+            }
+            None => (row.finding_count, row.max_severity),
+        };
+        let sev = max_severity.map_or_else(String::new, |s| localized_severity(l, s));
         let enc = obj_sum.and_then(|s| s.encoding.as_deref()).unwrap_or("");
         write!(
             out,
@@ -443,7 +470,7 @@ fn write_html_affected_objects_table<W: Write>(
             escape_html(row.format.as_deref().unwrap_or("")),
             escape_html(enc),
             escape_html(&sev),
-            row.finding_count,
+            finding_count,
             escape_html(&localized_object_status(l, row.status)),
         )?;
         Ok(())
@@ -492,6 +519,17 @@ fn write_html_findings_table<W: Write>(
 
     for_each_affected_finding(store, |_row, obj_sum, finding| {
         let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
+        let detector_key = if finding.detector_key.is_empty() {
+            resolved.key
+        } else {
+            finding.detector_key.as_str()
+        };
+        if options.is_value_suppressed(
+            &finding.value_hmac,
+            (!detector_key.is_empty()).then_some(detector_key),
+        ) {
+            return Ok(());
+        }
         let sev = localized_severity(l, finding.severity);
         let locator_str = format_locator(&finding.locator);
         let context = finding.sanitized_context.as_deref().unwrap_or("");
@@ -508,11 +546,6 @@ fn write_html_findings_table<W: Write>(
             escape_html(context),
         )?;
         if options.include_raw_values {
-            let detector_key = if finding.detector_key.is_empty() {
-                resolved.key
-            } else {
-                finding.detector_key.as_str()
-            };
             let encoding = obj_sum.and_then(|s| s.encoding.as_deref());
             let (raw_val, reveal_status) =
                 resolve_finding_raw_value(meta, encoding, detector_key, finding, options);

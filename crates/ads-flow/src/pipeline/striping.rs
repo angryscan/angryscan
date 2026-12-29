@@ -523,11 +523,21 @@ impl StripedObjectState {
             .min(total_stripes.saturating_sub(1));
         let stripes_remaining = total_stripes.saturating_sub(start_stripe);
         let start_watermark = resume_checkpoint.map_or(bom_len, |cp| cp.watermark_byte);
-        let active_handle =
-            telemetry.start_active_object_handle(object_id, &object.uri, object.total_bytes, 0);
-        if start_watermark > 0 {
-            active_handle.add_scanned_bytes(start_watermark);
-        }
+        let prior_epoch_bytes = resume_checkpoint.map_or(0, |cp| {
+            if object.total_bytes > 0 {
+                cp.watermark_byte.min(object.total_bytes)
+            } else {
+                cp.watermark_byte
+            }
+        });
+        let active_handle = telemetry.start_resumed_active_object_handle(
+            object_id,
+            &object.uri,
+            object.total_bytes,
+            0,
+            start_watermark,
+            prior_epoch_bytes,
+        );
         if let Some(cp) = resume_checkpoint
             && cp.findings_count > 0
         {

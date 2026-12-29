@@ -499,6 +499,7 @@ fn run_connector_scan(
             connection_id: connection_id.to_owned(),
             config_redacted: json!({}),
             scope_override: None,
+            exclude_globs: Vec::new(),
         },
         profile_snapshot: ws.active_profile(),
         packs_snapshot: Vec::new(),
@@ -935,6 +936,7 @@ fn mask_service_zero_download_preflight_for_pdf_and_stage_limit() {
                     connection_id: String::from("s3-conn"),
                     config_redacted: json!({}),
                     scope_override: None,
+                    exclude_globs: Vec::new(),
                 },
                 profile_snapshot: ws.active_profile(),
                 packs_snapshot: Vec::new(),
@@ -1862,6 +1864,7 @@ fn mask_service_enforces_streaming_download_cap_when_size_is_underreported() {
                     connection_id: String::from("s3-conn"),
                     config_redacted: json!({}),
                     scope_override: None,
+                    exclude_globs: Vec::new(),
                 },
                 profile_snapshot: ws.active_profile(),
                 packs_snapshot: Vec::new(),
@@ -2270,6 +2273,7 @@ fn scan_source_connector_full_cycle_sanitizes_spec_pauses_and_resumes_with_plugi
                 "auth": { "secret_key": "[REDACTED]" }
             }),
             scope_override: None,
+            exclude_globs: Vec::new(),
         }
     );
 

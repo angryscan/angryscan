@@ -74,6 +74,9 @@ pub enum ScanSpecSource {
         /// Optional narrowing scope override for connector roots.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope_override: Option<ConnectorScopeOverride>,
+        /// Glob patterns excluding objects during connector discovery (e.g. merged `allowlist.ignored_paths`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude_globs: Vec<String>,
     },
 }
 
@@ -160,6 +163,7 @@ impl ScanSpec {
                 connection_id,
                 config_redacted,
                 scope_override,
+                exclude_globs,
             } => {
                 if let Cow::Owned(sanitized_config) = sanitize_json_value_uris(config_redacted) {
                     let mut sanitized = self.clone();
@@ -168,6 +172,7 @@ impl ScanSpec {
                         connection_id: connection_id.clone(),
                         config_redacted: sanitized_config,
                         scope_override: scope_override.clone(),
+                        exclude_globs: exclude_globs.clone(),
                     };
                     return write_json_atomic(path, &sanitized);
                 }
@@ -272,6 +277,7 @@ mod tests {
                 connection_id: String::from("pg-prod"),
                 config_redacted,
                 scope_override: None,
+                exclude_globs: Vec::new(),
             },
             profile_snapshot: ScanProfileConfig::default(),
             packs_snapshot: Vec::new(),
@@ -322,6 +328,7 @@ mod tests {
                 connection_id: String::from("pg-prod"),
                 config_redacted: original_config,
                 scope_override: None,
+                exclude_globs: Vec::new(),
             }
         );
 
@@ -362,6 +369,7 @@ mod tests {
                     "safe": "plain-value"
                 }),
                 scope_override: None,
+                exclude_globs: Vec::new(),
             }
         );
     }
@@ -388,6 +396,7 @@ mod tests {
                 connection_id: String::from("pg-prod"),
                 config_redacted: clean_config,
                 scope_override: None,
+                exclude_globs: Vec::new(),
             }
         );
     }

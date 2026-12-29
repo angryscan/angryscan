@@ -285,6 +285,18 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
 
         let mut targets_by_uri: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
         for finding in findings {
+            let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
+            let detector_key = if finding.detector_key.is_empty() {
+                resolved.key
+            } else {
+                finding.detector_key.as_str()
+            };
+            if options.is_value_suppressed(
+                &finding.value_hmac,
+                (!detector_key.is_empty()).then_some(detector_key),
+            ) {
+                continue;
+            }
             if let Some((start, _)) = extract_flat_file_range(&finding.locator) {
                 targets_by_uri
                     .entry(&finding.locator.source_uri)
@@ -306,15 +318,21 @@ pub(crate) fn write_post_scan_sarif<W: Write>(
         }
 
         for finding in findings {
-            if has_results {
-                out.write_all(b",")?;
-            }
             let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
             let detector_key = if finding.detector_key.is_empty() {
                 resolved.key
             } else {
                 finding.detector_key.as_str()
             };
+            if options.is_value_suppressed(
+                &finding.value_hmac,
+                (!detector_key.is_empty()).then_some(detector_key),
+            ) {
+                continue;
+            }
+            if has_results {
+                out.write_all(b",")?;
+            }
             let (raw_val, reveal_status) =
                 resolve_finding_raw_value(meta, encoding, detector_key, finding, options);
             let value_hmac_hex = options

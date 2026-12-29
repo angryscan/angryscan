@@ -151,7 +151,7 @@ where
     for event in events {
         match event {
             ScanEvent::Started { .. } => {}
-            ScanEvent::ProgressTick(snapshot) => {
+            ScanEvent::ProgressTick { snapshot, .. } => {
                 last_snapshot = snapshot;
                 renderer.render(&last_snapshot, last_findings);
             }

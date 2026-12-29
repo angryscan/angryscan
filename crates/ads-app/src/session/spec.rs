@@ -517,6 +517,7 @@ pub(super) fn resolve_retry_errored_source(
             plugin_id,
             connection_id,
             scope_override,
+            exclude_globs,
             ..
         } => {
             let connections = workspace.connections();
@@ -546,6 +547,7 @@ pub(super) fn resolve_retry_errored_source(
                 connection_id: opened.connection_id,
                 config_redacted: opened.config_redacted,
                 scope_override: scope_override.clone(),
+                exclude_globs: exclude_globs.clone(),
             };
             let boxed: Box<dyn DataSource + Send> = Box::new(TargetedConnectorDataSource {
                 adapter: opened.adapter,
@@ -653,15 +655,24 @@ pub(super) struct ResolvedScanSource {
     pub(super) spec_source: ScanSpecSource,
 }
 
-fn apply_selected_roots_to_adapter(
+fn merge_unique_globs(target: &mut Vec<String>, extra: &[String]) {
+    for glob in extra {
+        if !target.iter().any(|existing| existing == glob) {
+            target.push(glob.clone());
+        }
+    }
+}
+
+fn apply_discover_context_to_adapter(
     adapter: Arc<PluginConnectorAdapter>,
     plugin_id: &str,
     selected_roots: Vec<String>,
+    exclude_globs: Vec<String>,
 ) -> Result<Arc<PluginConnectorAdapter>, AppError> {
-    if selected_roots.is_empty() {
+    if selected_roots.is_empty() && exclude_globs.is_empty() {
         return Ok(adapter);
     }
-    if !adapter.capabilities().supports_multi_root() {
+    if !selected_roots.is_empty() && !adapter.capabilities().supports_multi_root() {
         return Err(AppError::InvalidInput(format!(
             "connector plugin '{plugin_id}' does not support multi-root scope_override (CAP_MULTI_ROOT)"
         )));
@@ -670,19 +681,22 @@ fn apply_selected_roots_to_adapter(
         Ok(inner) => Ok(Arc::new(inner.with_discover_context(
             ConnectorDiscoverContext {
                 selected_roots,
+                exclude_globs,
                 ..ConnectorDiscoverContext::default()
             },
         ))),
         Err(_) => Err(AppError::InvalidInput(String::from(
-            "cannot apply scope_override to a shared connector adapter instance",
+            "cannot apply discover context to a shared connector adapter instance",
         ))),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn resolve_scan_source_with_spec(
     workspace: &Workspace,
-    source: ScanSource,
+    mut source: ScanSource,
     has_store: bool,
+    allowlist_ignored_paths: &[String],
 ) -> Result<ResolvedScanSource, AppError> {
     if let ScanSource::Connector {
         connection_id,
@@ -720,10 +734,13 @@ pub(super) fn resolve_scan_source_with_spec(
             conn,
             &secret_resolver,
         )?;
-        let adapter = apply_selected_roots_to_adapter(
+        let mut exclude_globs = Vec::new();
+        merge_unique_globs(&mut exclude_globs, allowlist_ignored_paths);
+        let adapter = apply_discover_context_to_adapter(
             opened.adapter,
             &opened.plugin_id,
             normalized_roots.clone(),
+            exclude_globs.clone(),
         )?;
         let persisted_override = if normalized_roots.is_empty() {
             None
@@ -738,6 +755,7 @@ pub(super) fn resolve_scan_source_with_spec(
             connection_id: opened.connection_id,
             config_redacted: opened.config_redacted,
             scope_override: persisted_override,
+            exclude_globs,
         };
         let boxed: Box<dyn DataSource + Send> = Box::new(SharedConnectorDataSource(adapter));
         return Ok(ResolvedScanSource {
@@ -745,6 +763,12 @@ pub(super) fn resolve_scan_source_with_spec(
             target_labels: vec![label],
             spec_source,
         });
+    }
+
+    if let ScanSource::Fs(ref mut fs_cfg) = source
+        && !allowlist_ignored_paths.is_empty()
+    {
+        merge_unique_globs(&mut fs_cfg.exclude_globs, allowlist_ignored_paths);
     }
 
     let spec_source = spec_source_from_scan_source(&source);
@@ -878,6 +902,7 @@ fn resolve_resume_source_from_spec(
             plugin_id,
             connection_id,
             scope_override,
+            exclude_globs,
             ..
         } => {
             let connections = workspace.connections();
@@ -900,8 +925,12 @@ fn resolve_resume_source_from_spec(
                 conn,
                 &secret_resolver,
             )?;
-            let adapter =
-                apply_selected_roots_to_adapter(opened.adapter, plugin_id, normalized_roots)?;
+            let adapter = apply_discover_context_to_adapter(
+                opened.adapter,
+                plugin_id,
+                normalized_roots,
+                exclude_globs.clone(),
+            )?;
             let labels = if fallback_labels.is_empty() {
                 vec![format!("{plugin_id}://{connection_id}")]
             } else {

@@ -195,6 +195,7 @@ fn make_connector_scan_spec(ws: &Workspace, plugin_id: &str, connection_id: &str
             connection_id: connection_id.to_owned(),
             config_redacted: json!({}),
             scope_override: None,
+            exclude_globs: Vec::new(),
         },
         profile_snapshot: ws.active_profile(),
         packs_snapshot: Vec::new(),

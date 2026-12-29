@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod allowlist_index;
 pub mod connections;
 mod connector_scope;
 pub mod error;
@@ -57,9 +58,9 @@ pub use secrets::{
     WorkspaceKeyHandle, open_workspace_key,
 };
 pub use session::{
-    IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions, prepare_scan_from_job,
-    resume_scan, start_scan,
+    EMA_ALPHA, IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome,
+    ScanSession, ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions,
+    prepare_scan_from_job, resume_scan, start_scan,
 };
 pub use uri::parse_file_uri_to_path;
 pub use view::{
@@ -75,14 +76,14 @@ pub use workspace::{
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
-    ConfigError, ConnectionConfig, ConnectorScopeOverride, CustomRuleGroupConfig,
-    ExtractorTierSetting, IsolationOverride, JobConfig, Localizer, MAX_RULE_GROUPS,
-    MAX_RULES_PER_GROUP, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning,
-    PluginRegistryConfig, PluginStateConfig, PluginTrustConfig, SCAN_SPEC_FILE_NAME,
-    SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanLoadProfile, ScanPackSnapshot, ScanProfileConfig,
-    ScanSpec, ScanSpecSource, SecretRef, TrustConfig, UserDictionaryConfig, UserRegexConfig,
-    UserSignatureConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
-    validate_connection_config,
+    AllowlistConfig, AllowlistValueEntry, ConfigError, ConnectionConfig, ConnectorScopeOverride,
+    CustomRuleGroupConfig, ExtractorTierSetting, IsolationOverride, JobConfig, Localizer,
+    MAX_RULE_GROUPS, MAX_RULES_PER_GROUP, PackDiscoveryOptions, PackDiscoveryOrigin,
+    PackLoadWarning, PluginRegistryConfig, PluginStateConfig, PluginTrustConfig,
+    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanLoadProfile,
+    ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
+    UserDictionaryConfig, UserRegexConfig, UserSignatureConfig, WorkspaceConfig, WorkspaceMode,
+    WorkspacePaths, WorkspaceStore, validate_connection_config,
 };
 pub use ads_detect::{
     AnalyzerBackend, AnalyzerFingerprintMeta, AnalyzerOutput, BackendDiagnostics,

@@ -1221,6 +1221,7 @@ fn scan_spec_round_trip_all_source_variants_and_persistence() {
                 "secret_key": "[REDACTED]"
             }),
             scope_override: None,
+            exclude_globs: Vec::new(),
         },
     ];
 

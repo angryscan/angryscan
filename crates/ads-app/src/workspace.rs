@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ads_config::{
-    ConfigError, DEFAULT_PORTABLE_DIR, DEFAULT_SCAN_PROFILE_ID, LoadedPacks, Localizer,
-    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
+    AllowlistConfig, ConfigError, DEFAULT_PORTABLE_DIR, DEFAULT_SCAN_PROFILE_ID, LoadedPacks,
+    Localizer, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{
@@ -773,6 +773,12 @@ impl Workspace {
     #[must_use]
     pub const fn store(&self) -> &WorkspaceStore {
         &self.store
+    }
+
+    /// Loads the workspace-level zero-PII [`AllowlistConfig`] (`allowlist.toml`), returning an
+    /// empty allowlist when the file does not exist.
+    pub fn allowlist(&self) -> Result<AllowlistConfig, AppError> {
+        Ok(self.store.load_allowlist()?)
     }
 
     /// Returns the resolved [`WorkspacePaths`].

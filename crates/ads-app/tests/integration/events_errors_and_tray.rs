@@ -254,7 +254,12 @@ fn scan_event_all_7_variants_and_real_scan_overview_json_round_trip() {
             "started",
         ),
         (
-            ScanEvent::ProgressTick(ScanProgressSnapshot::default()),
+            ScanEvent::ProgressTick {
+                snapshot: ScanProgressSnapshot::default(),
+                bytes_per_sec: 0.0,
+                files_per_sec: 0.0,
+                eta_secs: None,
+            },
             "progress_tick",
         ),
         (

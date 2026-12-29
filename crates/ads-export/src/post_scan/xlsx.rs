@@ -17,9 +17,9 @@ use crate::format_util::{
 };
 
 use super::{
-    ManifestMetaTable, PostScanExportOptions, XLSX_MAX_ROWS_PER_SHEET, completed_distinct_count,
-    for_each_affected_finding, for_each_affected_object, resolve_distinct_raw_value,
-    resolve_finding_raw_value,
+    ManifestMetaTable, PostScanExportOptions, VisibleExportCounts, XLSX_MAX_ROWS_PER_SHEET,
+    completed_distinct_count, compute_visible_export_counts, for_each_affected_finding,
+    for_each_affected_object, resolve_distinct_raw_value, resolve_finding_raw_value,
 };
 
 const EXCEL_MAX_SHEET_NAME_CHARS: usize = 31;
@@ -103,12 +103,23 @@ fn write_summary_sheet(
     store: &ScanStore,
     meta: &ScanMeta,
     l: &Localizer,
+    visible: Option<&VisibleExportCounts>,
 ) -> Result<(), ExportError> {
     let ru = is_ru_locale(l);
     let summary = store.scan_summary();
     let discovery = store.discovery_stats();
     let faults = store.plugin_faults();
-    let distinct_count = completed_distinct_count(store, meta);
+    let affected_objects = visible.map_or(summary.affected_objects, |v| v.affected_objects);
+    let clean_objects = visible.map_or(summary.clean_objects, |v| {
+        summary
+            .clean_objects
+            .saturating_add(summary.affected_objects.saturating_sub(v.affected_objects))
+    });
+    let total_findings = visible.map_or(summary.total_occurrences, |v| v.total_findings);
+    let distinct_count = match visible {
+        Some(v) => v.distinct_values,
+        None => completed_distinct_count(store, meta),
+    };
 
     let sheet = workbook.add_worksheet_with_constant_memory();
     sheet.set_name(sanitize_sheet_name(&l.t("report-sheet-summary")))?;
@@ -147,12 +158,9 @@ fn write_summary_sheet(
         ),
         (
             l.t("report-kpi-affected-objects"),
-            summary.affected_objects.to_string(),
+            affected_objects.to_string(),
         ),
-        (
-            l.t("report-kpi-clean-objects"),
-            summary.clean_objects.to_string(),
-        ),
+        (l.t("report-kpi-clean-objects"), clean_objects.to_string()),
         (
             l.t("report-kpi-skipped-objects"),
             summary.skipped_objects.to_string(),
@@ -161,10 +169,7 @@ fn write_summary_sheet(
             l.t("report-kpi-errored-objects"),
             summary.errored_objects.to_string(),
         ),
-        (
-            l.t("report-kpi-total-findings"),
-            summary.total_occurrences.to_string(),
-        ),
+        (l.t("report-kpi-total-findings"), total_findings.to_string()),
         (
             l.t("report-kpi-distinct-values"),
             distinct_count.map_or_else(|| l.t("report-distinct-paused-note"), |v| v.to_string()),
@@ -284,6 +289,7 @@ fn write_affected_objects_sheet(
     workbook: &mut Workbook,
     store: &ScanStore,
     l: &Localizer,
+    visible: Option<&VisibleExportCounts>,
 ) -> Result<(), ExportError> {
     let headers = vec![
         l.t("report-col-object-id"),
@@ -303,14 +309,29 @@ fn write_affected_objects_sheet(
     )?;
 
     for_each_affected_object(store, |obj_row, obj_sum| {
+        let (finding_count, distinct_count, max_severity) = match visible {
+            Some(v) => {
+                let Some(stats) = v.per_object.get(&obj_row.object_id) else {
+                    return Ok(());
+                };
+                (
+                    stats.finding_count,
+                    stats.distinct_count,
+                    stats.max_severity,
+                )
+            }
+            None => (
+                obj_row.finding_count,
+                obj_sum.map_or(0, |s| s.distinct_value_count),
+                obj_row.max_severity,
+            ),
+        };
         let id_str = obj_row.object_id.to_string();
         let format_str = obj_row.format.as_deref().unwrap_or("");
         let enc_str = obj_sum.and_then(|s| s.encoding.as_deref()).unwrap_or("");
-        let sev_str = obj_row
-            .max_severity
-            .map_or_else(String::new, |s| localized_severity(l, s));
-        let occ_str = obj_row.finding_count.to_string();
-        let distinct_str = obj_sum.map_or(0, |s| s.distinct_value_count).to_string();
+        let sev_str = max_severity.map_or_else(String::new, |s| localized_severity(l, s));
+        let occ_str = finding_count.to_string();
+        let distinct_str = distinct_count.to_string();
         let status_str = localized_object_status(l, obj_row.status);
 
         paged.write_row(&[
@@ -374,6 +395,12 @@ fn write_distinct_values_sheet(
         } else {
             distinct.detector_key.as_str()
         };
+        if options.is_value_suppressed(
+            &distinct.value_hmac,
+            (!detector_key.is_empty()).then_some(detector_key),
+        ) {
+            continue;
+        }
         let sev_str = localized_severity(l, distinct.severity);
         let total_str = distinct.total_count.to_string();
         let affected_str = distinct.affected_object_count.to_string();
@@ -449,6 +476,12 @@ fn write_findings_sheets(
         } else {
             finding.detector_key.as_str()
         };
+        if options.is_value_suppressed(
+            &finding.value_hmac,
+            (!detector_key.is_empty()).then_some(detector_key),
+        ) {
+            return Ok(());
+        }
         let obj_id = finding.object_id.to_string();
         let format_str = obj_row.format.as_deref().unwrap_or("");
         let jurisdiction = resolved.jurisdiction.unwrap_or("");
@@ -494,10 +527,17 @@ pub(crate) fn write_post_scan_xlsx<W: Write + Send>(
     options: &PostScanExportOptions<'_>,
 ) -> Result<(), ExportError> {
     let table = ManifestMetaTable::build(meta, options);
+    let visible = compute_visible_export_counts(store, meta, &table, options)?;
     let mut workbook = Workbook::new();
 
-    write_summary_sheet(&mut workbook, store, meta, &options.localizer)?;
-    write_affected_objects_sheet(&mut workbook, store, &options.localizer)?;
+    write_summary_sheet(
+        &mut workbook,
+        store,
+        meta,
+        &options.localizer,
+        visible.as_ref(),
+    )?;
+    write_affected_objects_sheet(&mut workbook, store, &options.localizer, visible.as_ref())?;
     write_distinct_values_sheet(&mut workbook, store, meta, &table, options)?;
     write_findings_sheets(&mut workbook, store, meta, &table, options)?;
 

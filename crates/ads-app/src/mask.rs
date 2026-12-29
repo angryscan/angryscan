@@ -31,6 +31,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+use crate::allowlist_index::CompiledAllowlist;
 use crate::error::AppError;
 use crate::fingerprint::resolve_detector_key;
 use crate::plugins::OpenedConnection;
@@ -67,6 +68,7 @@ pub enum MaskMode {
 }
 
 /// Options configuring single-file, object, or scan masking in [`MaskService`].
+#[allow(clippy::struct_excessive_bools)]
 pub struct MaskRequestOptions<'a> {
     /// Execution mode (`DryRun`, `Out`, or `InPlace`).
     pub mode: MaskMode,
@@ -119,11 +121,13 @@ pub struct MaskRequestOptions<'a> {
     /// Whether `dry_run_object` / `dry_run_scan` may download remote connector objects to build
     /// live verification previews (`false` by default: zero remote downloads).
     pub preview_remote: bool,
+    /// When `true`, bypasses workspace `allowlist.toml` `ignored_values` suppression (`false` by default).
+    pub ignore_allowlist: bool,
 }
 
 impl MaskRequestOptions<'_> {
     /// Creates default masking options for `mode` (`strip_digital_signatures = false`,
-    /// `preserve_timestamps = false`, `preview_remote = false`).
+    /// `preserve_timestamps = false`, `preview_remote = false`, `ignore_allowlist = false`).
     #[must_use]
     pub fn new(mode: MaskMode) -> Self {
         Self {
@@ -144,6 +148,7 @@ impl MaskRequestOptions<'_> {
             value_hmacs: Vec::new(),
             object_filter: None,
             preview_remote: false,
+            ignore_allowlist: false,
         }
     }
 }
@@ -171,6 +176,7 @@ impl fmt::Debug for MaskRequestOptions<'_> {
             .field("value_hmacs_count", &self.value_hmacs.len())
             .field("object_filter", &self.object_filter)
             .field("preview_remote", &self.preview_remote)
+            .field("ignore_allowlist", &self.ignore_allowlist)
             .finish()
     }
 }
@@ -448,7 +454,8 @@ impl<'a> MaskService<'a> {
                 object_id,
             })?;
         let plan_state = self.workspace.plan_state();
-        let filters = FindingFilters::from_options(options);
+        let allowlist = self.load_effective_allowlist(options, &meta.key_id)?;
+        let filters = FindingFilters::from_options(options, allowlist.as_ref());
 
         let (items, excluded_count) = match prepare_object_mask_selection(
             &store,
@@ -538,7 +545,8 @@ impl<'a> MaskService<'a> {
         let meta = store.meta();
         validate_value_hmacs_scan_status(&meta, options)?;
         let plan_state = self.workspace.plan_state();
-        let filters = FindingFilters::from_options(options);
+        let allowlist = self.load_effective_allowlist(options, &meta.key_id)?;
+        let filters = FindingFilters::from_options(options, allowlist.as_ref());
         let mut lazy_conn = LazyScanConnector::new(self.workspace, scan_ulid);
         self.dry_run_scan_object(
             scan_ulid,
@@ -570,7 +578,8 @@ impl<'a> MaskService<'a> {
         let affected_ids = collect_affected_object_ids(&store, options)?;
         validate_selective_indices_single_object(options, affected_ids.len())?;
 
-        let filters = FindingFilters::from_options(options);
+        let allowlist = self.load_effective_allowlist(options, &meta.key_id)?;
+        let filters = FindingFilters::from_options(options, allowlist.as_ref());
         let mut lazy_conn = LazyScanConnector::new(self.workspace, scan_ulid);
         let mut objects = Vec::with_capacity(affected_ids.len());
         let mut eligible_objects = 0usize;
@@ -649,7 +658,8 @@ impl<'a> MaskService<'a> {
         let affected_ids = collect_affected_object_ids(&store, options)?;
         validate_selective_indices_single_object(options, affected_ids.len())?;
 
-        let filters = FindingFilters::from_options(options);
+        let allowlist = self.load_effective_allowlist(options, &meta.key_id)?;
+        let filters = FindingFilters::from_options(options, allowlist.as_ref());
 
         let mut lazy_conn = LazyScanConnector::new(self.workspace, scan_ulid);
         let planned_out_map: HashMap<u64, PathBuf> = match &options.mode {
@@ -742,6 +752,22 @@ impl<'a> MaskService<'a> {
             unsupported_sources,
             remediation_events_recorded,
         })
+    }
+
+    fn load_effective_allowlist(
+        self,
+        options: &MaskRequestOptions<'_>,
+        key_id: &[u8; 32],
+    ) -> Result<Option<CompiledAllowlist>, AppError> {
+        if options.ignore_allowlist {
+            return Ok(None);
+        }
+        let cfg = self.workspace.allowlist()?;
+        if cfg.ignored_values.is_empty() {
+            return Ok(None);
+        }
+        let compiled = CompiledAllowlist::for_key_id(&cfg, key_id);
+        Ok((!compiled.is_empty()).then_some(compiled))
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1963,10 +1989,14 @@ struct FindingFilters<'a> {
     detector_keys: Option<HashSet<&'a str>>,
     severities: Option<HashSet<Severity>>,
     value_hmacs: Option<HashSet<Hmac256>>,
+    allowlist: Option<&'a CompiledAllowlist>,
 }
 
 impl<'a> FindingFilters<'a> {
-    fn from_options(options: &'a MaskRequestOptions<'_>) -> Self {
+    fn from_options(
+        options: &'a MaskRequestOptions<'_>,
+        allowlist: Option<&'a CompiledAllowlist>,
+    ) -> Self {
         Self {
             detector_keys: (!options.detector_keys.is_empty())
                 .then(|| options.detector_keys.iter().map(String::as_str).collect()),
@@ -1974,11 +2004,15 @@ impl<'a> FindingFilters<'a> {
                 .then(|| options.severities.iter().copied().collect()),
             value_hmacs: (!options.value_hmacs.is_empty())
                 .then(|| options.value_hmacs.iter().copied().collect()),
+            allowlist,
         }
     }
 
     const fn is_active(&self) -> bool {
-        self.detector_keys.is_some() || self.severities.is_some() || self.value_hmacs.is_some()
+        self.detector_keys.is_some()
+            || self.severities.is_some()
+            || self.value_hmacs.is_some()
+            || self.allowlist.is_some()
     }
 }
 
@@ -2261,6 +2295,14 @@ fn select_findings_for_object<'f>(
         ) else {
             continue;
         };
+        if let Some(allowlist) = filters.allowlist
+            && allowlist.matches(
+                &finding.value_hmac,
+                (!detector_key.is_empty()).then_some(detector_key),
+            )
+        {
+            continue;
+        }
         selected.push((finding, detector_key.to_owned()));
     }
     Ok(selected)

@@ -846,6 +846,7 @@ fn reveal_distinct_value_hmac_caches_connector_open_error_across_candidates() {
             connection_id: String::from("conn-err"),
             config_redacted: serde_json::json!({}),
             scope_override: None,
+            exclude_globs: Vec::new(),
         },
         profile_snapshot: ScanProfileConfig::default(),
         packs_snapshot: Vec::new(),

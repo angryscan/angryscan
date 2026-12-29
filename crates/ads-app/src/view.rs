@@ -7,7 +7,9 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ads_config::{SCAN_SPEC_FILE_NAME, ScanIndex, ScanIndexEntry, ScanSpec, WorkspaceStore};
+use ads_config::{
+    AllowlistConfig, SCAN_SPEC_FILE_NAME, ScanIndex, ScanIndexEntry, ScanSpec, WorkspaceStore,
+};
 use ads_sink::{DiscoveryStats, FindingRecord, ObjectScanSummary, ScanLifecycleState, ScanSummary};
 use ads_store::{
     CooccurrenceMatrix, DetectorFormatHeatmap, DiffOptions, DistinctIndexSummary,
@@ -18,9 +20,17 @@ use ads_store::{
 use ads_types::{DetectorId, Hmac256, MaskedPreview, PluginFaultSummary, Severity};
 use serde::{Deserialize, Serialize};
 
+use crate::allowlist_index::CompiledAllowlist;
 use crate::error::AppError;
 use crate::session::labels_from_spec;
 use crate::workspace::Workspace;
+
+/// Dynamic workspace allowlist loader passed into [`OpenedScan`] handles.
+pub type AllowlistLoader = Arc<dyn Fn() -> Result<AllowlistConfig, AppError> + Send + Sync>;
+
+pub(crate) fn workspace_store_allowlist_loader(store: WorkspaceStore) -> AllowlistLoader {
+    Arc::new(move || Ok(store.load_allowlist()?))
+}
 
 /// Narrow persistence port for reading and updating the workspace scan registry
 /// (`scans/index.json` and `scans/<scan_ulid>/`) without opening a full [`Workspace`].
@@ -42,6 +52,19 @@ pub trait ScanRegistry {
 
     /// Rebuilds `scans/index.json` from `scans/*/meta.json`.
     fn rebuild_scan_index(&self) -> Result<ScanIndex, AppError>;
+
+    /// Loads the workspace-level [`AllowlistConfig`] (defaults to an empty allowlist).
+    fn load_allowlist(&self) -> Result<AllowlistConfig, AppError> {
+        Ok(AllowlistConfig::default())
+    }
+
+    /// Returns a dynamic `'static` [`AllowlistLoader`] for [`OpenedScan`] handles created via
+    /// [`ScanView::open_scan`]. Custom [`ScanRegistry`] implementations that override
+    /// [`Self::load_allowlist`] should also override this method so long-lived [`OpenedScan`]
+    /// handles reflect dynamic allowlist updates.
+    fn allowlist_loader(&self) -> Option<AllowlistLoader> {
+        None
+    }
 }
 
 impl ScanRegistry for WorkspaceStore {
@@ -68,6 +91,14 @@ impl ScanRegistry for WorkspaceStore {
     fn rebuild_scan_index(&self) -> Result<ScanIndex, AppError> {
         Ok(WorkspaceStore::rebuild_scan_index(self)?)
     }
+
+    fn load_allowlist(&self) -> Result<AllowlistConfig, AppError> {
+        Ok(WorkspaceStore::load_allowlist(self)?)
+    }
+
+    fn allowlist_loader(&self) -> Option<AllowlistLoader> {
+        Some(workspace_store_allowlist_loader(self.clone()))
+    }
 }
 
 impl ScanRegistry for Workspace {
@@ -93,6 +124,14 @@ impl ScanRegistry for Workspace {
 
     fn rebuild_scan_index(&self) -> Result<ScanIndex, AppError> {
         ScanRegistry::rebuild_scan_index(self.store())
+    }
+
+    fn load_allowlist(&self) -> Result<AllowlistConfig, AppError> {
+        ScanRegistry::load_allowlist(self.store())
+    }
+
+    fn allowlist_loader(&self) -> Option<AllowlistLoader> {
+        ScanRegistry::allowlist_loader(self.store())
     }
 }
 
@@ -129,6 +168,8 @@ pub struct DistinctPageRequest {
     pub offset: usize,
     /// Maximum number of rows to return (clamped to [`MAX_DISTINCT_PAGE_LIMIT`]).
     pub limit: usize,
+    /// When `true`, bypasses workspace `allowlist.toml` `ignored_values` suppression (`false` by default).
+    pub ignore_allowlist: bool,
 }
 
 /// Single aggregated distinct-value row returned by [`OpenedScan::query_distinct_values`].
@@ -206,6 +247,7 @@ pub struct OpenedScan {
     scan_ulid: String,
     targets: Vec<String>,
     store: Arc<ScanStore>,
+    allowlist_loader: Option<AllowlistLoader>,
 }
 
 impl fmt::Debug for OpenedScan {
@@ -218,11 +260,24 @@ impl fmt::Debug for OpenedScan {
 }
 
 impl OpenedScan {
-    pub(crate) fn new(scan_ulid: String, targets: Vec<String>, store: Arc<ScanStore>) -> Self {
+    pub(crate) fn new(
+        scan_ulid: String,
+        targets: Vec<String>,
+        store: Arc<ScanStore>,
+        allowlist_loader: Option<AllowlistLoader>,
+    ) -> Self {
         Self {
             scan_ulid,
             targets,
             store,
+            allowlist_loader,
+        }
+    }
+
+    fn load_allowlist(&self) -> Result<AllowlistConfig, AppError> {
+        match &self.allowlist_loader {
+            Some(loader) => loader(),
+            None => Ok(AllowlistConfig::default()),
         }
     }
 
@@ -292,9 +347,25 @@ impl OpenedScan {
         self.store.object_summary(object_id)
     }
 
-    /// Reads all Stage B [`FindingRecord`] items for `object_id`.
+    /// Reads all Stage B [`FindingRecord`] items for `object_id`, applying workspace
+    /// `allowlist.toml` `ignored_values` suppression.
     pub fn object_findings(&self, object_id: u64) -> Result<Vec<FindingRecord>, AppError> {
-        Ok(self.store.read_object_findings(object_id)?)
+        self.object_findings_with_allowlist(object_id, false)
+    }
+
+    /// Reads Stage B [`FindingRecord`] items for `object_id`, optionally bypassing workspace
+    /// `allowlist.toml` `ignored_values` suppression when `ignore_allowlist` is `true`.
+    pub fn object_findings_with_allowlist(
+        &self,
+        object_id: u64,
+        ignore_allowlist: bool,
+    ) -> Result<Vec<FindingRecord>, AppError> {
+        let mut findings = self.store.read_object_findings(object_id)?;
+        if !ignore_allowlist {
+            let allowlist = self.load_allowlist()?;
+            filter_findings_with_allowlist(&mut findings, &self.store.meta(), &allowlist);
+        }
+        Ok(findings)
     }
 
     /// Returns the number of persisted remediation events recorded for `object_id` in O(1).
@@ -406,6 +477,20 @@ impl OpenedScan {
         &self,
         request: &DistinctPageRequest,
     ) -> Result<DistinctPageResponse, AppError> {
+        let allowlist = if request.ignore_allowlist {
+            None
+        } else {
+            let cfg = self.load_allowlist()?;
+            (!cfg.ignored_values.is_empty()).then_some(cfg)
+        };
+        self.query_distinct_values_with_config(request, allowlist.as_ref())
+    }
+
+    fn query_distinct_values_with_config(
+        &self,
+        request: &DistinctPageRequest,
+        allowlist: Option<&AllowlistConfig>,
+    ) -> Result<DistinctPageResponse, AppError> {
         if request.offset > MAX_DISTINCT_PAGE_OFFSET {
             return Err(AppError::InvalidInput(format!(
                 "distinct page offset {} exceeds maximum {}",
@@ -431,13 +516,29 @@ impl OpenedScan {
             Err(DistinctStreamError::Sink(err)) => return Err(AppError::Sink(err)),
         };
 
+        let (meta, compiled_allowlist) = if let Some(cfg) = allowlist {
+            let meta = self.store.meta();
+            let compiled = CompiledAllowlist::for_key_id(cfg, &meta.key_id);
+            if compiled.is_empty() {
+                (None, None)
+            } else {
+                (Some(meta), Some(compiled))
+            }
+        } else {
+            (None, None)
+        };
+
         let mut total_matched = 0u64;
         if effective_limit == 0 {
             for item in stream {
                 let value = item?;
-                if matches_distinct_filter(&value, request) {
-                    total_matched = total_matched.saturating_add(1);
+                if !matches_distinct_filter(&value, request) {
+                    continue;
                 }
+                if is_distinct_suppressed(&value, meta.as_ref(), compiled_allowlist.as_ref()) {
+                    continue;
+                }
+                total_matched = total_matched.saturating_add(1);
             }
             return Ok(DistinctPageResponse {
                 total_matched,
@@ -450,6 +551,9 @@ impl OpenedScan {
         for item in stream {
             let value = item?;
             if !matches_distinct_filter(&value, request) {
+                continue;
+            }
+            if is_distinct_suppressed(&value, meta.as_ref(), compiled_allowlist.as_ref()) {
                 continue;
             }
             total_matched = total_matched.saturating_add(1);
@@ -490,6 +594,52 @@ impl OpenedScan {
             finalized: true,
         })
     }
+}
+
+fn resolve_manifest_detector_key<'a>(
+    raw_key: &'a str,
+    detector_id: DetectorId,
+    meta: &'a ScanMeta,
+) -> Option<&'a str> {
+    if !raw_key.is_empty() {
+        return Some(raw_key);
+    }
+    meta.detector_manifest
+        .iter()
+        .find(|entry| entry.detector_id == detector_id)
+        .map(|entry| entry.key.as_str())
+        .filter(|key| !key.is_empty())
+}
+
+fn filter_findings_with_allowlist(
+    findings: &mut Vec<FindingRecord>,
+    meta: &ScanMeta,
+    allowlist: &AllowlistConfig,
+) {
+    if allowlist.ignored_values.is_empty() {
+        return;
+    }
+    let compiled = CompiledAllowlist::for_key_id(allowlist, &meta.key_id);
+    if compiled.is_empty() {
+        return;
+    }
+    findings.retain(|finding| {
+        let det_key =
+            resolve_manifest_detector_key(&finding.detector_key, finding.detector_id, meta);
+        !compiled.matches(&finding.value_hmac, det_key)
+    });
+}
+
+fn is_distinct_suppressed(
+    value: &ads_store::StoredDistinctValue,
+    meta: Option<&ScanMeta>,
+    compiled: Option<&CompiledAllowlist>,
+) -> bool {
+    let (Some(meta), Some(compiled)) = (meta, compiled) else {
+        return false;
+    };
+    let det_key = resolve_manifest_detector_key(&value.detector_key, value.detector_id, meta);
+    compiled.matches(&value.value_hmac, det_key)
 }
 
 fn matches_distinct_filter(
@@ -616,6 +766,21 @@ impl<'a> ScanView<'a> {
 
     /// Opens a long-lived read-only [`OpenedScan`] handle for `scan_ulid`.
     pub fn open_scan(&self, scan_ulid: &str) -> Result<OpenedScan, AppError> {
+        let loader = if let Some(loader) = self.registry.allowlist_loader() {
+            Some(loader)
+        } else {
+            let snapshot = self.registry.load_allowlist()?;
+            (!snapshot.ignored_values.is_empty())
+                .then(|| Arc::new(move || Ok(snapshot.clone())) as AllowlistLoader)
+        };
+        self.open_scan_with_loader(scan_ulid, loader)
+    }
+
+    fn open_scan_with_loader(
+        &self,
+        scan_ulid: &str,
+        loader: Option<AllowlistLoader>,
+    ) -> Result<OpenedScan, AppError> {
         let scan_dir = self.existing_scan_dir(scan_ulid)?;
         let store = Arc::new(ScanStore::open_readonly(&scan_dir)?);
         let meta = store.meta();
@@ -630,13 +795,18 @@ impl<'a> ScanView<'a> {
         if targets.is_empty() {
             targets = read_targets_from_spec(&scan_dir);
         }
-        Ok(OpenedScan::new(scan_ulid.to_owned(), targets, store))
+        Ok(OpenedScan::new(
+            scan_ulid.to_owned(),
+            targets,
+            store,
+            loader,
+        ))
     }
 
     /// Returns a full Stage A overview (`ScanMeta`, `ScanSummary`, `DiscoveryStats`,
     /// `PluginFaultSummary`, and `FacetCounts`) for `scan_ulid`.
     pub fn show_scan(&self, scan_ulid: &str) -> Result<ScanOverview, AppError> {
-        Ok(self.open_scan(scan_ulid)?.overview())
+        Ok(self.open_scan_with_loader(scan_ulid, None)?.overview())
     }
 
     /// Executes a Stage A faceted query against `scan_ulid`.
@@ -659,14 +829,48 @@ impl<'a> ScanView<'a> {
         Ok(store.object_summary(object_id))
     }
 
-    /// Reads all Stage B [`FindingRecord`] items for `object_id` in `scan_ulid`.
+    /// Reads Stage B [`FindingRecord`] items for `object_id` in `scan_ulid`, applying workspace
+    /// `allowlist.toml` `ignored_values` suppression.
     pub fn object_findings(
         &self,
         scan_ulid: &str,
         object_id: u64,
     ) -> Result<Vec<FindingRecord>, AppError> {
+        self.object_findings_with_allowlist(scan_ulid, object_id, false)
+    }
+
+    /// Reads Stage B [`FindingRecord`] items for `object_id` in `scan_ulid`, optionally bypassing
+    /// workspace `allowlist.toml` `ignored_values` suppression when `ignore_allowlist` is `true`.
+    pub fn object_findings_with_allowlist(
+        &self,
+        scan_ulid: &str,
+        object_id: u64,
+        ignore_allowlist: bool,
+    ) -> Result<Vec<FindingRecord>, AppError> {
         let store = self.open_store_only(scan_ulid)?;
-        Ok(store.read_object_findings(object_id)?)
+        let mut findings = store.read_object_findings(object_id)?;
+        if !ignore_allowlist {
+            let allowlist = self.registry.load_allowlist()?;
+            filter_findings_with_allowlist(&mut findings, &store.meta(), &allowlist);
+        }
+        Ok(findings)
+    }
+
+    /// Streams `distinct/p{00..63}.seg` for `scan_ulid` and returns a sorted page of
+    /// [`DistinctValueRow`] items, honoring `request.ignore_allowlist`.
+    pub fn query_distinct_values(
+        &self,
+        scan_ulid: &str,
+        request: &DistinctPageRequest,
+    ) -> Result<DistinctPageResponse, AppError> {
+        let allowlist = if request.ignore_allowlist {
+            None
+        } else {
+            let cfg = self.registry.load_allowlist()?;
+            (!cfg.ignored_values.is_empty()).then_some(cfg)
+        };
+        self.open_scan_with_loader(scan_ulid, None)?
+            .query_distinct_values_with_config(request, allowlist.as_ref())
     }
 
     fn open_store_only(&self, scan_ulid: &str) -> Result<ScanStore, AppError> {
@@ -674,18 +878,59 @@ impl<'a> ScanView<'a> {
         Ok(ScanStore::open_readonly(&scan_dir)?)
     }
 
-    /// Computes a path-level and streaming `value_hmac` diff between `base_ulid` and `head_ulid`.
+    /// Computes a path-level and streaming `value_hmac` diff between `base_ulid` and `head_ulid`,
+    /// applying workspace `allowlist.toml` `ignored_values` suppression to `value_diff`.
     pub fn diff_scans(
         &self,
         base_ulid: &str,
         head_ulid: &str,
         options: DiffOptions,
     ) -> Result<ScanDiff, AppError> {
+        self.diff_scans_with_allowlist(base_ulid, head_ulid, options, false)
+    }
+
+    /// Computes a path-level and streaming `value_hmac` diff between `base_ulid` and `head_ulid`,
+    /// optionally bypassing workspace `allowlist.toml` `ignored_values` suppression when
+    /// `ignore_allowlist` is `true`.
+    pub fn diff_scans_with_allowlist(
+        &self,
+        base_ulid: &str,
+        head_ulid: &str,
+        options: DiffOptions,
+        ignore_allowlist: bool,
+    ) -> Result<ScanDiff, AppError> {
         let base_dir = self.existing_scan_dir(base_ulid)?;
         let head_dir = self.existing_scan_dir(head_ulid)?;
         let base_store = ScanStore::open_readonly(&base_dir)?;
         let head_store = ScanStore::open_readonly(&head_dir)?;
-        Ok(diff_scans_with_options(&base_store, &head_store, &options)?)
+        let mut diff = diff_scans_with_options(&base_store, &head_store, &options)?;
+        if !ignore_allowlist
+            && let ads_store::ValueDiffStatus::Available(ref mut value_diff) = diff.value_diff
+        {
+            let allowlist = self.registry.load_allowlist()?;
+            if !allowlist.ignored_values.is_empty() {
+                let base_meta = base_store.meta();
+                let compiled = CompiledAllowlist::for_key_id(&allowlist, &base_meta.key_id);
+                if !compiled.is_empty() {
+                    value_diff.new_leaks.retain(|entry| {
+                        let det_key =
+                            (!entry.detector_key.is_empty()).then_some(entry.detector_key.as_str());
+                        !compiled.matches(&entry.value_hmac, det_key)
+                    });
+                    value_diff.persisting_leaks.retain(|entry| {
+                        let det_key =
+                            (!entry.detector_key.is_empty()).then_some(entry.detector_key.as_str());
+                        !compiled.matches(&entry.value_hmac, det_key)
+                    });
+                    value_diff.remediated_leaks.retain(|entry| {
+                        let det_key =
+                            (!entry.detector_key.is_empty()).then_some(entry.detector_key.as_str());
+                        !compiled.matches(&entry.value_hmac, det_key)
+                    });
+                }
+            }
+        }
+        Ok(diff)
     }
 
     /// Deletes a scan directory (`scans/<scan_ulid>/`) and removes its entry from `scans/index.json`.
@@ -1113,6 +1358,7 @@ mod tests {
                 sort: DistinctSort::OccurrencesDesc,
                 offset: 0,
                 limit: 10,
+                ..DistinctPageRequest::default()
             })
             .expect("query OccurrencesDesc");
         assert!(occ_resp.finalized);
@@ -1142,6 +1388,7 @@ mod tests {
                 sort: DistinctSort::AffectedObjectsDesc,
                 offset: 0,
                 limit: 10,
+                ..DistinctPageRequest::default()
             })
             .expect("query AffectedObjectsDesc");
         assert_eq!(aff_resp.total_matched, 6);
@@ -1170,6 +1417,7 @@ mod tests {
                 sort: DistinctSort::SeverityDesc,
                 offset: 0,
                 limit: 10,
+                ..DistinctPageRequest::default()
             })
             .expect("query SeverityDesc");
         assert_eq!(sev_resp.total_matched, 6);
@@ -1211,6 +1459,7 @@ mod tests {
                 sort: DistinctSort::OccurrencesDesc,
                 offset: 0,
                 limit: 10,
+                ..DistinctPageRequest::default()
             })
             .expect("query filtered");
         assert_eq!(det1_high.total_matched, 3);
@@ -1342,6 +1591,7 @@ mod tests {
             ulid.to_owned(),
             vec![String::from("/data")],
             Arc::new(live_store.clone()),
+            None,
         );
         assert_eq!(live_opened.scan_ulid(), ulid);
         assert_eq!(live_opened.targets(), &[String::from("/data")]);
@@ -1553,6 +1803,7 @@ mod tests {
                 sort: DistinctSort::OccurrencesDesc,
                 offset: 0,
                 limit: 10,
+                ..DistinctPageRequest::default()
             })
             .expect("query detector_id=1 only");
         assert_eq!(det1_only.total_matched, 4);
@@ -1580,6 +1831,7 @@ mod tests {
                 sort: DistinctSort::OccurrencesDesc,
                 offset: 0,
                 limit: 10,
+                ..DistinctPageRequest::default()
             })
             .expect("query detector_id=1 + Medium");
         assert_eq!(det1_medium.total_matched, 1);
@@ -1749,5 +2001,128 @@ mod tests {
         let json = serde_json::to_string(&overview).expect("serialize ScanOverview");
         let parsed: ScanOverview = serde_json::from_str(&json).expect("deserialize ScanOverview");
         assert_eq!(parsed, overview);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn custom_scan_registry_load_allowlist_only_avoids_duplicate_and_unnecessary_calls() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CustomAllowlistRegistry {
+            inner: WorkspaceStore,
+            allowlist: AllowlistConfig,
+            fail_load: AtomicBool,
+            load_calls: AtomicUsize,
+        }
+
+        impl ScanRegistry for CustomAllowlistRegistry {
+            fn scan_dir(&self, scan_ulid: &str) -> Result<PathBuf, AppError> {
+                ScanRegistry::scan_dir(&self.inner, scan_ulid)
+            }
+
+            fn list_scans(&self) -> Result<Vec<ScanIndexEntry>, AppError> {
+                ScanRegistry::list_scans(&self.inner)
+            }
+
+            fn get_scan(&self, scan_ulid: &str) -> Result<Option<ScanIndexEntry>, AppError> {
+                ScanRegistry::get_scan(&self.inner, scan_ulid)
+            }
+
+            fn upsert_scan(&self, entry: ScanIndexEntry) -> Result<(), AppError> {
+                ScanRegistry::upsert_scan(&self.inner, entry)
+            }
+
+            fn remove_scan(&self, scan_ulid: &str) -> Result<bool, AppError> {
+                ScanRegistry::remove_scan(&self.inner, scan_ulid)
+            }
+
+            fn rebuild_scan_index(&self) -> Result<ScanIndex, AppError> {
+                ScanRegistry::rebuild_scan_index(&self.inner)
+            }
+
+            fn load_allowlist(&self) -> Result<AllowlistConfig, AppError> {
+                self.load_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_load.load(Ordering::SeqCst) {
+                    return Err(AppError::InvalidInput(String::from(
+                        "simulated allowlist load failure",
+                    )));
+                }
+                Ok(self.allowlist.clone())
+            }
+        }
+
+        let (_dir, ws) = init_workspace();
+        let ulid = "01JTESTCUSTREG000000000001";
+        let store = create_test_scan(&ws, ulid, vec![String::from("/data")], true);
+        let key_id = store.meta().key_id;
+        drop(store);
+
+        let h1 = make_hmac(0x01);
+        let allowlist = AllowlistConfig {
+            ignored_values: vec![ads_config::AllowlistValueEntry {
+                value_hmac_hex: ads_config::encode_hex_32(h1.as_bytes()),
+                key_id_hex: ads_config::encode_hex_32(&key_id),
+                detector_key: Some(String::from("test.det.1")),
+                note: None,
+                created_at_ns: 1,
+            }],
+            ..AllowlistConfig::default()
+        };
+
+        let reg = CustomAllowlistRegistry {
+            inner: ws,
+            allowlist,
+            fail_load: AtomicBool::new(true),
+            load_calls: AtomicUsize::new(0),
+        };
+        let view = ScanView::new(&reg);
+
+        // 1. show_scan and query_distinct_values(ignore_allowlist=true) must NOT call load_allowlist.
+        let _overview = view
+            .show_scan(ulid)
+            .expect("show_scan must not depend on load_allowlist");
+        let bypassed = view
+            .query_distinct_values(
+                ulid,
+                &DistinctPageRequest {
+                    limit: 20,
+                    ignore_allowlist: true,
+                    ..DistinctPageRequest::default()
+                },
+            )
+            .expect("ignore_allowlist=true must not call load_allowlist");
+        assert_eq!(bypassed.total_matched, 6);
+        assert_eq!(reg.load_calls.load(Ordering::SeqCst), 0);
+
+        // 2. query_distinct_values(ignore_allowlist=false) calls load_allowlist EXACTLY once.
+        reg.fail_load.store(false, Ordering::SeqCst);
+        let filtered = view
+            .query_distinct_values(
+                ulid,
+                &DistinctPageRequest {
+                    limit: 20,
+                    ignore_allowlist: false,
+                    ..DistinctPageRequest::default()
+                },
+            )
+            .expect("filtered distinct");
+        assert_eq!(filtered.total_matched, 5);
+        assert_eq!(reg.load_calls.load(Ordering::SeqCst), 1);
+
+        // 3. open_scan falls back to custom load_allowlist for object_findings & query_distinct_values.
+        let opened = view.open_scan(ulid).expect("open_scan");
+        assert_eq!(reg.load_calls.load(Ordering::SeqCst), 2);
+        let opened_distinct = opened
+            .query_distinct_values(&DistinctPageRequest {
+                limit: 20,
+                ..DistinctPageRequest::default()
+            })
+            .expect("opened distinct");
+        assert_eq!(opened_distinct.total_matched, 5);
+        let obj1_findings = opened.object_findings(1).expect("obj1 findings");
+        assert!(
+            !obj1_findings.iter().any(|f| f.value_hmac == h1),
+            "custom registry allowlist must suppress h1 in OpenedScan::object_findings"
+        );
     }
 }
