@@ -6,18 +6,21 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use ads_app::{
-    AllowlistConfig, AllowlistValueEntry, AppError, AppErrorCode, InMemoryKeystoreBackend,
-    JobConfig, KeyLookup, KeySource, ObjectFilter, ObjectPageRequest, ResumeScanOptions,
+    AllowlistConfig, AllowlistValueEntry, AppError, AppErrorCode, ConnectionConfig,
+    ConnectionService, ConnectorFactory, InMemoryKeystoreBackend, JobConfig, KeyLookup, KeySource,
+    ObjectFilter, ObjectPageRequest, ReadPlan, ResumeScanOptions, RevealContextOptions,
     ScanLifecycleState, ScanProfileConfig, ScanSource, Severity, StartScanOptions, TrustConfig,
     Workspace, WorkspaceOpenOptions, WorkspaceStore, prepare_scan_from_job, resume_scan,
     start_scan,
 };
 use ads_config::{
-    CONFIG_SCHEMA_VERSION, ConfigError, KeyProviderSetting, MemoryProfileSetting, WorkspaceConfig,
+    CONFIG_SCHEMA_VERSION, ConfigError, KeyProviderSetting, MemoryProfileSetting,
+    SCAN_SPEC_SCHEMA_VERSION, ScanSpec, ScanSpecSource, ScanTrigger, SecretRef, WorkspaceConfig,
     encode_hex_32,
 };
 use ads_flow::{DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject};
 use ads_pack::{ADSPACK_MAGIC, compute_pack_key_id};
+use ads_plugin_runtime::PluginConnectorAdapter;
 use ads_store::ScanStore;
 use ads_types::SourceFingerprint;
 use ciborium::cbor;
@@ -622,4 +625,169 @@ fn opened_scan_object_findings_with_canonical_indices_matches_scan_view() {
     assert_eq!(opened_unfiltered, view_unfiltered);
     let unfiltered_indices: Vec<usize> = opened_unfiltered.iter().map(|(idx, _)| *idx).collect();
     assert_eq!(unfiltered_indices, vec![0, 1, 2]);
+}
+
+struct RemoteUriDataSource {
+    uri: String,
+    payload: Vec<u8>,
+}
+
+impl DataSource for RemoteUriDataSource {
+    fn source_id(&self) -> &'static str {
+        "remote-uri-test"
+    }
+
+    fn discover(
+        &self,
+        _cancel: &dyn Fn() -> bool,
+        emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+    ) -> Result<(), DataSourceError> {
+        let obj = DiscoveredObject {
+            uri: self.uri.clone(),
+            source_id: String::from("remote-uri-test"),
+            file_name: Some(String::from("secret.txt")),
+            extension: Some(String::from("txt")),
+            mime_hint: Some(String::from("text/plain")),
+            total_bytes: self.payload.len() as u64,
+            source_fingerprint: Some(SourceFingerprint::default()),
+            opaque_key: String::from("secret.txt"),
+        };
+        let _ = emit(DiscoveryEvent::Object(obj));
+        Ok(())
+    }
+
+    fn open(&self, _object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+        Ok(OpenedObject::RandomAccess(Arc::new(self.payload.clone())))
+    }
+}
+
+struct UnexpectedOpenConnectorFactory;
+
+impl ConnectorFactory for UnexpectedOpenConnectorFactory {
+    fn open(
+        &self,
+        _plugin_id: &str,
+        _connection_id: &str,
+        _runtime_config_json: &[u8],
+    ) -> Result<Arc<PluginConnectorAdapter>, AppError> {
+        Err(AppError::InvalidInput(String::from(
+            "connector factory open should not be called while workspace vault is locked",
+        )))
+    }
+}
+
+#[test]
+fn reveal_with_vault_connector_on_locked_passphrase_workspace_returns_passphrase_required() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("ws_locked_vault_connector");
+    let sk = SigningKey::from_bytes(&[45u8; 32]);
+    let store = setup_workspace_with_default_pack(&ws_dir, &sk);
+
+    store
+        .save_config(&WorkspaceConfig {
+            locale: String::from("en"),
+            key_provider: KeyProviderSetting::Passphrase { meta_path: None },
+            ..WorkspaceConfig::default()
+        })
+        .expect("save passphrase config");
+
+    ads_app::open_workspace_key(&store, Some("vault-pass"), None)
+        .expect("initialize passphrase key_meta");
+
+    let mut secrets = BTreeMap::new();
+    secrets.insert(
+        String::from("token"),
+        SecretRef::Vault {
+            key: String::from("connector_api_token"),
+        },
+    );
+    let conn = ConnectionConfig {
+        schema_version: CONFIG_SCHEMA_VERSION,
+        id: String::from("conn-vault"),
+        name: None,
+        description: None,
+        plugin_id: String::from("org.angryscan.vault-mock"),
+        config: BTreeMap::new(),
+        secrets,
+    };
+    ConnectionService::new(&store)
+        .create(&conn)
+        .expect("create vault connection");
+
+    let mut open_opts = WorkspaceOpenOptions::portable(&ws_dir);
+    open_opts.passphrase = Some(String::from("vault-pass").into());
+    open_opts.connector_factories.insert(
+        String::from("org.angryscan.vault-mock"),
+        Arc::new(UnexpectedOpenConnectorFactory),
+    );
+    let ws = Workspace::open(open_opts).expect("open unlocked passphrase workspace");
+
+    let outcome = start_scan(
+        &ws,
+        ScanSource::Custom {
+            source: Box::new(RemoteUriDataSource {
+                uri: String::from("s3://corp-bucket/secret.txt"),
+                payload: b"HIGH-7777".to_vec(),
+            }),
+            targets: vec![String::from("s3://corp-bucket/secret.txt")],
+        },
+        StartScanOptions::default(),
+    )
+    .expect("start remote scan")
+    .wait()
+    .expect("wait remote scan");
+    let scan_ulid = outcome.scan_ulid.expect("scan_ulid");
+
+    let spec = ScanSpec {
+        schema_version: SCAN_SPEC_SCHEMA_VERSION,
+        source: ScanSpecSource::Connector {
+            plugin_id: String::from("org.angryscan.vault-mock"),
+            connection_id: String::from("conn-vault"),
+            config_redacted: serde_json::json!({ "bucket": "corp-bucket" }),
+            scope_override: None,
+            exclude_globs: Vec::new(),
+        },
+        profile_snapshot: ws.active_profile(),
+        packs_snapshot: Vec::new(),
+        untrusted_packs_allowed: false,
+        read_plan: ReadPlan::Full,
+        include_raw_values: false,
+        store_context_radius: None,
+        object_stall_timeout_secs: None,
+        distinct_spill_threshold_bytes: 1024,
+        job_id: None,
+        trigger: ScanTrigger::Manual,
+        disabled_packs: Vec::new(),
+        ocr_enabled: None,
+        load_profile: None,
+    };
+    ws.store()
+        .save_scan_spec(&scan_ulid, &spec)
+        .expect("save connector scan_spec.json");
+
+    let scan_store = ScanStore::open_readonly(ws.paths().scan_dir(&scan_ulid).unwrap()).unwrap();
+    let finding = scan_store
+        .read_object_findings(1)
+        .expect("read findings")
+        .into_iter()
+        .next()
+        .expect("at least one finding");
+
+    // Lock keys and verify open_scan_connector propagates PassphraseRequired rather than CredentialRequired.
+    ws.lock_keys().expect("lock_keys");
+    assert!(!ws.is_unlocked());
+
+    let reveal_err = ws
+        .reveal_service()
+        .reveal_finding_in_scan(&scan_ulid, 1, &finding, &RevealContextOptions::default())
+        .expect_err("reveal with vault connector while locked must fail");
+    assert_eq!(
+        reveal_err.code(),
+        AppErrorCode::PassphraseRequired,
+        "expected PassphraseRequired, got: {reveal_err:?}"
+    );
+    assert!(
+        matches!(reveal_err, AppError::Config(ConfigError::MissingPassphrase)),
+        "expected AppError::Config(ConfigError::MissingPassphrase), got: {reveal_err:?}"
+    );
 }

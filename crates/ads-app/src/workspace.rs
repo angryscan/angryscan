@@ -969,6 +969,8 @@ impl Workspace {
                 .key_state
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
+            self.config_swap.store(Arc::new(key_handle.config));
+            self.localizer_swap.store(Arc::new(next_localizer));
             self.keys.insert(key_handle.master_key.clone());
             *guard = Some(ActiveKeyState {
                 master_key: key_handle.master_key,
@@ -976,8 +978,6 @@ impl Workspace {
                 key_warning: key_handle.key_warning,
             });
         }
-        self.config_swap.store(Arc::new(key_handle.config));
-        self.localizer_swap.store(Arc::new(next_localizer));
         Ok(key_source)
     }
 

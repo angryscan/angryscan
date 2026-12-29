@@ -101,10 +101,15 @@ pub(crate) fn open_scan_connector(
             connection_id, conn.plugin_id, plugin_id
         )));
     }
-    let mut secret_resolver = SecretResolver::new();
-    if let Ok(vault) = workspace.try_secret_vault() {
-        secret_resolver = secret_resolver.with_vault(vault);
-    }
+    let needs_vault = conn
+        .secrets
+        .values()
+        .any(|secret_ref| matches!(secret_ref, ads_config::SecretRef::Vault { .. }));
+    let secret_resolver = if needs_vault {
+        SecretResolver::new().with_vault(workspace.try_secret_vault()?)
+    } else {
+        SecretResolver::new()
+    };
     let opened = workspace.connector_registry().open_connection(
         &connections,
         connection_id,
