@@ -158,6 +158,21 @@ fn write_file_with_mode(path: &Path, content: &[u8], mode: u32) {
     f.sync_all().expect("sync file");
 }
 
+fn write_restricted_key_file(path: &Path, content: &[u8]) {
+    write_file_with_mode(path, content, 0o600);
+    #[cfg(windows)]
+    ads_reveal::set_restricted_file_dacl(path).expect("set restricted key file DACL");
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
 #[test]
 fn key_id_matches_ads_types_and_debug_is_redacted() {
     let raw = [0xABu8; 32];
@@ -238,7 +253,7 @@ fn explicit_key_file_validation_and_strict_no_fallback() {
     let key_bytes = [0x42u8; 32];
     let valid_path = dir.path().join("valid.key");
     let payload = format!("{}\r\n", hex::encode(key_bytes));
-    write_file_with_mode(&valid_path, payload.as_bytes(), 0o600);
+    write_restricted_key_file(&valid_path, payload.as_bytes());
 
     let res = LedgerMasterKey::initialize(
         &KeyProviderConfig::ExplicitKeyFile {
@@ -271,7 +286,7 @@ fn explicit_key_file_validation_and_strict_no_fallback() {
 
     // Invalid hex / wrong length -> InvalidKeyFile
     let bad_len_path = dir.path().join("bad_len.key");
-    write_file_with_mode(&bad_len_path, b"deadbeef\n", 0o600);
+    write_restricted_key_file(&bad_len_path, b"deadbeef\n");
     let err = LedgerMasterKey::initialize(
         &KeyProviderConfig::ExplicitKeyFile { path: bad_len_path },
         None,
@@ -280,7 +295,7 @@ fn explicit_key_file_validation_and_strict_no_fallback() {
     assert!(matches!(err, KeyProviderError::InvalidKeyFile { .. }));
 
     let bad_hex_path = dir.path().join("bad_hex.key");
-    write_file_with_mode(&bad_hex_path, &"z".repeat(64).into_bytes(), 0o600);
+    write_restricted_key_file(&bad_hex_path, &"z".repeat(64).into_bytes());
     let err = LedgerMasterKey::initialize(
         &KeyProviderConfig::ExplicitKeyFile { path: bad_hex_path },
         None,
@@ -3077,7 +3092,7 @@ fn source_provider_file_uri_routing_windowed_bom_composite_fallback_and_uri_vali
     // F1 part 2: reveal_object (direct + LOCATORS_TRUNCATED) with empty file_path + source_uri: Some("file:///...")
     let real_path = dir.path().join("real_utf8.txt");
     write_file_with_mode(&real_path, mem_text.as_bytes(), 0o600);
-    let real_uri = format!("file://{}", real_path.display());
+    let real_uri = path_to_file_uri(&real_path);
     let real_loc = Locator::file_byte_range(&real_uri, mem_start, mem_end);
 
     let obj_fallback_direct = OnDemandReveal::reveal_object(
@@ -3165,7 +3180,7 @@ fn source_provider_file_uri_routing_windowed_bom_composite_fallback_and_uri_vali
     }
     let u16_path = dir.path().join("windowed_utf16le.txt");
     write_file_with_mode(&u16_path, &utf16_bytes, 0o600);
-    let u16_uri = format!("file://{}", u16_path.display());
+    let u16_uri = path_to_file_uri(&u16_path);
     let char_start = utf16_text[..utf16_text.find("4276 3800 1234 5679").unwrap()]
         .chars()
         .count() as u64;
@@ -3628,7 +3643,7 @@ fn reveal_object_truncated_rejects_slice_only_db_record_provider_and_falls_back_
     let dir = tempdir().expect("tempdir");
     let local_path = dir.path().join("fallback_stream.txt");
     write_file_with_mode(&local_path, cell_text.as_bytes(), 0o600);
-    let local_uri = format!("file://{}", local_path.display());
+    let local_uri = path_to_file_uri(&local_path);
     let file_slice_provider = SliceOnlyFileSupportProvider {
         uri: local_uri.clone(),
     };

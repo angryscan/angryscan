@@ -801,6 +801,7 @@ impl<'a> MaskService<'a> {
             .contains(ObjectFlags::LOCATORS_TRUNCATED);
         let mut signed = summary.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED);
         let mut stale = false;
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut multiply_linked = false;
         let exceeds_remote_stage_limit = false;
         let mut unsupported_format = false;

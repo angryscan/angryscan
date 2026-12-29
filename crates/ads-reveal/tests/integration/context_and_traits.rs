@@ -797,6 +797,7 @@ fn mask_dispatcher_prioritizes_custom_rewriter_and_delegates_flat_and_truncated(
     let mut f = File::create(&flat_file).unwrap();
     f.write_all(b"card: 4276-3800-1234-5679").unwrap();
     f.sync_all().unwrap();
+    drop(f);
     let flat_item = MaskItem::new(
         Locator::file_byte_range("file:///flat_dispatch.txt", 6, 25),
         "global.payment.card",
