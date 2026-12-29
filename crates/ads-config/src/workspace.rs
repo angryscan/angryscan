@@ -13,7 +13,7 @@ use crate::allowlist::{
 };
 use crate::atomic::{
     RestrictedFileLock, acquire_restricted_exclusive_lock, read_file_nofollow_bounded,
-    read_toml_file, write_atomic_bytes, write_toml_atomic, write_toml_atomic_restricted,
+    read_toml_file, write_atomic_bytes, write_toml_atomic, write_toml_atomic_restricted_bounded,
 };
 use crate::error::ConfigError;
 use crate::index::{
@@ -159,7 +159,12 @@ impl WorkspaceStore {
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(ConfigError::io(&path, err)),
         }
-        write_toml_atomic_restricted(&path, ALLOWLIST_TEMP_PREFIX, normalized)
+        write_toml_atomic_restricted_bounded(
+            &path,
+            ALLOWLIST_TEMP_PREFIX,
+            normalized,
+            MAX_ALLOWLIST_FILE_BYTES,
+        )
     }
 
     /// Loads `<config_dir>/allowlist.toml` with `O_NOFOLLOW` symlink rejection, returning

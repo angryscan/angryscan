@@ -367,11 +367,17 @@ impl ScanTriageStore {
             let _ = FileExt::unlock(&scan_lock);
             return Err(err);
         }
-
-        Ok(TriageLockGuard {
+        let guard = TriageLockGuard {
             triage_lock,
             scan_lock,
-        })
+        };
+        #[cfg(windows)]
+        {
+            ads_reveal::set_restricted_file_dacl(&triage_lock_path)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+        }
+
+        Ok(guard)
     }
 
     fn load_unlocked(&self) -> io::Result<TriageLoadResult> {
@@ -443,11 +449,6 @@ fn open_triage_lock_file(lock_path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(windows)]
-    {
-        ads_reveal::set_restricted_file_dacl(lock_path)
-            .map_err(|err| io::Error::other(err.to_string()))?;
     }
     Ok(file)
 }
@@ -560,8 +561,25 @@ fn quarantine_corrupt_file(scan_dir: &Path, reason: String) -> io::Result<Triage
 }
 
 fn write_triage_atomic(scan_dir: &Path, data: &ScanTriageData) -> io::Result<()> {
+    write_triage_atomic_with_limit(scan_dir, data, MAX_TRIAGE_FILE_BYTES)
+}
+
+fn write_triage_atomic_with_limit(
+    scan_dir: &Path,
+    data: &ScanTriageData,
+    max_bytes: u64,
+) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(data)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if json.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "serialized triage.json size ({} bytes) exceeds maximum {max_bytes} bytes",
+                json.len()
+            ),
+        ));
+    }
     let mut tmp = TempFileBuilder::new()
         .prefix(TRIAGE_TEMP_PREFIX)
         .tempfile_in(scan_dir)?;
@@ -743,4 +761,44 @@ fn truncate_preserving_redacted(out: &mut String, max_bytes: usize) {
         scan = marker_end;
     }
     out.truncate(end);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn write_triage_atomic_rejects_oversized_payload_without_overwriting_existing() {
+        let dir = TempDir::new().expect("temp dir");
+        let existing = ScanTriageData::default();
+        write_triage_atomic(dir.path(), &existing).expect("write initial triage");
+        let before = fs::read(dir.path().join(TRIAGE_FILE_NAME)).expect("read initial");
+
+        let mut oversized = ScanTriageData::default();
+        oversized.object_states.insert(
+            1,
+            TriageEntry {
+                status: TriageStatus::Reviewed,
+                note: Some("a".repeat(200)),
+                updated_at_ns: 1,
+            },
+        );
+        let err = write_triage_atomic_with_limit(dir.path(), &oversized, 64)
+            .expect_err("oversized triage write must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let after = fs::read(dir.path().join(TRIAGE_FILE_NAME)).expect("read after failed write");
+        assert_eq!(before, after, "existing triage.json must remain intact");
+        let leftover_temps: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(TRIAGE_TEMP_PREFIX))
+            })
+            .collect();
+        assert!(leftover_temps.is_empty(), "no temp file should be created");
+    }
 }

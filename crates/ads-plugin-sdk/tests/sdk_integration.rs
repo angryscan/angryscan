@@ -6563,6 +6563,23 @@ fn connector_v1_5_list_children_and_selected_roots_end_to_end() {
     );
     assert_eq!(LAST_V15_PAGE_SIZE.load(Ordering::SeqCst), 200);
     assert_eq!(cap.entries.len(), 3);
+
+    // 1b. NULL host pointer is accepted (matching v1.4 trampolines where HostContext::from_raw accepts NULL)
+    let mut cap_null_host = ListCapture {
+        entries: Vec::new(),
+        next_cursor: None,
+        truncated: false,
+        stop_after: None,
+    };
+    let cb_null_host = AdsConnectorListCallbacksV1_5 {
+        ctx: (&raw mut cap_null_host).cast::<c_void>(),
+        ..cb
+    };
+    assert_eq!(
+        unsafe { list_fn(state, ptr::null(), &raw const req, &raw const cb_null_host) },
+        ADS_OK
+    );
+    assert_eq!(cap_null_host.entries.len(), 3);
     assert_eq!(cap.entries[0].0, ADS_CONNECTOR_CHILD_KIND_DIR);
     assert_eq!(cap.entries[0].1, ADS_CONNECTOR_HAS_CHILDREN_TRUE);
     assert_eq!(cap.entries[0].2, Some(12));

@@ -8323,4 +8323,51 @@ fn resolve_batch_xlsx_20_findings_opens_once_cleans_private_stage_and_has_no_cro
             other => panic!("mixed item {idx}: expected Verified, got {other:?}"),
         }
     }
+
+    // 8. Round 1 audit regression: extensionless remote RTF staging failure in resolve_batch
+    //    must return the staging IoError instead of falling back to raw slice (parity with resolve_remote_uri).
+    let rtf_uri = "s3://bucket/extensionless_rtf";
+    let rtf_payload = format!(
+        r"{{\rtf1\ansi\deff0 hello {} world {} }}",
+        "x".repeat(256),
+        "rtf@ext-free.example"
+    );
+    let rtf_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        b"rtf@ext-free.example",
+    );
+    let rtf_provider = Arc::new(MixedExtensionlessProvider {
+        uri: rtf_uri.to_owned(),
+        payload: rtf_payload.as_bytes().to_vec(),
+        seq_opens: AtomicUsize::new(0),
+    });
+    let rtf_loc = Locator::new(
+        rtf_uri,
+        vec![LocatorSegment::FileByteRange { start: 0, end: 16 }],
+    );
+    let mut rtf_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &rtf_loc,
+        "global.contact.email",
+        *key.key_id(),
+        rtf_hmac,
+    );
+    rtf_req.source_uri = Some(rtf_uri);
+    rtf_req.source_provider = Some(Arc::clone(&rtf_provider) as Arc<dyn SourceLocatorProvider>);
+
+    let tiny_stage_resolver = FormatLocatorResolver::new()
+        .with_stage_dir(&stage_dir)
+        .with_max_reveal_stage_bytes(64);
+    let single_rtf = tiny_stage_resolver.resolve(&rtf_req, &catalog, &key);
+    let batch_rtf = tiny_stage_resolver.resolve_batch(&[rtf_req], &catalog, &key, &|| false);
+    assert!(
+        matches!(single_rtf, ResolveOutcome::IoError(_)),
+        "single resolve must return staging IoError for oversized extensionless RTF, got {single_rtf:?}"
+    );
+    assert!(
+        matches!(batch_rtf.first(), Some(ResolveOutcome::IoError(_))),
+        "batch resolve must return staging IoError (no raw slice fallback), got {:?}",
+        batch_rtf.first()
+    );
 }

@@ -274,7 +274,126 @@ impl Default for ConnectorDiscoverContext {
     }
 }
 
-fn decode_percent_once(input: &str) -> String {
+const MAX_PERCENT_DECODE_ITERATIONS: usize = 16;
+
+const FORBIDDEN_JSON_KEYS: &[&str] = &[
+    "endpoint",
+    "endpoints",
+    "host",
+    "hosts",
+    "hostname",
+    "port",
+    "url",
+    "urls",
+    "base_url",
+    "seed_urls",
+    "server",
+    "auth",
+    "username",
+    "user",
+    "password",
+    "passwd",
+    "secret",
+    "secrets",
+    "token",
+    "access_key",
+    "secret_key",
+    "api_key",
+    "connection_string",
+    "dsn",
+    "credentials",
+];
+
+enum StrictJsonValue {
+    Null,
+    Bool,
+    Number,
+    String(String),
+    Array(Vec<StrictJsonValue>),
+    Object(Vec<(String, StrictJsonValue)>),
+}
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictJsonVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictJsonVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a valid JSON value without duplicate object keys")
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Null)
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Bool)
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Number)
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Number)
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::Number)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictJsonValue::String(v))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(StrictJsonValue::Array(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen = std::collections::HashSet::new();
+                let mut entries = Vec::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    if !seen.insert(k.clone()) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key '{k}'"
+                        )));
+                    }
+                    let v = map.next_value()?;
+                    entries.push((k, v));
+                }
+                Ok(StrictJsonValue::Object(entries))
+            }
+        }
+
+        deserializer.deserialize_any(StrictJsonVisitor)
+    }
+}
+
+fn decode_percent_once(input: &str) -> Result<String, std::string::FromUtf8Error> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -290,7 +409,7 @@ fn decode_percent_once(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out)
 }
 
 const fn hex_val(b: u8) -> Option<u8> {
@@ -302,19 +421,55 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn json_value_has_forbidden_control(value: &serde_json::Value) -> bool {
+fn validate_strict_json_value(
+    value: &StrictJsonValue,
+    field_name: &str,
+) -> Result<(), ConnectorOpError> {
     match value {
-        serde_json::Value::String(s) => s.contains('\0') || s.contains('\r') || s.contains('\n'),
-        serde_json::Value::Array(items) => items.iter().any(json_value_has_forbidden_control),
-        serde_json::Value::Object(map) => map.iter().any(|(k, v)| {
-            k.contains('\0')
-                || k.contains('\r')
-                || k.contains('\n')
-                || json_value_has_forbidden_control(v)
-        }),
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
-            false
+        StrictJsonValue::String(s) => {
+            if s.contains('\0') || s.contains('\r') || s.contains('\n') {
+                return Err(ConnectorOpError::InvalidArgument(format!(
+                    "{field_name} JSON object contains forbidden control character (NUL/CR/LF)"
+                )));
+            }
+            if s.contains("://") {
+                return Err(ConnectorOpError::InvalidArgument(format!(
+                    "{field_name} JSON object contains forbidden URI scheme"
+                )));
+            }
+            Ok(())
         }
+        StrictJsonValue::Array(items) => {
+            for item in items {
+                validate_strict_json_value(item, field_name)?;
+            }
+            Ok(())
+        }
+        StrictJsonValue::Object(entries) => {
+            for (k, v) in entries {
+                if k.contains('\0') || k.contains('\r') || k.contains('\n') {
+                    return Err(ConnectorOpError::InvalidArgument(format!(
+                        "{field_name} JSON object contains forbidden control character (NUL/CR/LF)"
+                    )));
+                }
+                if k.contains("://") {
+                    return Err(ConnectorOpError::InvalidArgument(format!(
+                        "{field_name} JSON object key contains forbidden URI scheme"
+                    )));
+                }
+                if FORBIDDEN_JSON_KEYS
+                    .iter()
+                    .any(|forbidden| k.eq_ignore_ascii_case(forbidden))
+                {
+                    return Err(ConnectorOpError::InvalidArgument(format!(
+                        "{field_name} JSON object contains forbidden key '{k}'"
+                    )));
+                }
+                validate_strict_json_value(v, field_name)?;
+            }
+            Ok(())
+        }
+        StrictJsonValue::Null | StrictJsonValue::Bool | StrictJsonValue::Number => Ok(()),
     }
 }
 
@@ -324,24 +479,25 @@ fn check_path_key_safe(key: &str, field_name: &str) -> Result<bool, ConnectorOpE
             "{field_name} contains forbidden control character (NUL/CR/LF)"
         )));
     }
-    // Structured DB/NoSQL JSON object keys are validated for raw and JSON-escaped NUL/CRLF.
+    // Structured DB/NoSQL JSON object keys are validated strictly (no duplicate keys, no
+    // leading/trailing whitespace, no NUL/CRLF, no forbidden endpoint/credential keys, no URI schemes).
     let trimmed = key.trim();
-    if trimmed.starts_with('{') {
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && val.is_object()
+    {
         if key != trimmed {
             return Err(ConnectorOpError::InvalidArgument(format!(
                 "{field_name} JSON object key must not have leading or trailing whitespace"
             )));
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && val.is_object()
-        {
-            if json_value_has_forbidden_control(&val) {
-                return Err(ConnectorOpError::InvalidArgument(format!(
-                    "{field_name} JSON object contains forbidden control character (NUL/CR/LF)"
-                )));
-            }
-            return Ok(true);
-        }
+        let strict: StrictJsonValue = serde_json::from_str(trimmed).map_err(|err| {
+            ConnectorOpError::InvalidArgument(format!(
+                "{field_name} JSON object is invalid or contains duplicate keys: {err}"
+            ))
+        })?;
+        validate_strict_json_value(&strict, field_name)?;
+        return Ok(true);
     }
 
     let check_variant = |candidate: &str| -> Result<(), ConnectorOpError> {
@@ -355,14 +511,15 @@ fn check_path_key_safe(key: &str, field_name: &str) -> Result<bool, ConnectorOpE
                 "{field_name} contains forbidden backslash"
             )));
         }
-        if candidate.starts_with("//") {
+        if candidate.contains("//") {
             return Err(ConnectorOpError::InvalidArgument(format!(
-                "{field_name} contains forbidden UNC/scheme-relative prefix"
+                "{field_name} contains forbidden '//' sequence"
             )));
         }
-        if candidate.len() >= 2
-            && candidate.as_bytes()[0].is_ascii_alphabetic()
-            && candidate.as_bytes()[1] == b':'
+        let drive_trimmed = candidate.trim_start_matches(|c: char| c == '/' || c.is_whitespace());
+        if drive_trimmed.len() >= 2
+            && drive_trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && drive_trimmed.as_bytes()[1] == b':'
         {
             return Err(ConnectorOpError::InvalidArgument(format!(
                 "{field_name} contains forbidden drive prefix"
@@ -389,13 +546,35 @@ fn check_path_key_safe(key: &str, field_name: &str) -> Result<bool, ConnectorOpE
         Ok(())
     };
 
-    // Decode percent-encoding to a fixed point (each `%XX` replacement strictly shrinks length).
+    // Decode percent-encoding to a bounded fixed point.
     let mut current = key.to_owned();
+    let mut iterations = 0usize;
     loop {
         check_variant(&current)?;
-        let next = decode_percent_once(&current);
+        if iterations > 0 {
+            let decoded_trimmed = current.trim();
+            if decoded_trimmed.starts_with('{')
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(decoded_trimmed)
+                && val.is_object()
+            {
+                return Err(ConnectorOpError::InvalidArgument(format!(
+                    "{field_name} contains percent-encoded JSON object"
+                )));
+            }
+        }
+        let next = decode_percent_once(&current).map_err(|_| {
+            ConnectorOpError::InvalidArgument(format!(
+                "{field_name} contains invalid UTF-8 after percent-decoding"
+            ))
+        })?;
         if next == current {
             break;
+        }
+        iterations += 1;
+        if iterations > MAX_PERCENT_DECODE_ITERATIONS {
+            return Err(ConnectorOpError::InvalidArgument(format!(
+                "{field_name} contains excessive nested percent-encoding"
+            )));
         }
         current = next;
     }
@@ -440,9 +619,9 @@ pub(crate) fn validate_and_normalize_selected_roots_with_json(
 
     let mut deduped: Vec<(String, bool)> = Vec::with_capacity(roots.len());
     for root in roots {
-        if root.is_empty() {
+        if root.trim().is_empty() {
             return Err(ConnectorOpError::InvalidArgument(String::from(
-                "selected_roots must not contain empty strings",
+                "selected_roots must not contain empty or whitespace-only strings",
             )));
         }
         if deduped.iter().any(|(existing, _)| existing == root) {
@@ -520,6 +699,11 @@ pub fn validate_and_normalize_list_request(
     if let Some(parent_key) = req.parent_key.as_deref()
         && !parent_key.is_empty()
     {
+        if parent_key.trim().is_empty() {
+            return Err(ConnectorOpError::InvalidArgument(String::from(
+                "parent_key must not be whitespace-only",
+            )));
+        }
         let _ = check_path_key_safe(parent_key, "parent_key")?;
     }
     Ok(if req.page_size == 0 {

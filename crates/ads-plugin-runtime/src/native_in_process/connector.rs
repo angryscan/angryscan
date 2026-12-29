@@ -1,4 +1,4 @@
-//! In-process v1.4 `Connector` plugin instance (`NativeConnectorInstance`), handle (`NativeConnectorHandle`), and FFI trampolines.
+//! In-process v1.4/v1.5 `Connector` plugin instance (`NativeConnectorInstance`), handle (`NativeConnectorHandle`), and FFI trampolines.
 
 use std::ffi::{c_char, c_void};
 use std::fmt;
@@ -1267,6 +1267,12 @@ unsafe extern "C" fn list_children_on_entry_cb(
                     return 0;
                 }
             };
+        if opaque_key.is_empty() {
+            state.error = Some(ConnectorOpError::InvalidArgument(String::from(
+                "list_children entry opaque_key must not be empty",
+            )));
+            return 0;
+        }
         // SAFETY: Same as above.
         let display_name =
             match unsafe { decode_utf8_required(entry.display_name_utf8, entry.display_name_len) } {
@@ -1278,6 +1284,12 @@ unsafe extern "C" fn list_children_on_entry_cb(
                     return 0;
                 }
             };
+        if display_name.is_empty() {
+            state.error = Some(ConnectorOpError::InvalidArgument(String::from(
+                "list_children entry display_name must not be empty",
+            )));
+            return 0;
+        }
 
         state.entries.push(ConnectorChildEntry {
             kind,
@@ -1690,5 +1702,77 @@ mod tests {
             state.next_cursor, None,
             "overflowing on_entry must clear any previously recorded next_cursor"
         );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn list_children_on_entry_rejects_empty_opaque_key_and_display_name() {
+        let non_empty = b"valid";
+        let empty = b"";
+
+        // Empty opaque_key
+        let bad_key_entry = AdsConnectorChildEntryV1_5 {
+            struct_size: ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE,
+            entry_kind: ads_plugin::ADS_CONNECTOR_CHILD_KIND_DIR,
+            has_children_hint: ads_plugin::ADS_CONNECTOR_HAS_CHILDREN_TRUE,
+            has_item_count_hint: 0,
+            has_size_bytes: 0,
+            _reserved0: 0,
+            _reserved1: 0,
+            item_count_hint: 0,
+            size_bytes: 0,
+            opaque_key_utf8: empty.as_ptr().cast::<c_char>(),
+            opaque_key_len: 0,
+            display_name_utf8: non_empty.as_ptr().cast::<c_char>(),
+            display_name_len: non_empty.len(),
+        };
+        let mut state = ListChildrenCallbackState {
+            entries: Vec::new(),
+            max_entries: 10,
+            next_cursor: None,
+            truncated: false,
+            overflowed: false,
+            cancel: None,
+            error: None,
+        };
+        let keep_going = unsafe {
+            list_children_on_entry_cb((&raw mut state).cast::<c_void>(), &raw const bad_key_entry)
+        };
+        assert_eq!(keep_going, 0);
+        assert!(matches!(
+            state.error,
+            Some(ConnectorOpError::InvalidArgument(_))
+        ));
+        assert_eq!(state.entries.len(), 0);
+
+        // Empty display_name
+        let bad_name_entry = AdsConnectorChildEntryV1_5 {
+            opaque_key_utf8: non_empty.as_ptr().cast::<c_char>(),
+            opaque_key_len: non_empty.len(),
+            display_name_utf8: empty.as_ptr().cast::<c_char>(),
+            display_name_len: 0,
+            ..bad_key_entry
+        };
+        let mut state2 = ListChildrenCallbackState {
+            entries: Vec::new(),
+            max_entries: 10,
+            next_cursor: None,
+            truncated: false,
+            overflowed: false,
+            cancel: None,
+            error: None,
+        };
+        let keep_going2 = unsafe {
+            list_children_on_entry_cb(
+                (&raw mut state2).cast::<c_void>(),
+                &raw const bad_name_entry,
+            )
+        };
+        assert_eq!(keep_going2, 0);
+        assert!(matches!(
+            state2.error,
+            Some(ConnectorOpError::InvalidArgument(_))
+        ));
+        assert_eq!(state2.entries.len(), 0);
     }
 }

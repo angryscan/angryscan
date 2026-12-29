@@ -2003,6 +2003,34 @@ fn v1_5_connector_selected_roots_fail_closed_subsumption_and_traversal_rejection
         r#" {"bucket":"other-bucket","host":"169.254.169.254"}"#,
         "\t{\"database\":\"other_db\"}",
         r#"{"database":"prod"} "#,
+        // Round 1 audit regressions:
+        "   ",
+        "\t  ",
+        "hr//secret",
+        "a/b//c",
+        "/C:/Windows/System32",
+        "///D:/secret",
+        " C:/Windows/System32",
+        "\tC:/Windows",
+        "hr/%ff/bad",
+        "hr/%c0%af/bad",
+        // Duplicate JSON keys (top-level & nested)
+        r#"{"schema":"a\u0000","schema":"safe"}"#,
+        r#"{"schema":"public","nested":{"k":"1","k":"2"}}"#,
+        // Forbidden JSON keys (case-insensitive)
+        r#"{"endpoint":"internal"}"#,
+        r#"{"HOST":"169.254.169.254"}"#,
+        r#"{"Password":"secret"}"#,
+        r#"{"dsn":"pg"}"#,
+        r#"{"nested":{"Credentials":"x"}}"#,
+        r#"{"api_key":"abc"}"#,
+        // URI scheme in JSON string value or key
+        r#"{"schema":"https://evil.host/x"}"#,
+        r#"{"items":["smb://server/share"]}"#,
+        r#"{"https://evil.host/x":"v"}"#,
+        // Percent-encoded JSON object smuggling
+        "%7B%22host%22%3A%22evil%22%7D",
+        "%257B%2522schema%2522%253A%2522public%2522%257D",
     ];
     for bad in bad_roots {
         let err = validate_and_normalize_selected_roots(&[String::from(bad)])
@@ -2012,6 +2040,34 @@ fn v1_5_connector_selected_roots_fail_closed_subsumption_and_traversal_rejection
             "expected InvalidArgument for {bad:?}, got {err:?}"
         );
     }
+
+    // Excessive nested percent-encoding (> 16 iterations) must be rejected
+    let mut deeply_encoded = String::from("a");
+    for _ in 0..17 {
+        deeply_encoded = deeply_encoded.replace('%', "%25");
+        if deeply_encoded == "a" {
+            deeply_encoded = String::from("%61");
+        }
+    }
+    assert!(matches!(
+        validate_and_normalize_selected_roots(&[deeply_encoded]),
+        Err(ConnectorOpError::InvalidArgument(_))
+    ));
+
+    // Non-JSON folder name starting with '{' (e.g. {GUID}) is still accepted as a path
+    let guid_norm = validate_and_normalize_selected_roots(&[String::from("{GUID}/docs")])
+        .expect("non-JSON {GUID} path must be accepted");
+    assert_eq!(guid_norm, vec![String::from("{GUID}/docs")]);
+
+    // Whitespace-only parent_key must be rejected in validate_and_normalize_list_request
+    let ws_req = ConnectorListRequest {
+        parent_key: Some(String::from("   ")),
+        ..ConnectorListRequest::default()
+    };
+    assert!(matches!(
+        ads_plugin_runtime::validate_and_normalize_list_request(&ws_req),
+        Err(ConnectorOpError::InvalidArgument(_))
+    ));
 
     // 6. Reject > 256 roots and > 64 KiB serialized JSON
     let too_many: Vec<String> = (0..257).map(|i| format!("dir_{i}/")).collect();

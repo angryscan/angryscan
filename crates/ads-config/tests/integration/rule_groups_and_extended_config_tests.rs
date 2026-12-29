@@ -1141,19 +1141,22 @@ fn gate1_selected_roots_display_name_and_profiles_cleanup_lock_invariants() {
     assert_eq!(rebuilt[0].scan_ulid, valid_ulid);
     assert_eq!(rebuilt[0].display_name.as_deref(), Some("Valid Scan"));
 
-    // 3. F6: cleanup_orphaned_temp_files skips profiles_dir when rules_dir is missing or symlinked
-    //        (never cleans profiles_dir without holding .rules.lock).
+    // 3. F6 + Round 1 audit: cleanup_orphaned_temp_files cleans profiles_dir when rules_dir is
+    //        missing (older M2/M3 workspaces), skips profiles_dir when rules_dir is a symlink,
+    //        and coordinates via .rules.lock when rules_dir is a real directory.
     let orphan_profile_tmp = store.paths().profiles_dir().join(".tmp-orphan-profile");
     fs::write(&orphan_profile_tmp, "tmp").expect("write orphan profile tmp");
     fs::remove_dir_all(store.paths().rules_dir()).expect("remove rules_dir");
-    store
+    let missing_report = store
         .cleanup_orphaned_temp_files()
         .expect("cleanup without rules_dir");
     assert!(
-        orphan_profile_tmp.exists(),
-        "profiles_dir must not be cleaned without acquiring .rules.lock when rules_dir is missing"
+        !orphan_profile_tmp.exists(),
+        "profiles_dir must be cleaned on older M2/M3 workspaces where rules_dir does not exist"
     );
+    assert!(missing_report.removed_temp_files >= 1);
 
+    fs::write(&orphan_profile_tmp, "tmp").expect("rewrite orphan profile tmp");
     #[cfg(unix)]
     {
         let external_rules = temp.path().join("external_rules");

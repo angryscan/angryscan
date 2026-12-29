@@ -536,7 +536,10 @@ enum OpenedBatchSource {
         head_len: usize,
     },
     SliceOnly,
-    IoError(String),
+    IoError {
+        message: String,
+        allow_slice_fallback: bool,
+    },
 }
 
 impl FormatLocatorResolver {
@@ -796,13 +799,18 @@ impl FormatLocatorResolver {
                         head_len: 0,
                     }
                 }
-                Err(err) => OpenedBatchSource::IoError(err.to_string()),
+                Err(err) => OpenedBatchSource::IoError {
+                    message: err.to_string(),
+                    allow_slice_fallback: false,
+                },
             });
         }
 
         let source = match opened_source.as_ref().expect("initialized above") {
             OpenedBatchSource::RandomAccess { source, .. } => source,
-            OpenedBatchSource::IoError(msg) => return ResolveOutcome::IoError(msg.clone()),
+            OpenedBatchSource::IoError { message, .. } => {
+                return ResolveOutcome::IoError(message.clone());
+            }
             OpenedBatchSource::SliceOnly => return ResolveOutcome::UnsupportedLocator,
         };
 
@@ -924,8 +932,11 @@ impl FormatLocatorResolver {
                 catalog,
                 keys,
             ),
-            OpenedBatchSource::IoError(msg) => {
-                if msg != REVEAL_CANCELLED_MESSAGE && is_top_level_byte_range && !has_format_ext {
+            OpenedBatchSource::IoError {
+                message,
+                allow_slice_fallback,
+            } => {
+                if *allow_slice_fallback && is_top_level_byte_range && !has_format_ext {
                     return ads_reveal::resolve_with_source_provider(
                         req.source_provider.as_deref(),
                         uri,
@@ -934,11 +945,12 @@ impl FormatLocatorResolver {
                         keys,
                     );
                 }
-                ResolveOutcome::IoError(msg.clone())
+                ResolveOutcome::IoError(message.clone())
             }
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn open_remote_batch_source(
         &self,
         provider: &Arc<dyn SourceLocatorProvider>,
@@ -948,7 +960,10 @@ impl FormatLocatorResolver {
         cancel: &dyn Fn() -> bool,
     ) -> OpenedBatchSource {
         if cancel() {
-            return OpenedBatchSource::IoError(String::from(REVEAL_CANCELLED_MESSAGE));
+            return OpenedBatchSource::IoError {
+                message: String::from(REVEAL_CANCELLED_MESSAGE),
+                allow_slice_fallback: false,
+            };
         }
 
         // 1. Prefer random-access SourceByteReader when content_len + read_at are available.
@@ -981,15 +996,28 @@ impl FormatLocatorResolver {
                         };
                     }
                     Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
-                    Err(err) => return OpenedBatchSource::IoError(err.to_string()),
+                    Err(err) => {
+                        return OpenedBatchSource::IoError {
+                            message: err.to_string(),
+                            allow_slice_fallback: true,
+                        };
+                    }
                 }
             }
             Ok(None) | Err(SourceProviderError::UnsupportedLocator) => {}
-            Err(SourceProviderError::Io(msg)) => return OpenedBatchSource::IoError(msg),
+            Err(SourceProviderError::Io(msg)) => {
+                return OpenedBatchSource::IoError {
+                    message: msg,
+                    allow_slice_fallback: true,
+                };
+            }
         }
 
         if cancel() {
-            return OpenedBatchSource::IoError(String::from(REVEAL_CANCELLED_MESSAGE));
+            return OpenedBatchSource::IoError {
+                message: String::from(REVEAL_CANCELLED_MESSAGE),
+                allow_slice_fallback: false,
+            };
         }
 
         // 2. Fallback to bounded sequential temp staging into private stage_dir.
@@ -1003,7 +1031,10 @@ impl FormatLocatorResolver {
                         if !group_has_structured && !has_format_ext {
                             return OpenedBatchSource::SliceOnly;
                         }
-                        return OpenedBatchSource::IoError(err.to_string());
+                        return OpenedBatchSource::IoError {
+                            message: err.to_string(),
+                            allow_slice_fallback: true,
+                        };
                     }
                 };
 
@@ -1029,11 +1060,17 @@ impl FormatLocatorResolver {
                         head,
                         head_len,
                     },
-                    Err(msg) => OpenedBatchSource::IoError(msg),
+                    Err(msg) => OpenedBatchSource::IoError {
+                        message: msg,
+                        allow_slice_fallback: false,
+                    },
                 }
             }
             Ok(None) | Err(SourceProviderError::UnsupportedLocator) => OpenedBatchSource::SliceOnly,
-            Err(SourceProviderError::Io(msg)) => OpenedBatchSource::IoError(msg),
+            Err(SourceProviderError::Io(msg)) => OpenedBatchSource::IoError {
+                message: msg,
+                allow_slice_fallback: true,
+            },
         }
     }
 }

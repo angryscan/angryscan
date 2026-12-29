@@ -1,10 +1,10 @@
 //! Read-only format-aware resolvers for `XLSX`, `ODS`, `DOCX`, `PPTX`, `ODT`, `ODP`, `RTF`, and `PDF`.
 
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use ads_mem::{BufferLease, LeaseOutcome};
+use ads_mem::{BufferLease, ContainerQuotaGuard, LeaseOutcome};
 use ads_reveal::{
     LedgerMasterKey, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta,
     ResolvedLocatorSpan, SpanVerifyStatus, has_trailing_utf8_span, is_external_analyzer_locator,
@@ -12,7 +12,7 @@ use ads_reveal::{
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event as XmlEvent;
 use tempfile::NamedTempFile;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use ads_extract::archive::ContainerQuotaState;
 use ads_extract::context::ExtractContext;
@@ -369,6 +369,7 @@ pub(crate) fn resolve_xlsx_cell(
 
 const MAX_BATCH_XML_DEPTH: usize = 256;
 const INITIAL_BATCH_SST_LEASE_BYTES: u64 = 64 * 1024;
+const SPILL_WRITE_BUF_CAP: usize = 64 * 1024;
 
 enum BatchXlsxSstBacking {
     InMemory {
@@ -391,7 +392,8 @@ enum BatchXlsxSstBuilder {
     },
     Spilled {
         spans: Vec<(u64, usize)>,
-        writer: BufWriter<NamedTempFile>,
+        tmp: NamedTempFile,
+        buf: Zeroizing<Vec<u8>>,
         offset: u64,
     },
 }
@@ -418,7 +420,8 @@ impl BatchXlsxSstBuilder {
             create_private_stage_file(stage_dir, "ads-reveal-sst-").map_err(ExtractError::Io)?;
         Ok(Self::Spilled {
             spans: Vec::new(),
-            writer: BufWriter::with_capacity(64 * 1024, tmp),
+            tmp,
+            buf: Zeroizing::new(Vec::with_capacity(SPILL_WRITE_BUF_CAP)),
             offset: 0,
         })
     }
@@ -488,14 +491,27 @@ impl BatchXlsxSstBuilder {
     fn write_spilled_entry(&mut self, entry: &Zeroizing<String>) -> Result<(), ExtractError> {
         let Self::Spilled {
             spans,
-            writer,
+            tmp,
+            buf,
             offset,
         } = self
         else {
             unreachable!();
         };
         let bytes = entry.as_bytes();
-        writer.write_all(bytes)?;
+        if buf.len().saturating_add(bytes.len()) > SPILL_WRITE_BUF_CAP {
+            if !buf.is_empty() {
+                tmp.write_all(buf)?;
+                buf.zeroize();
+            }
+            if bytes.len() >= SPILL_WRITE_BUF_CAP {
+                tmp.write_all(bytes)?;
+            } else {
+                buf.extend_from_slice(bytes);
+            }
+        } else {
+            buf.extend_from_slice(bytes);
+        }
         let start = *offset;
         let len = bytes.len();
         *offset = offset.saturating_add(len as u64);
@@ -515,13 +531,16 @@ impl BatchXlsxSstBuilder {
             }),
             Self::Spilled {
                 spans,
-                mut writer,
+                mut tmp,
+                mut buf,
                 offset,
             } => {
-                writer.flush()?;
-                let tmp = writer
-                    .into_inner()
-                    .map_err(|e| ExtractError::Io(e.into_error().to_string()))?;
+                if !buf.is_empty() {
+                    tmp.write_all(&buf)?;
+                    buf.zeroize();
+                }
+                tmp.flush()?;
+                drop(buf);
                 let read_file = tmp.reopen()?;
                 Ok(BatchXlsxSst {
                     backing: BatchXlsxSstBacking::Spilled {
@@ -992,14 +1011,28 @@ pub(crate) fn resolve_xlsx_cell_with_batch_sst(
 
     let sst_ref: Option<&BatchXlsxSst> = if needs_sst {
         if sst_slot.is_none() {
-            match BatchXlsxSst::load(archive, quota, ctx, stage_dir, cancel) {
+            let sst_session = Arc::new(std::sync::Mutex::new(
+                ContainerQuotaGuard::new(quota.limits).session(),
+            ));
+            let mut sst_ctx = ExtractContext::new(Arc::clone(&ctx.governor))
+                .with_container_limits(quota.limits)
+                .with_quota_session(sst_session);
+            sst_ctx.depth = ctx.depth;
+            sst_ctx.cancel = ctx.cancel;
+            let sst_load_res = ContainerQuotaState::from_context(&sst_ctx).and_then(|sst_quota| {
+                BatchXlsxSst::load(archive, &sst_quota, &sst_ctx, stage_dir, cancel)
+            });
+            match sst_load_res {
                 Ok(sst) => *sst_slot = Some(Ok(sst)),
                 Err(ExtractError::Cancelled) => {
                     return ResolveOutcome::IoError(String::from(
                         ads_reveal::REVEAL_CANCELLED_MESSAGE,
                     ));
                 }
-                Err(e) => *sst_slot = Some(Err(e.to_string())),
+                Err(e @ (ExtractError::Corrupt(_) | ExtractError::Quota(_))) => {
+                    *sst_slot = Some(Err(e.to_string()));
+                }
+                Err(e) => return ResolveOutcome::IoError(e.to_string()),
             }
         }
         match sst_slot.as_ref().expect("initialized above") {
@@ -1413,5 +1446,259 @@ pub(crate) fn resolve_pdf_page_from_source(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use ads_extract::ZipWriter;
+    use ads_mem::{AntiBombLimits, ContainerQuotaGuard, MemoryGovernor, MemoryProfile};
+    use ads_reveal::{UserSigBoundary, UserSignatureSpec};
+    use ads_types::{Locator, LocatorSegment, NORMALIZER_VERSION_V1};
+
+    struct BytesSource(Vec<u8>);
+
+    impl RandomAccessSource for BytesSource {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let start = usize::try_from(offset).unwrap_or(self.0.len());
+            if start >= self.0.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.0.len() - start);
+            buf[..n].copy_from_slice(&self.0[start..start + n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn resolve_xlsx_cell_with_batch_sst_does_not_poison_slot_on_quota_error() {
+        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let sst_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>SECRET_SST_TOKEN_999</t></si><si><t>{}</t></si></sst>"#,
+            "P".repeat(2048)
+        );
+
+        let mut zw = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zw.write_stored_bytes("xl/worksheets/sheet1.xml", None, sheet_xml)
+            .expect("write sheet1");
+        zw.write_stored_bytes("xl/sharedStrings.xml", None, sst_xml.as_bytes())
+            .expect("write sharedStrings");
+        let zip_bytes = zw.finish().expect("finish zip").into_inner();
+
+        let source: Arc<dyn RandomAccessSource> = Arc::new(BytesSource(zip_bytes));
+        let archive = ZipArchive::open(source).expect("open zip");
+
+        let key = LedgerMasterKey::from_bytes([0x44; 32]);
+        let hmac = key.compute_value_hmac(
+            "user.sst_tok",
+            NORMALIZER_VERSION_V1,
+            b"SECRET_SST_TOKEN_999",
+        );
+        let loc = Locator::new(
+            "book.xlsx",
+            vec![
+                LocatorSegment::ArchiveEntry {
+                    path: String::from("xl/worksheets/sheet1.xml"),
+                },
+                LocatorSegment::SpreadsheetCell {
+                    sheet: String::from("Sheet1"),
+                    row: 1,
+                    col: 1,
+                },
+            ],
+        );
+        let req = ResolveLocatorRequest::new(
+            Path::new("book.xlsx"),
+            &loc,
+            "user.sst_tok",
+            *key.key_id(),
+            hmac,
+        );
+        let sig = UserSignatureSpec {
+            key: String::from("user.sst_tok"),
+            literal: String::from("SECRET_SST_TOKEN_999"),
+            boundary_mode: UserSigBoundary::WholeWord,
+            case_insensitive: false,
+            mask_default: ads_mask::MaskConfig::default(),
+        };
+        let rule = CatalogRule::UserSignature(&sig);
+
+        let mut sst_slot: Option<Result<BatchXlsxSst, String>> = None;
+
+        // 1. Prior worksheet consumption in `quota` must NOT cause SST load to fail when
+        //    `sharedStrings.xml` itself fits within `quota.limits` (isolated fresh SST quota).
+        let fit_limits = AntiBombLimits {
+            max_expanded_bytes: (sst_xml.len() as u64) + 128,
+            ..AntiBombLimits::default()
+        };
+        let fit_gov = Arc::new(
+            MemoryGovernor::new(MemoryProfile::Balanced, 64 * 1024 * 1024, None, 1)
+                .with_anti_bomb_limits(fit_limits),
+        );
+        let fit_session = Arc::new(Mutex::new(ContainerQuotaGuard::new(fit_limits).session()));
+        // Simulate a prior worksheet having already consumed nearly all of the shared quota budget.
+        fit_session
+            .lock()
+            .unwrap()
+            .record_expansion(0, 100, (sst_xml.len() as u64) - 256)
+            .expect("pre-consume quota");
+        let fit_ctx = ExtractContext::new(fit_gov)
+            .with_container_limits(fit_limits)
+            .with_quota_session(fit_session);
+        let fit_quota = ContainerQuotaState::from_context(&fit_ctx).expect("fit quota");
+
+        let resolved = resolve_xlsx_cell_with_batch_sst(
+            &archive,
+            &mut sst_slot,
+            None,
+            &|| false,
+            "xl/worksheets/sheet1.xml",
+            "Sheet1",
+            1,
+            1,
+            None,
+            None,
+            &fit_quota,
+            &fit_ctx,
+            &req,
+            rule,
+            &key,
+        );
+        match resolved {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified);
+                assert_eq!(span.matched_value.as_str(), "SECRET_SST_TOKEN_999");
+            }
+            other => panic!("expected Verified with isolated SST quota, got {other:?}"),
+        }
+        assert!(
+            matches!(sst_slot, Some(Ok(_))),
+            "sst_slot must cache Ok(sst)"
+        );
+
+        // 2. When `sharedStrings.xml` ITSELF exceeds `quota.limits`, Quota error is cached once
+        //    so subsequent cells in the batch do not re-decompress it N times.
+        let mut bomb_slot: Option<Result<BatchXlsxSst, String>> = None;
+        let tight_limits = AntiBombLimits {
+            max_expanded_bytes: 512,
+            ..AntiBombLimits::default()
+        };
+        let tight_gov = Arc::new(
+            MemoryGovernor::new(MemoryProfile::Balanced, 64 * 1024 * 1024, None, 1)
+                .with_anti_bomb_limits(tight_limits),
+        );
+        let tight_session = Arc::new(Mutex::new(ContainerQuotaGuard::new(tight_limits).session()));
+        let tight_ctx = ExtractContext::new(tight_gov)
+            .with_container_limits(tight_limits)
+            .with_quota_session(tight_session);
+        let tight_quota = ContainerQuotaState::from_context(&tight_ctx).expect("tight quota");
+
+        let bomb_res = resolve_xlsx_cell_with_batch_sst(
+            &archive,
+            &mut bomb_slot,
+            None,
+            &|| false,
+            "xl/worksheets/sheet1.xml",
+            "Sheet1",
+            1,
+            1,
+            None,
+            None,
+            &tight_quota,
+            &tight_ctx,
+            &req,
+            rule,
+            &key,
+        );
+        assert!(
+            matches!(bomb_res, ResolveOutcome::IoError(_)),
+            "oversized sharedStrings.xml must fail SST load, got {bomb_res:?}"
+        );
+        assert!(
+            matches!(bomb_slot, Some(Err(_))),
+            "deterministic over-limit sharedStrings.xml Quota error must be cached in sst_slot"
+        );
+    }
+
+    #[test]
+    fn batch_xlsx_sst_builder_spilled_roundtrips_across_buffer_boundary_and_large_entries() {
+        use ads_mem::{MemoryPlan, PoolCapacities};
+
+        // Zero container_state pool forces LeaseOutcome::SpillToDisk immediately in BatchXlsxSstBuilder::new.
+        let plan = MemoryPlan {
+            profile: MemoryProfile::Balanced,
+            host_ram_bytes: 16 * 1024 * 1024,
+            cgroup_v2_max_bytes: None,
+            effective_ceiling_bytes: 16 * 1024 * 1024,
+            total_budget_bytes: 4 * 1024 * 1024,
+            pools: PoolCapacities {
+                compute_scratch: 1024 * 1024,
+                chunk_slab_arena: 1024 * 1024,
+                container_state: 0,
+                findings_stream: 1024 * 1024,
+            },
+            io_threads: 1,
+            cpu_threads: 1,
+            container_admission_slots: 1,
+        };
+        let gov = Arc::new(MemoryGovernor::from_plan(plan));
+        let ctx = ExtractContext::new(gov);
+        let stage_dir = tempfile::tempdir().expect("stage tempdir");
+
+        let mut builder =
+            BatchXlsxSstBuilder::new(&ctx, Some(stage_dir.path())).expect("new spilled builder");
+        assert!(
+            matches!(builder, BatchXlsxSstBuilder::Spilled { .. }),
+            "zero container_state budget must force Spilled backing"
+        );
+
+        let mut expected: Vec<String> = Vec::new();
+        // 1. Multiple small entries crossing the 64 KiB SPILL_WRITE_BUF_CAP boundary (forces flush + zeroize).
+        for i in 0..80 {
+            let s = format!("entry-{i:03}-{}", "a".repeat(1024));
+            expected.push(s.clone());
+            builder
+                .push(Zeroizing::new(s), &ctx, Some(stage_dir.path()))
+                .expect("push small entry");
+        }
+        // 2. Single large entry >= SPILL_WRITE_BUF_CAP (direct write bypassing buf).
+        let huge = format!("HUGE-{}", "Z".repeat(SPILL_WRITE_BUF_CAP + 1234));
+        expected.push(huge.clone());
+        builder
+            .push(Zeroizing::new(huge), &ctx, Some(stage_dir.path()))
+            .expect("push huge entry");
+        // 3. Trailing small entry flushed in finish().
+        let tail = String::from("trailing-secret-entry");
+        expected.push(tail.clone());
+        builder
+            .push(Zeroizing::new(tail), &ctx, Some(stage_dir.path()))
+            .expect("push tail entry");
+
+        let sst = builder.finish().expect("finish spilled sst");
+        assert!(
+            matches!(sst.backing, BatchXlsxSstBacking::Spilled { .. }),
+            "finished SST must remain Spilled"
+        );
+        for (idx, exp) in expected.iter().enumerate() {
+            let got = sst
+                .get(idx)
+                .expect("read spilled entry")
+                .expect("entry present");
+            assert_eq!(got.as_str(), exp.as_str(), "mismatch at SST index {idx}");
+        }
+        assert!(sst.get(expected.len()).expect("oob get").is_none());
     }
 }

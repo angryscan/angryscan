@@ -1,5 +1,5 @@
 //! Safe Rust SDK and `export_native_plugin!` macro for Angry Data Scanner `ADS_ABI_V1`
-//! (v1.1–v1.4) native plugins.
+//! (v1.1–v1.5) native plugins.
 //!
 //! # Architecture & Safety
 //! - `unsafe_code = "deny"` across the crate; `#[allow(unsafe_code)]` is strictly isolated to

@@ -83,15 +83,26 @@ pub(crate) fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     write_atomic_bytes(path, content.as_bytes())
 }
 
-/// Atomically serializes `value` as pretty TOML and persists it to `path` with `0o600`/DACL permissions.
-pub(crate) fn write_toml_atomic_restricted<T: Serialize>(
+/// Atomically serializes `value` as pretty TOML and persists it to `path` with `0o600`/DACL
+/// permissions, rejecting payloads larger than `max_bytes` before creating any temp file.
+pub(crate) fn write_toml_atomic_restricted_bounded<T: Serialize>(
     path: &Path,
     temp_prefix: &str,
     value: &T,
+    max_bytes: usize,
 ) -> Result<(), ConfigError> {
     let content = toml::to_string_pretty(value).map_err(|err| ConfigError::TomlSerialize {
         message: err.to_string(),
     })?;
+    if content.len() > max_bytes {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!(
+                "serialized file '{}' size ({} bytes) exceeds maximum {max_bytes} bytes",
+                path.display(),
+                content.len()
+            ),
+        });
+    }
     write_atomic_restricted_bytes(path, temp_prefix, content.as_bytes())
 }
 
@@ -412,4 +423,47 @@ fn is_symlink_loop_error(err: &io::Error) -> bool {
     }
     let _ = err;
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Serialize;
+    use tempfile::TempDir;
+
+    #[derive(Serialize)]
+    struct DummyToml {
+        payload: String,
+    }
+
+    #[test]
+    fn write_toml_atomic_restricted_bounded_rejects_oversized_without_clobbering() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("allowlist.toml");
+        let initial = DummyToml {
+            payload: String::from("ok"),
+        };
+        write_toml_atomic_restricted_bounded(&path, ".tmp_allowlist_", &initial, 1024)
+            .expect("write initial");
+        let before = fs::read(&path).expect("read initial");
+
+        let oversized = DummyToml {
+            payload: "x".repeat(256),
+        };
+        let err = write_toml_atomic_restricted_bounded(&path, ".tmp_allowlist_", &oversized, 64)
+            .expect_err("oversized TOML write must fail");
+        assert!(matches!(err, ConfigError::InvalidConfig { .. }));
+        assert_eq!(fs::read(&path).expect("read after"), before);
+
+        let leftover_temps: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".tmp_allowlist_"))
+            })
+            .collect();
+        assert!(leftover_temps.is_empty(), "no temp file should be created");
+    }
 }

@@ -16,11 +16,14 @@ use serde::{Deserialize, Serialize};
 use crate::allowlist::ALLOWLIST_TEMP_PREFIX;
 use crate::atomic::{try_acquire_restricted_exclusive_lock, write_json_atomic};
 use crate::error::ConfigError;
+use crate::model::validate_optional_display_name;
+use crate::paths::{WorkspacePaths, validate_safe_id};
 
 const TRIAGE_TEMP_PREFIX: &str = ".tmp_triage_";
 const TRIAGE_LOCK_FILE_NAME: &str = ".triage.lock";
-use crate::model::validate_optional_display_name;
-use crate::paths::{WorkspacePaths, validate_safe_id};
+const MASK_STAGE_ORPHAN_GRACE: Duration = Duration::from_secs(60);
+const REVEAL_STAGE_FILE_PREFIX: &str = "ads-reveal-stage-";
+const REVEAL_SST_FILE_PREFIX: &str = "ads-reveal-sst-";
 
 /// Current schema version for `scans/index.json`.
 pub const SCAN_INDEX_SCHEMA_VERSION: u32 = 1;
@@ -288,13 +291,20 @@ pub(crate) fn cleanup_orphaned_temp_files(
     }
 
     let rules_dir = paths.rules_dir();
-    let rules_lock = paths.rules_lock_file();
-    if is_real_dir(&rules_dir)
-        && let Some(_exclusive) = FileLockGuard::try_acquire_exclusive(&rules_lock)
-            .map_err(|err| ConfigError::io(&rules_lock, err))?
-    {
-        report.removed_temp_files += remove_temp_files_in_dir(&rules_dir)?;
-        report.removed_temp_files += remove_temp_files_in_dir(&paths.profiles_dir())?;
+    match fs::symlink_metadata(&rules_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            let rules_lock = paths.rules_lock_file();
+            if let Some(_exclusive) = FileLockGuard::try_acquire_exclusive(&rules_lock)
+                .map_err(|err| ConfigError::io(&rules_lock, err))?
+            {
+                report.removed_temp_files += remove_temp_files_in_dir(&rules_dir)?;
+                report.removed_temp_files += remove_temp_files_in_dir(&paths.profiles_dir())?;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            report.removed_temp_files += remove_temp_files_in_dir(&paths.profiles_dir())?;
+        }
+        _ => {}
     }
 
     let secrets_dir = paths.secrets_dir();
@@ -353,9 +363,56 @@ pub(crate) fn cleanup_orphaned_temp_files(
     }
 
     report.removed_temp_files +=
-        cleanup_mask_stage_dir(&paths.mask_stage_dir(), Duration::from_secs(60))?;
+        cleanup_mask_stage_dir(&paths.mask_stage_dir(), MASK_STAGE_ORPHAN_GRACE)?;
+    report.removed_temp_files +=
+        cleanup_reveal_stage_files(&paths.data_dir().join("tmp"), MASK_STAGE_ORPHAN_GRACE)?;
 
     Ok(report)
+}
+
+fn cleanup_reveal_stage_files(tmp_dir: &Path, grace: Duration) -> Result<usize, ConfigError> {
+    if !is_real_dir(tmp_dir) {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(tmp_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(ConfigError::io(tmp_dir, err)),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|err| ConfigError::io(tmp_dir, err))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(REVEAL_STAGE_FILE_PREFIX) && !name.starts_with(REVEAL_SST_FILE_PREFIX)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(ConfigError::io(&path, err)),
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let is_within_grace = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .is_none_or(|age| age < grace);
+        if is_within_grace {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(ConfigError::io(&path, err)),
+        }
+    }
+    Ok(removed)
 }
 
 fn cleanup_completed_scan_triage_temps(
@@ -798,5 +855,72 @@ mod tests {
             "unlocked scan.lock must allow triage temp cleanup"
         );
         drop(held_lock_file);
+    }
+
+    #[test]
+    fn cleanup_orphaned_temp_files_cleans_profiles_dir_without_rules_dir() {
+        let temp = TempDir::new().expect("temp dir");
+        let paths = WorkspacePaths::portable(temp.path());
+        fs::create_dir_all(paths.profiles_dir()).expect("create profiles dir");
+        assert!(
+            !paths.rules_dir().exists(),
+            "rules_dir must not exist on older M2/M3 workspace"
+        );
+        let orphan = paths.profiles_dir().join(".tmp_profile_orphan");
+        fs::write(&orphan, b"orphan").expect("write profile orphan");
+
+        let report = cleanup_orphaned_temp_files(&paths).expect("cleanup");
+        assert_eq!(report.removed_temp_files, 1);
+        assert!(!orphan.exists(), "profile orphan must be removed");
+        assert!(
+            !paths.rules_dir().exists(),
+            "cleanup must not create rules_dir"
+        );
+    }
+
+    #[test]
+    fn cleanup_reveal_stage_files_respects_grace_and_ignores_symlinks() {
+        let temp = TempDir::new().expect("temp dir");
+        let tmp_dir = temp.path().join("tmp");
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        let stage_file = tmp_dir.join("ads-reveal-stage-abc123");
+        let sst_file = tmp_dir.join("ads-reveal-sst-def456");
+        let unrelated_file = tmp_dir.join("other-file.tmp");
+        fs::write(&stage_file, b"stage").expect("write stage");
+        fs::write(&sst_file, b"sst").expect("write sst");
+        fs::write(&unrelated_file, b"other").expect("write unrelated");
+
+        #[cfg(unix)]
+        let target_file = temp.path().join("outside-target");
+        #[cfg(unix)]
+        let symlink_path = tmp_dir.join("ads-reveal-stage-symlink");
+        #[cfg(unix)]
+        {
+            fs::write(&target_file, b"keep-me").expect("write target");
+            std::os::unix::fs::symlink(&target_file, &symlink_path).expect("create symlink");
+        }
+
+        // Within grace window -> preserved
+        let kept =
+            cleanup_reveal_stage_files(&tmp_dir, Duration::from_secs(60)).expect("within grace");
+        assert_eq!(kept, 0);
+        assert!(stage_file.is_file());
+        assert!(sst_file.is_file());
+
+        // Past grace window -> stage & sst removed; unrelated & symlink preserved
+        let removed = cleanup_reveal_stage_files(&tmp_dir, Duration::ZERO).expect("past grace");
+        assert_eq!(removed, 2);
+        assert!(!stage_file.exists());
+        assert!(!sst_file.exists());
+        assert!(unrelated_file.is_file());
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(&symlink_path).is_ok(),
+                "symlink must never be removed or followed"
+            );
+            assert!(target_file.is_file());
+        }
     }
 }

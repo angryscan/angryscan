@@ -525,7 +525,7 @@ impl RevealContextService {
                         ResolveOutcome::IoError(msg) if msg == REVEAL_CANCELLED_MESSAGE
                     )
                 {
-                    break 'groups;
+                    continue;
                 }
                 outcomes[orig_idx] =
                     Some(self.finalize_resolve_outcome(&requests[orig_idx], resolve_outcome));
@@ -1245,5 +1245,122 @@ mod tests {
         assert!(cancelled.iter().all(|o| {
             matches!(o, RevealContextOutcome::IoError(msg) if msg == REVEAL_CANCELLED_MESSAGE)
         }));
+    }
+
+    #[test]
+    fn reveal_contexts_batch_preserves_resolved_items_after_cancelled_slot() {
+        use std::sync::atomic::AtomicBool;
+
+        struct InterleavedCancelResolver {
+            cancel_flag: Arc<AtomicBool>,
+        }
+
+        impl LocatorResolver for InterleavedCancelResolver {
+            fn resolver_name(&self) -> &'static str {
+                "interleaved-cancel-resolver"
+            }
+
+            fn supports(&self, _file_path: &Path, _locator: &Locator) -> bool {
+                true
+            }
+
+            fn resolve(
+                &self,
+                req: &ResolveLocatorRequest<'_>,
+                catalog: &dyn DetectorCatalog,
+                keys: &dyn KeyLookup,
+            ) -> ResolveOutcome {
+                FlatFileLocatorResolver.resolve(req, catalog, keys)
+            }
+
+            fn resolve_batch(
+                &self,
+                requests: &[ResolveLocatorRequest<'_>],
+                catalog: &dyn DetectorCatalog,
+                keys: &dyn KeyLookup,
+                _cancel: &dyn Fn() -> bool,
+            ) -> Vec<ResolveOutcome> {
+                // Simulate grouped resolution: items 0 and 2 (same file) resolved, item 1 (other file) cancelled.
+                self.cancel_flag.store(true, Ordering::SeqCst);
+                vec![
+                    FlatFileLocatorResolver.resolve(&requests[0], catalog, keys),
+                    ResolveOutcome::IoError(String::from(REVEAL_CANCELLED_MESSAGE)),
+                    FlatFileLocatorResolver.resolve(&requests[2], catalog, keys),
+                ]
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("interleaved.txt");
+        let text = "lead SECRET_ALPHA_1111 and SECRET_BETA_2222 end";
+        fs::write(&file, text).expect("write");
+
+        let plan = test_plan_with_tokens();
+        let key = LedgerMasterKey::from_bytes([0x33; 32]);
+
+        let pos_a = text.find("SECRET_ALPHA_1111").unwrap() as u64;
+        let loc_a = Locator::new(
+            file.to_string_lossy(),
+            vec![LocatorSegment::FileByteRange {
+                start: pos_a,
+                end: pos_a + "SECRET_ALPHA_1111".len() as u64,
+            }],
+        );
+        let hmac_a =
+            key.compute_value_hmac("user.tok_a", NORMALIZER_VERSION_V1, b"SECRET_ALPHA_1111");
+
+        let pos_b = text.find("SECRET_BETA_2222").unwrap() as u64;
+        let loc_b = Locator::new(
+            file.to_string_lossy(),
+            vec![LocatorSegment::FileByteRange {
+                start: pos_b,
+                end: pos_b + "SECRET_BETA_2222".len() as u64,
+            }],
+        );
+        let hmac_b =
+            key.compute_value_hmac("user.tok_b", NORMALIZER_VERSION_V1, b"SECRET_BETA_2222");
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let service =
+            RevealContextService::new(plan).with_resolver(Box::new(InterleavedCancelResolver {
+                cancel_flag: Arc::clone(&cancel_flag),
+            }));
+
+        let req0 = RevealContextRequest::new(&file, &loc_a, "user.tok_a", *key.key_id(), hmac_a);
+        let req1 = RevealContextRequest::new(&file, &loc_b, "user.tok_b", *key.key_id(), hmac_b);
+        let req2 = RevealContextRequest::new(&file, &loc_b, "user.tok_b", *key.key_id(), hmac_b);
+
+        let outcomes =
+            service.reveal_contexts_batch_with_provider(&[req0, req1, req2], &key, None, &|| {
+                cancel_flag.load(Ordering::SeqCst)
+            });
+        assert_eq!(outcomes.len(), 3);
+        assert!(
+            matches!(
+                outcomes[0],
+                RevealContextOutcome::Revealed {
+                    status: SpanVerifyStatus::Verified,
+                    ..
+                }
+            ),
+            "item 0 must be preserved as Revealed, got {:?}",
+            outcomes[0]
+        );
+        assert!(
+            matches!(&outcomes[1], RevealContextOutcome::IoError(msg) if msg == REVEAL_CANCELLED_MESSAGE),
+            "item 1 must remain cancelled, got {:?}",
+            outcomes[1]
+        );
+        assert!(
+            matches!(
+                outcomes[2],
+                RevealContextOutcome::Revealed {
+                    status: SpanVerifyStatus::Verified,
+                    ..
+                }
+            ),
+            "item 2 must be preserved as Revealed after cancelled slot, got {:?}",
+            outcomes[2]
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! C-ABI trampoline for [`ConnectorPlugin`] (`ADS_ABI_V1` v1.1 + additive v1.4).
+//! C-ABI trampoline for [`ConnectorPlugin`] (`ADS_ABI_V1` v1.1–v1.5).
 
 use std::ffi::{c_char, c_void};
 use std::fmt;
@@ -1495,7 +1495,7 @@ unsafe extern "C" fn connector_list_children<T: ConnectorPlugin>(
     cb: *const AdsConnectorListCallbacksV1_5,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if state.is_null() || host.is_null() || req.is_null() || cb.is_null() {
+        if state.is_null() || req.is_null() || cb.is_null() {
             return ADS_ERR_INVALID_ARGUMENT;
         }
         // SAFETY: Caller guarantees `req` starts with `struct_size`.
