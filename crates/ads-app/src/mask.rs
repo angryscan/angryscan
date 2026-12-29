@@ -1,7 +1,7 @@
 //! Format-aware transactional masking facade (`MaskService`), multi-root `--out`
 //! collision/traversal guards, and strict `--in-place` `RemediationEvent` WAL auditing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -12,30 +12,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ads_config::{ScanSpec, ScanSpecSource, WorkspacePaths};
 use ads_extract_reveal::default_mask_dispatcher_with_governor;
-use ads_mask::MaskConfig;
+use ads_mask::{MaskConfig, MaskStrategy};
 use ads_plugin::ConnectorCategory;
 use ads_plugin_runtime::{ConnectorOpError, ConnectorWriteRequest};
 use ads_reveal::{
-    DetectionPlanCatalog, MaskItem, MaskOptions, MaskOutcome, MaskWarning, is_non_file_uri,
+    ContextDisplayMode, DetectionPlanCatalog, MaskItem, MaskOptions, MaskOutcome, MaskWarning,
+    RevealContextOutcome, SpanVerifyStatus, apply_mask_for_detector, is_non_file_uri,
     uri_name_hint_path,
 };
-use ads_sink::{FindingRecord, ObjectScanSummary, ObjectStatus};
-use ads_store::{RemediationEvent, ScanMeta, ScanStore};
-use ads_types::{ObjectFlags, Severity, SourceFingerprint};
+use ads_sink::{FindingRecord, ObjectScanSummary, ObjectStatus, ScanLifecycleState};
+use ads_store::{
+    ObjectFilter, ObjectPageRequest, ObjectSort, RemediationEvent, ScanMeta, ScanStore,
+};
+use ads_types::{FindingFlags, Hmac256, ObjectFlags, Severity, SourceFingerprint};
 use ads_validate::CustomValidator;
 use fs4::fs_std::FileExt;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 
+use crate::allowlist_index::CompiledAllowlist;
 use crate::error::AppError;
 use crate::fingerprint::resolve_detector_key;
 use crate::plugins::OpenedConnection;
-use crate::reveal::open_scan_connector;
+use crate::reveal::{RevealContextOptions, open_scan_connector};
 use crate::uri::parse_file_uri_to_path;
+use crate::view::lookup_objects_by_value_hmac_in_store;
 use crate::workspace::Workspace;
 
 /// Default maximum byte size allowed when staging a remote connector object for masking (`512 MiB`).
 pub const DEFAULT_MAX_REMOTE_STAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum number of masked preview samples emitted per object in [`MaskDryRunObjectSummary`].
+const MAX_DRY_RUN_PREVIEW_SAMPLES: usize = 3;
 
 /// Mutually-exclusive execution mode for [`MaskService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +69,7 @@ pub enum MaskMode {
 }
 
 /// Options configuring single-file, object, or scan masking in [`MaskService`].
+#[allow(clippy::struct_excessive_bools)]
 pub struct MaskRequestOptions<'a> {
     /// Execution mode (`DryRun`, `Out`, or `InPlace`).
     pub mode: MaskMode,
@@ -85,11 +96,39 @@ pub struct MaskRequestOptions<'a> {
     pub uris: Vec<String>,
     /// Optional override for the remote staging size limit (defaults to [`DEFAULT_MAX_REMOTE_STAGE_BYTES`]).
     pub max_remote_stage_bytes: Option<u64>,
+    /// Optional explicit finding indices within an object's `all_findings` array to include.
+    ///
+    /// Every referenced index MUST also be present in `expected_value_hmacs` with a matching
+    /// `value_hmac`; rejected on objects with [`ObjectFlags::LOCATORS_TRUNCATED`] and in
+    /// multi-object `mask_scan` calls.
+    pub finding_indices: Vec<usize>,
+    /// Optional finding indices within an object's `all_findings` array to exclude.
+    ///
+    /// When both `finding_indices` and `excluded_finding_indices` are non-empty, set difference
+    /// `finding_indices \ excluded_finding_indices` is applied. Every referenced index MUST also
+    /// be present in `expected_value_hmacs` with a matching `value_hmac`.
+    pub excluded_finding_indices: Vec<usize>,
+    /// Expected `value_hmac` for every index referenced in `finding_indices` and
+    /// `excluded_finding_indices` (index-shift protection).
+    pub expected_value_hmacs: BTreeMap<usize, Hmac256>,
+    /// Optional normalized `value_hmac` filter ("Mask everywhere").
+    ///
+    /// Fail-closed: rejected on non-`Completed` scans and returns
+    /// [`MaskOutcome::AbortedTruncatedForHmac`] on objects with [`ObjectFlags::LOCATORS_TRUNCATED`].
+    pub value_hmacs: Vec<Hmac256>,
+    /// Optional faceted [`ObjectFilter`] applied via logical `AND` with `object_ids`, `uris`,
+    /// and `value_hmacs` in `mask_scan` / `dry_run_scan`.
+    pub object_filter: Option<ObjectFilter>,
+    /// Whether `dry_run_object` / `dry_run_scan` may download remote connector objects to build
+    /// live verification previews (`false` by default: zero remote downloads).
+    pub preview_remote: bool,
+    /// When `true`, bypasses workspace `allowlist.toml` `ignored_values` suppression (`false` by default).
+    pub ignore_allowlist: bool,
 }
 
 impl MaskRequestOptions<'_> {
     /// Creates default masking options for `mode` (`strip_digital_signatures = false`,
-    /// `preserve_timestamps = false`).
+    /// `preserve_timestamps = false`, `preview_remote = false`, `ignore_allowlist = false`).
     #[must_use]
     pub fn new(mode: MaskMode) -> Self {
         Self {
@@ -104,6 +143,13 @@ impl MaskRequestOptions<'_> {
             object_ids: Vec::new(),
             uris: Vec::new(),
             max_remote_stage_bytes: None,
+            finding_indices: Vec::new(),
+            excluded_finding_indices: Vec::new(),
+            expected_value_hmacs: BTreeMap::new(),
+            value_hmacs: Vec::new(),
+            object_filter: None,
+            preview_remote: false,
+            ignore_allowlist: false,
         }
     }
 }
@@ -122,8 +168,92 @@ impl fmt::Debug for MaskRequestOptions<'_> {
             .field("object_ids", &self.object_ids)
             .field("uris", &self.uris)
             .field("max_remote_stage_bytes", &self.max_remote_stage_bytes)
+            .field("finding_indices", &self.finding_indices)
+            .field("excluded_finding_indices", &self.excluded_finding_indices)
+            .field(
+                "expected_value_hmacs_count",
+                &self.expected_value_hmacs.len(),
+            )
+            .field("value_hmacs_count", &self.value_hmacs.len())
+            .field("object_filter", &self.object_filter)
+            .field("preview_remote", &self.preview_remote)
+            .field("ignore_allowlist", &self.ignore_allowlist)
             .finish()
     }
+}
+
+/// Masked preview sample for a planned replacement in [`MaskDryRunObjectSummary`].
+///
+/// Strictly contains zero raw PII: both `before_preview` and `masked_preview` are
+/// redacted representations safe for display and JSON serialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MaskPreviewSample {
+    /// Canonical detector key of the finding.
+    pub detector_key: String,
+    /// Scan-time masked preview of the finding before applying custom mask overrides.
+    pub before_preview: String,
+    /// Effective masked preview reflecting `mask_config` / `mask_char_override` (zero raw PII).
+    pub masked_preview: String,
+}
+
+/// Per-object honest dry-run report returned by [`MaskService::dry_run_object`] and
+/// [`MaskService::dry_run_scan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct MaskDryRunObjectSummary {
+    /// Runtime `object_id` from the scan.
+    pub object_id: u64,
+    /// Sanitized canonical source URI from the scan.
+    pub source_uri: String,
+    /// `true` when the source file is missing or modified relative to its scan-time
+    /// `source_fingerprint` (or live dry-run verification detected modification).
+    pub stale: bool,
+    /// `true` when the object is digitally signed (`ObjectFlags::DIGITALLY_SIGNED` or live
+    /// read-only OOXML check without attempting any write).
+    pub signed: bool,
+    /// Number of selected findings carrying [`FindingFlags::UNVERIFIED_PLUGIN_ERROR`].
+    pub unverified_count: usize,
+    /// `true` when [`ObjectFlags::LOCATORS_TRUNCATED`] is set on the object.
+    pub truncated_locators: bool,
+    /// `true` for local `file://` objects and remote connectors supporting write-back.
+    pub supports_write_back: bool,
+    /// `true` on Unix when the local source file has hard-link count `nlink > 1`.
+    pub multiply_linked: bool,
+    /// `true` for remote objects whose size exceeds `max_remote_stage_bytes`.
+    pub exceeds_remote_stage_limit: bool,
+    /// `true` when the object's connector/format/locator is unsupported for masking.
+    pub unsupported_format: bool,
+    /// All detected blocking [`MaskOutcome`]s preventing masking under the requested options.
+    pub blockers: Vec<MaskOutcome>,
+    /// Number of planned span replacements.
+    pub planned_replacements: usize,
+    /// Up to 3 masked preview samples (strictly zero raw PII).
+    pub preview_samples: Vec<MaskPreviewSample>,
+}
+
+/// Aggregate honest dry-run summary returned by [`MaskService::dry_run_scan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MaskDryRunSummary {
+    /// Scan ULID.
+    pub scan_ulid: String,
+    /// Per-object dry-run summaries in deterministic `object_id` order.
+    pub objects: Vec<MaskDryRunObjectSummary>,
+    /// Total number of evaluated objects.
+    pub total_objects: usize,
+    /// Number of objects with no blockers and at least one planned replacement.
+    pub eligible_objects: usize,
+    /// Number of objects with at least one blocker.
+    pub blocked_objects: usize,
+    /// Sum of `planned_replacements` across all evaluated objects.
+    pub total_planned_replacements: usize,
+    /// Count of objects with `stale == true`.
+    pub stale_objects: usize,
+    /// Count of objects with `signed == true`.
+    pub signed_objects: usize,
+    /// Count of objects with `truncated_locators == true`.
+    pub truncated_objects: usize,
+    /// Total count of selected findings carrying [`FindingFlags::UNVERIFIED_PLUGIN_ERROR`].
+    pub unverified_findings_total: usize,
 }
 
 /// Disposition of a single object processed by [`MaskService`].
@@ -285,6 +415,7 @@ impl<'a> MaskService<'a> {
         encoding: Option<String>,
         options: &MaskRequestOptions<'_>,
     ) -> Result<MaskOutcome, AppError> {
+        validate_mask_request_options(options)?;
         let resolved_out = match &options.mode {
             MaskMode::DryRun | MaskMode::InPlace { .. } => None,
             MaskMode::Out { path, .. } => Some(resolve_single_out_path(file_path, path)?),
@@ -314,35 +445,52 @@ impl<'a> MaskService<'a> {
         object_id: u64,
         options: &MaskRequestOptions<'_>,
     ) -> Result<MaskObjectResult, AppError> {
+        validate_mask_request_options(options)?;
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let meta = store.meta();
+        validate_value_hmacs_scan_status(&meta, options)?;
         let summary = store
             .object_summary(object_id)
             .ok_or_else(|| AppError::ObjectNotFound {
                 scan_ulid: scan_ulid.to_owned(),
                 object_id,
             })?;
+        let plan_state = self.workspace.plan_state();
+        let allowlist = self.load_effective_allowlist(options, &meta.key_id)?;
+        let filters = FindingFilters::from_options(options, allowlist.as_ref());
+
+        let (items, excluded_count) = match prepare_object_mask_selection(
+            &store,
+            &summary,
+            &meta,
+            &plan_state.plan,
+            options,
+            &filters,
+        )? {
+            PreparedObjectSelection::TruncatedForHmac => {
+                return truncated_for_hmac_result(&summary);
+            }
+            PreparedObjectSelection::Selected {
+                items,
+                excluded_count,
+            } => (items, excluded_count),
+        };
+
         if is_non_file_uri(&summary.uri) {
             let mut lazy_conn = LazyScanConnector::new(self.workspace, scan_ulid);
-            let findings = store.read_object_findings(object_id)?;
-            let plan_state = self.workspace.plan_state();
-            let items = build_mask_items(&findings, &meta, &plan_state.plan, options);
             return self.process_remote_object(
                 &scan_dir,
                 plan_state.catalog(),
                 &summary,
                 &items,
+                excluded_count,
                 None,
                 options,
                 &mut lazy_conn,
             );
         }
         let source_path = parse_file_uri_to_path(&summary.uri)?;
-        let findings = store.read_object_findings(object_id)?;
-        let plan_state = self.workspace.plan_state();
-
-        let items = build_mask_items(&findings, &meta, &plan_state.plan, options);
         let output_path = match &options.mode {
             MaskMode::DryRun | MaskMode::InPlace { .. } => None,
             MaskMode::Out { path, .. } => Some(resolve_single_out_path(&source_path, path)?),
@@ -367,6 +515,7 @@ impl<'a> MaskService<'a> {
             &summary.uri,
             &source_path,
             &items,
+            excluded_count,
             summary.object_flags,
             summary.encoding,
             &options.mode,
@@ -384,6 +533,116 @@ impl<'a> MaskService<'a> {
         })
     }
 
+    /// Performs an honest, read-only dry run for a single `(scan_ulid, object_id)`.
+    ///
+    /// Never modifies source files, never writes `RemediationEvent` to WAL, and for remote
+    /// objects with `options.preview_remote == false` (default) never downloads the object.
+    pub fn dry_run_object(
+        &self,
+        scan_ulid: &str,
+        object_id: u64,
+        options: &MaskRequestOptions<'_>,
+    ) -> Result<MaskDryRunObjectSummary, AppError> {
+        validate_mask_request_options(options)?;
+        let scan_dir = self.workspace.scan_dir(scan_ulid)?;
+        let store = ScanStore::open_readonly(&scan_dir)?;
+        let meta = store.meta();
+        validate_value_hmacs_scan_status(&meta, options)?;
+        let plan_state = self.workspace.plan_state();
+        let allowlist = self.load_effective_allowlist(options, &meta.key_id)?;
+        let filters = FindingFilters::from_options(options, allowlist.as_ref());
+        let mut lazy_conn = LazyScanConnector::new(self.workspace, scan_ulid);
+        self.dry_run_scan_object(
+            scan_ulid,
+            &store,
+            &meta,
+            plan_state.catalog(),
+            object_id,
+            options,
+            &filters,
+            &mut lazy_conn,
+        )
+    }
+
+    /// Performs an honest, read-only dry run across all matching `Affected` objects in `scan_ulid`.
+    ///
+    /// Never modifies source files, never writes `RemediationEvent` to WAL, and for remote
+    /// objects with `options.preview_remote == false` (default) never downloads remote objects.
+    pub fn dry_run_scan(
+        &self,
+        scan_ulid: &str,
+        options: &MaskRequestOptions<'_>,
+    ) -> Result<MaskDryRunSummary, AppError> {
+        validate_mask_request_options(options)?;
+        let scan_dir = self.workspace.scan_dir(scan_ulid)?;
+        let store = ScanStore::open_readonly(&scan_dir)?;
+        let meta = store.meta();
+        validate_value_hmacs_scan_status(&meta, options)?;
+        let plan_state = self.workspace.plan_state();
+
+        let affected_ids = collect_affected_object_ids(&store, options)?;
+        validate_selective_indices_single_object(options, affected_ids.len())?;
+
+        let allowlist = self.load_effective_allowlist(options, &meta.key_id)?;
+        let filters = FindingFilters::from_options(options, allowlist.as_ref());
+        let mut lazy_conn = LazyScanConnector::new(self.workspace, scan_ulid);
+        let mut objects = Vec::with_capacity(affected_ids.len());
+        let mut eligible_objects = 0usize;
+        let mut blocked_objects = 0usize;
+        let mut total_planned_replacements = 0usize;
+        let mut stale_objects = 0usize;
+        let mut signed_objects = 0usize;
+        let mut truncated_objects = 0usize;
+        let mut unverified_findings_total = 0usize;
+
+        for object_id in affected_ids {
+            let obj = self.dry_run_scan_object(
+                scan_ulid,
+                &store,
+                &meta,
+                plan_state.catalog(),
+                object_id,
+                options,
+                &filters,
+                &mut lazy_conn,
+            )?;
+            if obj.blockers.is_empty() && obj.planned_replacements > 0 {
+                eligible_objects += 1;
+            }
+            if !obj.blockers.is_empty() {
+                blocked_objects += 1;
+            }
+            total_planned_replacements =
+                total_planned_replacements.saturating_add(obj.planned_replacements);
+            if obj.stale {
+                stale_objects += 1;
+            }
+            if obj.signed {
+                signed_objects += 1;
+            }
+            if obj.truncated_locators {
+                truncated_objects += 1;
+            }
+            unverified_findings_total =
+                unverified_findings_total.saturating_add(obj.unverified_count);
+            objects.push(obj);
+        }
+
+        let total_objects = objects.len();
+        Ok(MaskDryRunSummary {
+            scan_ulid: scan_ulid.to_owned(),
+            objects,
+            total_objects,
+            eligible_objects,
+            blocked_objects,
+            total_planned_replacements,
+            stale_objects,
+            signed_objects,
+            truncated_objects,
+            unverified_findings_total,
+        })
+    }
+
     /// Masks all matching `Affected` objects in `scan_ulid`.
     ///
     /// In `MaskMode::Out { path, force }`, treats `path` as the output directory `<dir>`, computes
@@ -395,16 +654,18 @@ impl<'a> MaskService<'a> {
         scan_ulid: &str,
         options: &MaskRequestOptions<'_>,
     ) -> Result<MaskScanReport, AppError> {
+        validate_mask_request_options(options)?;
         let scan_dir = self.workspace.scan_dir(scan_ulid)?;
         let store = ScanStore::open_readonly(&scan_dir)?;
         let meta = store.meta();
+        validate_value_hmacs_scan_status(&meta, options)?;
         let plan_state = self.workspace.plan_state();
 
-        let affected_ids = collect_affected_object_ids(&store, options);
-        let detector_key_filter: Option<HashSet<&str>> = (!options.detector_keys.is_empty())
-            .then(|| options.detector_keys.iter().map(String::as_str).collect());
-        let severity_filter: Option<HashSet<Severity>> =
-            (!options.severities.is_empty()).then(|| options.severities.iter().copied().collect());
+        let affected_ids = collect_affected_object_ids(&store, options)?;
+        validate_selective_indices_single_object(options, affected_ids.len())?;
+
+        let allowlist = self.load_effective_allowlist(options, &meta.key_id)?;
+        let filters = FindingFilters::from_options(options, allowlist.as_ref());
 
         let mut lazy_conn = LazyScanConnector::new(self.workspace, scan_ulid);
         let planned_out_map: HashMap<u64, PathBuf> = match &options.mode {
@@ -417,8 +678,7 @@ impl<'a> MaskService<'a> {
                 path,
                 true,
                 options,
-                detector_key_filter.as_ref(),
-                severity_filter.as_ref(),
+                &filters,
                 &mut lazy_conn,
             )?,
             MaskMode::InPlace {
@@ -433,8 +693,7 @@ impl<'a> MaskService<'a> {
                 dir,
                 false,
                 options,
-                detector_key_filter.as_ref(),
-                severity_filter.as_ref(),
+                &filters,
                 &mut lazy_conn,
             )?,
             MaskMode::DryRun
@@ -461,8 +720,7 @@ impl<'a> MaskService<'a> {
                 object_id,
                 planned_out_map.get(&object_id).cloned(),
                 options,
-                detector_key_filter.as_ref(),
-                severity_filter.as_ref(),
+                &filters,
                 &mut lazy_conn,
             )?;
 
@@ -502,6 +760,433 @@ impl<'a> MaskService<'a> {
         })
     }
 
+    fn load_effective_allowlist(
+        self,
+        options: &MaskRequestOptions<'_>,
+        key_id: &[u8; 32],
+    ) -> Result<Option<CompiledAllowlist>, AppError> {
+        if options.ignore_allowlist {
+            return Ok(None);
+        }
+        let cfg = self.workspace.allowlist()?;
+        if cfg.ignored_values.is_empty() {
+            return Ok(None);
+        }
+        let compiled = CompiledAllowlist::for_key_id(&cfg, key_id);
+        Ok((!compiled.is_empty()).then_some(compiled))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn dry_run_scan_object(
+        self,
+        scan_ulid: &str,
+        store: &ScanStore,
+        meta: &ScanMeta,
+        catalog: &DetectionPlanCatalog,
+        object_id: u64,
+        options: &MaskRequestOptions<'_>,
+        filters: &FindingFilters<'_>,
+        lazy_conn: &mut LazyScanConnector<'_>,
+    ) -> Result<MaskDryRunObjectSummary, AppError> {
+        let plan = catalog.plan();
+        let summary = store
+            .object_summary(object_id)
+            .ok_or_else(|| AppError::ObjectNotFound {
+                scan_ulid: scan_ulid.to_owned(),
+                object_id,
+            })?;
+        let sanitized_uri = ads_types::sanitize_uri(&summary.uri).into_owned();
+        let truncated_locators = summary
+            .object_flags
+            .contains(ObjectFlags::LOCATORS_TRUNCATED);
+        let mut signed = summary.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED);
+        let mut stale = false;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut multiply_linked = false;
+        let exceeds_remote_stage_limit = false;
+        let mut unsupported_format = false;
+        let mut blockers: Vec<MaskOutcome> = Vec::new();
+
+        let findings = store.read_object_findings(object_id)?;
+        let selected =
+            select_findings_for_object(&summary, &findings, meta, plan, options, filters)?;
+        let unverified_count = selected
+            .iter()
+            .filter(|(f, _)| f.flags.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR))
+            .count();
+        let items = build_mask_items_from_selected(
+            &selected,
+            meta,
+            plan,
+            options.mask_config,
+            options.mask_char_override,
+        );
+
+        if !options.value_hmacs.is_empty() && truncated_locators {
+            push_unique_blocker(&mut blockers, MaskOutcome::AbortedTruncatedForHmac);
+        }
+
+        if is_non_file_uri(&summary.uri) {
+            return self.dry_run_remote_object(
+                meta,
+                catalog,
+                &summary,
+                sanitized_uri,
+                &selected,
+                &items,
+                signed,
+                unverified_count,
+                truncated_locators,
+                blockers,
+                options,
+                lazy_conn,
+            );
+        }
+
+        let supports_write_back = true;
+        let source_path = parse_file_uri_to_path(&summary.uri)?;
+        let mut planned_replacements = items.len();
+        let mut local_preview_source: Option<&Path> = None;
+
+        match fs::metadata(&source_path) {
+            Err(err) => {
+                stale = true;
+                if !items.is_empty() {
+                    if err.kind() == ErrorKind::NotFound {
+                        push_unique_blocker(&mut blockers, MaskOutcome::AbortedSourceModified);
+                    } else {
+                        push_unique_blocker(&mut blockers, MaskOutcome::IoError(err.to_string()));
+                    }
+                }
+            }
+            Ok(fs_meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if fs_meta.nlink() > 1 {
+                        multiply_linked = true;
+                        if !items.is_empty() && !matches!(options.mode, MaskMode::Out { .. }) {
+                            push_unique_blocker(&mut blockers, MaskOutcome::AbortedMultiplyLinked);
+                        }
+                    }
+                }
+                if is_local_metadata_stale(&fs_meta, summary.source_fingerprint.as_ref()) {
+                    stale = true;
+                    if !items.is_empty() {
+                        push_unique_blocker(&mut blockers, MaskOutcome::AbortedSourceModified);
+                    }
+                }
+
+                if !items.is_empty() {
+                    let dispatcher = default_mask_dispatcher_with_governor(Arc::clone(
+                        self.workspace.governor(),
+                    ));
+                    let preflight_opts = MaskOptions {
+                        object_flags: summary.object_flags,
+                        encoding: summary.encoding.clone(),
+                        strip_digital_signatures: options.strip_digital_signatures,
+                        ..MaskOptions::default()
+                    };
+                    if !dispatcher.can_handle(&source_path, &items, &preflight_opts) {
+                        unsupported_format = true;
+                        planned_replacements = 0;
+                        push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                    } else if !blockers.contains(&MaskOutcome::AbortedTruncatedForHmac) {
+                        let outcome = execute_mask_batch(
+                            self.workspace,
+                            catalog,
+                            &source_path,
+                            &items,
+                            summary.object_flags,
+                            summary.encoding.clone(),
+                            &MaskMode::DryRun,
+                            None,
+                            options,
+                        )?;
+                        apply_live_dry_run_outcome(
+                            outcome,
+                            &mut stale,
+                            &mut signed,
+                            &mut unsupported_format,
+                            &mut planned_replacements,
+                            &mut blockers,
+                        );
+                        if !stale && !unsupported_format {
+                            local_preview_source = Some(source_path.as_path());
+                        }
+                    }
+                }
+            }
+        }
+
+        if signed && !options.strip_digital_signatures && !items.is_empty() {
+            push_unique_blocker(&mut blockers, MaskOutcome::AbortedDigitallySigned);
+        }
+
+        let preview_samples = build_preview_samples(
+            self.workspace,
+            meta,
+            &summary,
+            local_preview_source,
+            &selected,
+            plan,
+            options,
+        );
+
+        Ok(MaskDryRunObjectSummary {
+            object_id,
+            source_uri: sanitized_uri,
+            stale,
+            signed,
+            unverified_count,
+            truncated_locators,
+            supports_write_back,
+            multiply_linked,
+            exceeds_remote_stage_limit,
+            unsupported_format,
+            blockers,
+            planned_replacements,
+            preview_samples,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn dry_run_remote_object(
+        self,
+        meta: &ScanMeta,
+        catalog: &DetectionPlanCatalog,
+        summary: &ObjectScanSummary,
+        sanitized_uri: String,
+        selected: &[(&FindingRecord, String)],
+        items: &[MaskItem],
+        mut signed: bool,
+        unverified_count: usize,
+        truncated_locators: bool,
+        mut blockers: Vec<MaskOutcome>,
+        options: &MaskRequestOptions<'_>,
+        lazy_conn: &mut LazyScanConnector<'_>,
+    ) -> Result<MaskDryRunObjectSummary, AppError> {
+        let mut stale = false;
+        let mut supports_write_back = false;
+        let mut exceeds_remote_stage_limit = false;
+        let mut unsupported_format = false;
+        let mut planned_replacements = items.len();
+        let mut preview_samples: Option<Vec<MaskPreviewSample>> = None;
+
+        let class = lazy_conn.classify()?;
+        match class {
+            RemoteConnectorClass::NoConnector | RemoteConnectorClass::Tabular => {
+                unsupported_format = true;
+                planned_replacements = 0;
+                if !items.is_empty() {
+                    push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                }
+            }
+            RemoteConnectorClass::FileObjectOrUnknown if items.is_empty() => {
+                // Do not open the connector when there are no matching findings to mask.
+                planned_replacements = 0;
+                let max_stage_bytes = options
+                    .max_remote_stage_bytes
+                    .unwrap_or(DEFAULT_MAX_REMOTE_STAGE_BYTES);
+                if summary.total_bytes > max_stage_bytes {
+                    exceeds_remote_stage_limit = true;
+                }
+            }
+            RemoteConnectorClass::FileObjectOrUnknown => {
+                let Some(opened) = lazy_conn.get_or_open()? else {
+                    unsupported_format = true;
+                    planned_replacements = 0;
+                    if !items.is_empty() {
+                        push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                    }
+                    let samples = build_preview_samples(
+                        self.workspace,
+                        meta,
+                        summary,
+                        None,
+                        selected,
+                        catalog.plan(),
+                        options,
+                    );
+                    return Ok(MaskDryRunObjectSummary {
+                        object_id: summary.object_id,
+                        source_uri: sanitized_uri,
+                        stale,
+                        signed,
+                        unverified_count,
+                        truncated_locators,
+                        supports_write_back,
+                        multiply_linked: false,
+                        exceeds_remote_stage_limit,
+                        unsupported_format,
+                        blockers,
+                        planned_replacements,
+                        preview_samples: samples,
+                    });
+                };
+
+                if is_opened_connector_tabular(opened) {
+                    unsupported_format = true;
+                    planned_replacements = 0;
+                    if !items.is_empty() {
+                        push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                    }
+                } else {
+                    supports_write_back = opened.adapter.capabilities().supports_write_back();
+                    let max_stage_bytes = options
+                        .max_remote_stage_bytes
+                        .unwrap_or(DEFAULT_MAX_REMOTE_STAGE_BYTES);
+                    if summary.total_bytes > max_stage_bytes {
+                        exceeds_remote_stage_limit = true;
+                    }
+
+                    if !items.is_empty() {
+                        if !supports_write_back
+                            && matches!(
+                                options.mode,
+                                MaskMode::InPlace {
+                                    fallback_out: None,
+                                    ..
+                                }
+                            )
+                        {
+                            push_unique_blocker(&mut blockers, MaskOutcome::AbortedReadOnly);
+                        }
+                        if let MaskMode::InPlace {
+                            backup_ext: Some(ext),
+                            ..
+                        } = &options.mode
+                            && let Err(msg) = validate_remote_backup_ext(ext)
+                        {
+                            push_unique_blocker(
+                                &mut blockers,
+                                MaskOutcome::AbortedInvalidOptions(msg),
+                            );
+                        }
+
+                        let virtual_path = uri_name_hint_path(&summary.uri);
+                        let dispatcher = default_mask_dispatcher_with_governor(Arc::clone(
+                            self.workspace.governor(),
+                        ));
+                        let preflight_opts = MaskOptions {
+                            object_flags: summary.object_flags,
+                            encoding: summary.encoding.clone(),
+                            strip_digital_signatures: options.strip_digital_signatures,
+                            ..MaskOptions::default()
+                        };
+                        if !dispatcher.can_handle(&virtual_path, items, &preflight_opts) {
+                            unsupported_format = true;
+                            planned_replacements = 0;
+                            push_unique_blocker(&mut blockers, MaskOutcome::UnsupportedLocator);
+                        }
+
+                        if exceeds_remote_stage_limit {
+                            push_unique_blocker(
+                                &mut blockers,
+                                MaskOutcome::IoError(format!(
+                                    "remote object size {} exceeds max_remote_stage_bytes ({max_stage_bytes})",
+                                    summary.total_bytes
+                                )),
+                            );
+                        }
+
+                        if options.preview_remote
+                            && !unsupported_format
+                            && !exceeds_remote_stage_limit
+                            && !blockers.contains(&MaskOutcome::AbortedTruncatedForHmac)
+                        {
+                            match download_remote_to_stage(
+                                self.workspace.paths(),
+                                opened,
+                                &summary.uri,
+                                &virtual_path,
+                                max_stage_bytes,
+                            )? {
+                                Ok(staged) => {
+                                    let outcome = execute_mask_batch(
+                                        self.workspace,
+                                        catalog,
+                                        &staged.staged_path,
+                                        items,
+                                        summary.object_flags,
+                                        summary.encoding.clone(),
+                                        &MaskMode::DryRun,
+                                        None,
+                                        options,
+                                    )?;
+                                    apply_live_dry_run_outcome(
+                                        outcome,
+                                        &mut stale,
+                                        &mut signed,
+                                        &mut unsupported_format,
+                                        &mut planned_replacements,
+                                        &mut blockers,
+                                    );
+                                    let preview_path = (!stale && !unsupported_format)
+                                        .then_some(staged.staged_path.as_path());
+                                    preview_samples = Some(build_preview_samples(
+                                        self.workspace,
+                                        meta,
+                                        summary,
+                                        preview_path,
+                                        selected,
+                                        catalog.plan(),
+                                        options,
+                                    ));
+                                }
+                                Err(stage_err) => {
+                                    if stage_err.exceeds_stage_limit {
+                                        exceeds_remote_stage_limit = true;
+                                    }
+                                    apply_live_dry_run_outcome(
+                                        stage_err.outcome,
+                                        &mut stale,
+                                        &mut signed,
+                                        &mut unsupported_format,
+                                        &mut planned_replacements,
+                                        &mut blockers,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if signed && !options.strip_digital_signatures && !items.is_empty() {
+            push_unique_blocker(&mut blockers, MaskOutcome::AbortedDigitallySigned);
+        }
+
+        let preview_samples = preview_samples.unwrap_or_else(|| {
+            build_preview_samples(
+                self.workspace,
+                meta,
+                summary,
+                None,
+                selected,
+                catalog.plan(),
+                options,
+            )
+        });
+
+        Ok(MaskDryRunObjectSummary {
+            object_id: summary.object_id,
+            source_uri: sanitized_uri,
+            stale,
+            signed,
+            unverified_count,
+            truncated_locators,
+            supports_write_back,
+            multiply_linked: false,
+            exceeds_remote_stage_limit,
+            unsupported_format,
+            blockers,
+            planned_replacements,
+            preview_samples,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_scan_object(
         self,
@@ -513,8 +1198,7 @@ impl<'a> MaskService<'a> {
         object_id: u64,
         output_path: Option<PathBuf>,
         options: &MaskRequestOptions<'_>,
-        detector_key_filter: Option<&HashSet<&str>>,
-        severity_filter: Option<&HashSet<Severity>>,
+        filters: &FindingFilters<'_>,
         lazy_conn: &mut LazyScanConnector<'_>,
     ) -> Result<MaskObjectResult, AppError> {
         let plan = catalog.plan();
@@ -524,40 +1208,30 @@ impl<'a> MaskService<'a> {
                 scan_ulid: scan_ulid.to_owned(),
                 object_id,
             })?;
+        let (items, excluded_count) =
+            match prepare_object_mask_selection(store, &summary, meta, plan, options, filters)? {
+                PreparedObjectSelection::TruncatedForHmac => {
+                    return truncated_for_hmac_result(&summary);
+                }
+                PreparedObjectSelection::Selected {
+                    items,
+                    excluded_count,
+                } => (items, excluded_count),
+            };
+
         if is_non_file_uri(&summary.uri) {
-            let findings = store.read_object_findings(object_id)?;
-            let items = build_mask_items_with_filters(
-                &findings,
-                meta,
-                plan,
-                options.mask_config,
-                options.mask_char_override,
-                detector_key_filter,
-                severity_filter,
-            );
-            drop(findings);
             return self.process_remote_object(
                 scan_dir,
                 catalog,
                 &summary,
                 &items,
+                excluded_count,
                 output_path,
                 options,
                 lazy_conn,
             );
         }
         let source_path = parse_file_uri_to_path(&summary.uri)?;
-        let findings = store.read_object_findings(object_id)?;
-        let items = build_mask_items_with_filters(
-            &findings,
-            meta,
-            plan,
-            options.mask_config,
-            options.mask_char_override,
-            detector_key_filter,
-            severity_filter,
-        );
-        drop(findings);
 
         if items.is_empty() {
             return Ok(MaskObjectResult {
@@ -578,6 +1252,7 @@ impl<'a> MaskService<'a> {
             &summary.uri,
             &source_path,
             &items,
+            excluded_count,
             summary.object_flags,
             summary.encoding,
             &options.mode,
@@ -602,6 +1277,7 @@ impl<'a> MaskService<'a> {
         catalog: &DetectionPlanCatalog,
         summary: &ObjectScanSummary,
         items: &[MaskItem],
+        excluded_count: usize,
         planned_out_path: Option<PathBuf>,
         options: &MaskRequestOptions<'_>,
         lazy_conn: &mut LazyScanConnector<'_>,
@@ -680,7 +1356,7 @@ impl<'a> MaskService<'a> {
             max_stage_bytes,
         )? {
             Ok(staged) => staged,
-            Err(outcome) => return Ok(remote_processed_result(summary, *outcome)),
+            Err(stage_err) => return Ok(remote_processed_result(summary, stage_err.outcome)),
         };
 
         self.execute_remote_mode(
@@ -689,6 +1365,7 @@ impl<'a> MaskService<'a> {
             opened,
             summary,
             items,
+            excluded_count,
             &virtual_path,
             &staged,
             effective_out_path,
@@ -772,6 +1449,7 @@ impl<'a> MaskService<'a> {
         opened: &OpenedConnection,
         summary: &ObjectScanSummary,
         items: &[MaskItem],
+        excluded_count: usize,
         virtual_path: &Path,
         staged: &StagedRemoteObject,
         planned_out_path: Option<PathBuf>,
@@ -842,6 +1520,7 @@ impl<'a> MaskService<'a> {
                     opened,
                     summary,
                     items,
+                    excluded_count,
                     virtual_path,
                     staged,
                     backup_ext.as_deref(),
@@ -908,6 +1587,7 @@ impl<'a> MaskService<'a> {
         opened: &OpenedConnection,
         summary: &ObjectScanSummary,
         items: &[MaskItem],
+        excluded_count: usize,
         virtual_path: &Path,
         staged: &StagedRemoteObject,
         backup_ext: Option<&str>,
@@ -1002,6 +1682,8 @@ impl<'a> MaskService<'a> {
         handle_remote_write_back_result(
             scan_dir,
             summary,
+            items,
+            excluded_count,
             &masked_path,
             masked_sha256,
             replaced_count,
@@ -1026,8 +1708,7 @@ impl<'a> MaskService<'a> {
         out_dir: &Path,
         include_local_files: bool,
         options: &MaskRequestOptions<'_>,
-        detector_key_filter: Option<&HashSet<&str>>,
-        severity_filter: Option<&HashSet<Severity>>,
+        filters: &FindingFilters<'_>,
         lazy_conn: &mut LazyScanConnector<'_>,
     ) -> Result<HashMap<u64, PathBuf>, AppError> {
         if out_dir.as_os_str().is_empty() {
@@ -1043,7 +1724,7 @@ impl<'a> MaskService<'a> {
         }
 
         let target_roots = self.load_target_roots(scan_ulid)?;
-        let has_finding_filters = detector_key_filter.is_some() || severity_filter.is_some();
+        let has_finding_filters = filters.is_active() || has_selective_indices(options);
         let dispatcher =
             default_mask_dispatcher_with_governor(Arc::clone(self.workspace.governor()));
         let mut local_sources: Vec<(u64, PathBuf)> = Vec::new();
@@ -1056,6 +1737,19 @@ impl<'a> MaskService<'a> {
                         scan_ulid: scan_ulid.to_owned(),
                         object_id,
                     })?;
+            if !options.value_hmacs.is_empty()
+                && summary
+                    .object_flags
+                    .contains(ObjectFlags::LOCATORS_TRUNCATED)
+            {
+                if has_selective_indices(options) {
+                    return Err(AppError::InvalidInput(format!(
+                        "selective finding_indices/excluded_finding_indices are not allowed on object {} with LOCATORS_TRUNCATED",
+                        summary.object_id
+                    )));
+                }
+                continue;
+            }
             let is_remote = is_non_file_uri(&summary.uri);
             if !is_remote && !include_local_files {
                 continue;
@@ -1067,8 +1761,7 @@ impl<'a> MaskService<'a> {
                     plan,
                     &summary,
                     options,
-                    detector_key_filter,
-                    severity_filter,
+                    filters,
                     &dispatcher,
                     lazy_conn,
                 )? {
@@ -1077,13 +1770,8 @@ impl<'a> MaskService<'a> {
             } else {
                 let has_matches = if has_finding_filters {
                     let findings = store.read_object_findings(object_id)?;
-                    has_matching_finding(
-                        &findings,
-                        meta,
-                        plan,
-                        detector_key_filter,
-                        severity_filter,
-                    )
+                    !select_findings_for_object(&summary, &findings, meta, plan, options, filters)?
+                        .is_empty()
                 } else {
                     summary.occurrence_count > 0
                         || !store.read_object_findings(object_id)?.is_empty()
@@ -1156,6 +1844,7 @@ fn mask_and_maybe_record_remediation(
     source_uri: &str,
     source_path: &Path,
     items: &[MaskItem],
+    excluded_count: usize,
     object_flags: ObjectFlags,
     encoding: Option<String>,
     mode: &MaskMode,
@@ -1179,22 +1868,64 @@ fn mask_and_maybe_record_remediation(
         && let MaskOutcome::Masked {
             replaced_count,
             new_fingerprint,
+            warnings,
             ..
         } = &outcome
         && *replaced_count > 0
     {
-        let event = RemediationEvent {
+        let event = build_remediation_event(
             object_id,
-            source_uri: source_uri.to_owned(),
-            new_fingerprint: new_fingerprint.clone(),
-            replaced_count: u64::try_from(*replaced_count).unwrap_or(u64::MAX),
-            timestamp_ns: now_unix_ns(),
-        };
+            source_uri,
+            new_fingerprint.clone(),
+            *replaced_count,
+            items,
+            excluded_count,
+            warnings,
+        );
         ScanStore::append_remediation_event(scan_dir, event)?;
         remediation_recorded = true;
     }
 
     Ok((outcome, remediation_recorded))
+}
+
+fn build_remediation_event(
+    object_id: u64,
+    source_uri: &str,
+    new_fingerprint: SourceFingerprint,
+    replaced_count: usize,
+    items: &[MaskItem],
+    excluded_count: usize,
+    warnings: &[MaskWarning],
+) -> RemediationEvent {
+    let detector_keys: Vec<String> = items
+        .iter()
+        .map(|item| item.detector_key.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let unique_hmacs: HashSet<Hmac256> =
+        items.iter().map(|item| item.expected_value_hmac).collect();
+    let backup_created = warnings
+        .iter()
+        .any(|w| matches!(w, MaskWarning::BackupContainsRawPii { .. }));
+    let signatures_stripped = warnings
+        .iter()
+        .any(|w| matches!(w, MaskWarning::DigitalSignatureStripped));
+
+    RemediationEvent {
+        object_id,
+        source_uri: source_uri.to_owned(),
+        new_fingerprint,
+        replaced_count: u64::try_from(replaced_count).unwrap_or(u64::MAX),
+        timestamp_ns: now_unix_ns(),
+        mode: Some(String::from("in_place")),
+        detector_keys,
+        value_hmac_count: u64::try_from(unique_hmacs.len()).unwrap_or(u64::MAX),
+        excluded_count: u64::try_from(excluded_count).unwrap_or(u64::MAX),
+        backup_created,
+        signatures_stripped,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1277,47 +2008,502 @@ fn execute_mask_batch(
     Ok(outcome)
 }
 
-fn collect_affected_object_ids(store: &ScanStore, options: &MaskRequestOptions<'_>) -> Vec<u64> {
+struct FindingFilters<'a> {
+    detector_keys: Option<HashSet<&'a str>>,
+    severities: Option<HashSet<Severity>>,
+    value_hmacs: Option<HashSet<Hmac256>>,
+    allowlist: Option<&'a CompiledAllowlist>,
+}
+
+impl<'a> FindingFilters<'a> {
+    fn from_options(
+        options: &'a MaskRequestOptions<'_>,
+        allowlist: Option<&'a CompiledAllowlist>,
+    ) -> Self {
+        Self {
+            detector_keys: (!options.detector_keys.is_empty())
+                .then(|| options.detector_keys.iter().map(String::as_str).collect()),
+            severities: (!options.severities.is_empty())
+                .then(|| options.severities.iter().copied().collect()),
+            value_hmacs: (!options.value_hmacs.is_empty())
+                .then(|| options.value_hmacs.iter().copied().collect()),
+            allowlist,
+        }
+    }
+
+    const fn is_active(&self) -> bool {
+        self.detector_keys.is_some()
+            || self.severities.is_some()
+            || self.value_hmacs.is_some()
+            || self.allowlist.is_some()
+    }
+}
+
+fn has_selective_indices(options: &MaskRequestOptions<'_>) -> bool {
+    !options.finding_indices.is_empty() || !options.excluded_finding_indices.is_empty()
+}
+
+enum PreparedObjectSelection {
+    TruncatedForHmac,
+    Selected {
+        items: Vec<MaskItem>,
+        excluded_count: usize,
+    },
+}
+
+fn prepare_object_mask_selection(
+    store: &ScanStore,
+    summary: &ObjectScanSummary,
+    meta: &ScanMeta,
+    plan: &ads_detect::DetectionPlan,
+    options: &MaskRequestOptions<'_>,
+    filters: &FindingFilters<'_>,
+) -> Result<PreparedObjectSelection, AppError> {
+    let findings = store.read_object_findings(summary.object_id)?;
+    let selected = select_findings_for_object(summary, &findings, meta, plan, options, filters)?;
+    if !options.value_hmacs.is_empty()
+        && summary
+            .object_flags
+            .contains(ObjectFlags::LOCATORS_TRUNCATED)
+    {
+        return Ok(PreparedObjectSelection::TruncatedForHmac);
+    }
+    let items = build_mask_items_from_selected(
+        &selected,
+        meta,
+        plan,
+        options.mask_config,
+        options.mask_char_override,
+    );
+    let excluded_count = findings.len().saturating_sub(items.len());
+    Ok(PreparedObjectSelection::Selected {
+        items,
+        excluded_count,
+    })
+}
+
+fn truncated_for_hmac_result(summary: &ObjectScanSummary) -> Result<MaskObjectResult, AppError> {
+    let source_path = if is_non_file_uri(&summary.uri) {
+        PathBuf::new()
+    } else {
+        parse_file_uri_to_path(&summary.uri)?
+    };
+    Ok(MaskObjectResult {
+        object_id: summary.object_id,
+        source_uri: summary.uri.clone(),
+        source_path,
+        output_path: None,
+        disposition: MaskObjectDisposition::Processed(MaskOutcome::AbortedTruncatedForHmac),
+        remediation_recorded: false,
+    })
+}
+
+fn validate_mask_request_options(options: &MaskRequestOptions<'_>) -> Result<(), AppError> {
+    if let Some(ch) = options.mask_char_override
+        && (ch == '\0' || ch.is_control())
+    {
+        return Err(AppError::InvalidInput(String::from(
+            "mask_char_override must not be NUL or a control character",
+        )));
+    }
+    if let Some(cfg) = options.mask_config
+        && (cfg.mask_char == '\0' || cfg.mask_char.is_control())
+    {
+        return Err(AppError::InvalidInput(String::from(
+            "mask_config.mask_char must not be NUL or a control character",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_value_hmacs_scan_status(
+    meta: &ScanMeta,
+    options: &MaskRequestOptions<'_>,
+) -> Result<(), AppError> {
+    let has_hmac_filter = !options.value_hmacs.is_empty()
+        || options
+            .object_filter
+            .as_ref()
+            .is_some_and(|f| f.value_hmac.is_some());
+    if has_hmac_filter && meta.status != ScanLifecycleState::Completed {
+        return Err(AppError::InvalidInput(format!(
+            "value_hmac masking requires a Completed scan (current status: {:?})",
+            meta.status
+        )));
+    }
+    Ok(())
+}
+
+fn lookup_affected_objects_by_value_hmacs(
+    store: &ScanStore,
+    value_hmacs: &[Hmac256],
+) -> Result<BTreeMap<u64, String>, AppError> {
+    let mut by_id: BTreeMap<u64, String> = BTreeMap::new();
+    for hmac in value_hmacs {
+        for row in lookup_objects_by_value_hmac_in_store(store, hmac)? {
+            if row.status == ObjectStatus::Affected {
+                by_id.entry(row.object_id).or_insert(row.uri);
+            }
+        }
+    }
+    Ok(by_id)
+}
+
+fn validate_selective_indices_single_object(
+    options: &MaskRequestOptions<'_>,
+    candidate_object_count: usize,
+) -> Result<(), AppError> {
+    if has_selective_indices(options) && candidate_object_count > 1 {
+        return Err(AppError::InvalidInput(format!(
+            "finding_indices/excluded_finding_indices require a single target object, got {candidate_object_count} objects"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_affected_object_ids(
+    store: &ScanStore,
+    options: &MaskRequestOptions<'_>,
+) -> Result<Vec<u64>, AppError> {
     let id_filter: Option<HashSet<u64>> =
         (!options.object_ids.is_empty()).then(|| options.object_ids.iter().copied().collect());
     let uri_filter: Option<HashSet<&str>> =
         (!options.uris.is_empty()).then(|| options.uris.iter().map(String::as_str).collect());
 
-    let snapshot = store.live_index_snapshot();
-    let mut affected: Vec<(u64, u32)> = Vec::new();
-    for (_seg_idx, seg) in snapshot.iter_segments() {
-        let Some(bitmap) = seg.by_status.get(&ObjectStatus::Affected) else {
-            continue;
-        };
-        affected.reserve(usize::try_from(bitmap.len()).unwrap_or(0));
-        for local_row in bitmap {
-            let Some(idx) = usize::try_from(local_row).ok() else {
+    let mut candidates: Vec<(u64, String)> = if let Some(ref filter) = options.object_filter {
+        let mut effective_filter = filter.clone();
+        if effective_filter.statuses.is_empty() {
+            effective_filter.statuses.push(ObjectStatus::Affected);
+        } else if !effective_filter.statuses.contains(&ObjectStatus::Affected) {
+            return Ok(Vec::new());
+        } else {
+            effective_filter.statuses = vec![ObjectStatus::Affected];
+        }
+        let total_rows =
+            usize::try_from(store.live_index_snapshot().total_rows).unwrap_or(usize::MAX);
+        let resp = store.query_objects(&ObjectPageRequest {
+            filter: effective_filter,
+            sort: ObjectSort::ObjectIdAsc,
+            offset: 0,
+            limit: total_rows,
+            anchor_object_id: None,
+            include_facets: false,
+        });
+        resp.rows
+            .into_iter()
+            .filter(|r| r.status == ObjectStatus::Affected)
+            .map(|r| (r.object_id, r.uri))
+            .collect()
+    } else if !options.value_hmacs.is_empty() {
+        lookup_affected_objects_by_value_hmacs(store, &options.value_hmacs)?
+            .into_iter()
+            .collect()
+    } else {
+        let snapshot = store.live_index_snapshot();
+        let mut affected: Vec<(u64, String)> = Vec::new();
+        for (_seg_idx, seg) in snapshot.iter_segments() {
+            let Some(bitmap) = seg.by_status.get(&ObjectStatus::Affected) else {
                 continue;
             };
-            let Some(&object_id) = seg.object_ids.get(idx) else {
-                continue;
-            };
-            if let Some(ref ids) = id_filter
-                && !ids.contains(&object_id)
-            {
-                continue;
-            }
-            if let Some(ref uris) = uri_filter {
-                let Some(uri) = seg.uri(idx) else {
+            affected.reserve(usize::try_from(bitmap.len()).unwrap_or(0));
+            for local_row in bitmap {
+                let Some(idx) = usize::try_from(local_row).ok() else {
                     continue;
                 };
-                if !uris.contains(uri) {
+                let Some(&object_id) = seg.object_ids.get(idx) else {
+                    continue;
+                };
+                if let Some(ref ids) = id_filter
+                    && !ids.contains(&object_id)
+                {
                     continue;
                 }
+                let uri = seg.uri(idx).unwrap_or("");
+                if let Some(ref uris) = uri_filter
+                    && !uris.contains(uri)
+                {
+                    continue;
+                }
+                affected.push((object_id, uri.to_owned()));
             }
-            affected.push((object_id, seg.global_row_id(local_row)));
         }
+        affected.sort_unstable_by_key(|(object_id, _)| *object_id);
+        affected.dedup_by_key(|(object_id, _)| *object_id);
+        return Ok(affected
+            .into_iter()
+            .map(|(object_id, _)| object_id)
+            .collect());
+    };
+
+    // Intersect with value_hmacs when object_filter was also provided (AND semantics).
+    if options.object_filter.is_some() && !options.value_hmacs.is_empty() {
+        let hmac_objects = lookup_affected_objects_by_value_hmacs(store, &options.value_hmacs)?;
+        candidates.retain(|(object_id, _)| hmac_objects.contains_key(object_id));
     }
-    affected.sort_unstable();
-    affected
+
+    if let Some(ref ids) = id_filter {
+        candidates.retain(|(object_id, _)| ids.contains(object_id));
+    }
+    if let Some(ref uris) = uri_filter {
+        candidates.retain(|(_, uri)| uris.contains(uri.as_str()));
+    }
+
+    candidates.sort_unstable_by_key(|(object_id, _)| *object_id);
+    candidates.dedup_by_key(|(object_id, _)| *object_id);
+    Ok(candidates
         .into_iter()
         .map(|(object_id, _)| object_id)
-        .collect()
+        .collect())
+}
+
+fn select_findings_for_object<'f>(
+    summary: &ObjectScanSummary,
+    all_findings: &'f [FindingRecord],
+    meta: &ScanMeta,
+    plan: &ads_detect::DetectionPlan,
+    options: &MaskRequestOptions<'_>,
+    filters: &FindingFilters<'_>,
+) -> Result<Vec<(&'f FindingRecord, String)>, AppError> {
+    if has_selective_indices(options) {
+        if summary
+            .object_flags
+            .contains(ObjectFlags::LOCATORS_TRUNCATED)
+        {
+            return Err(AppError::InvalidInput(format!(
+                "selective finding_indices/excluded_finding_indices are not allowed on object {} with LOCATORS_TRUNCATED",
+                summary.object_id
+            )));
+        }
+        for &idx in options
+            .finding_indices
+            .iter()
+            .chain(options.excluded_finding_indices.iter())
+        {
+            let Some(finding) = all_findings.get(idx) else {
+                return Err(AppError::InvalidInput(format!(
+                    "finding index {idx} out of bounds for object {} ({} findings)",
+                    summary.object_id,
+                    all_findings.len()
+                )));
+            };
+            let Some(expected) = options.expected_value_hmacs.get(&idx) else {
+                return Err(AppError::InvalidInput(format!(
+                    "missing expected_value_hmac for finding index {idx} on object {}",
+                    summary.object_id
+                )));
+            };
+            if *expected != finding.value_hmac {
+                return Err(AppError::InvalidInput(format!(
+                    "expected_value_hmac mismatch for finding index {idx} on object {}",
+                    summary.object_id
+                )));
+            }
+        }
+    }
+
+    let excluded_set: HashSet<usize> = options.excluded_finding_indices.iter().copied().collect();
+    let candidate_indices: Vec<usize> = if !options.finding_indices.is_empty() {
+        let mut seen = HashSet::with_capacity(options.finding_indices.len());
+        let mut out = Vec::with_capacity(options.finding_indices.len());
+        for &idx in &options.finding_indices {
+            if !excluded_set.contains(&idx) && seen.insert(idx) {
+                out.push(idx);
+            }
+        }
+        out
+    } else if !excluded_set.is_empty() {
+        (0..all_findings.len())
+            .filter(|idx| !excluded_set.contains(idx))
+            .collect()
+    } else {
+        (0..all_findings.len()).collect()
+    };
+
+    let mut selected = Vec::with_capacity(candidate_indices.len());
+    for idx in candidate_indices {
+        let finding = &all_findings[idx];
+        if let Some(ref hmacs) = filters.value_hmacs
+            && !hmacs.contains(&finding.value_hmac)
+        {
+            continue;
+        }
+        let Some(detector_key) = matching_detector_key(
+            finding,
+            meta,
+            plan,
+            filters.detector_keys.as_ref(),
+            filters.severities.as_ref(),
+        ) else {
+            continue;
+        };
+        if let Some(allowlist) = filters.allowlist
+            && allowlist.matches(
+                &finding.value_hmac,
+                (!detector_key.is_empty()).then_some(detector_key),
+            )
+        {
+            continue;
+        }
+        selected.push((finding, detector_key.to_owned()));
+    }
+    Ok(selected)
+}
+
+fn build_mask_items_from_selected(
+    selected: &[(&FindingRecord, String)],
+    meta: &ScanMeta,
+    plan: &ads_detect::DetectionPlan,
+    mask_config: Option<MaskConfig>,
+    mask_char_override: Option<char>,
+) -> Vec<MaskItem> {
+    let mut items = Vec::with_capacity(selected.len());
+    for (finding, detector_key) in selected {
+        let mut item = MaskItem::new(
+            finding.locator.clone(),
+            detector_key.as_str(),
+            meta.key_id,
+            finding.value_hmac,
+        )
+        .with_finding_flags(finding.flags);
+        if let Some(cfg) =
+            resolve_effective_mask_config(mask_config, mask_char_override, plan, detector_key)
+        {
+            item = item.with_mask_config(cfg);
+        }
+        items.push(item);
+    }
+    items
+}
+
+fn build_preview_samples(
+    workspace: &Workspace,
+    meta: &ScanMeta,
+    summary: &ObjectScanSummary,
+    source_file: Option<&Path>,
+    selected: &[(&FindingRecord, String)],
+    plan: &ads_detect::DetectionPlan,
+    options: &MaskRequestOptions<'_>,
+) -> Vec<MaskPreviewSample> {
+    let reveal_svc = workspace.reveal_service();
+    let reveal_opts = RevealContextOptions {
+        mode: ContextDisplayMode::Raw,
+        context_radius_chars: 0,
+        custom_validator: options.custom_validator,
+        ..RevealContextOptions::default()
+    };
+
+    let mut samples = Vec::with_capacity(selected.len().min(MAX_DRY_RUN_PREVIEW_SAMPLES));
+    for (finding, detector_key) in selected.iter().take(MAX_DRY_RUN_PREVIEW_SAMPLES) {
+        let before_preview = finding.masked_preview.as_str().to_owned();
+        let effective_cfg = resolve_effective_mask_config(
+            options.mask_config,
+            options.mask_char_override,
+            plan,
+            detector_key,
+        );
+        let masked_preview = match (effective_cfg, source_file) {
+            (None, _) => before_preview.clone(),
+            (Some(cfg), Some(path)) => match reveal_svc.reveal_finding_at_path_with_key(
+                path,
+                finding,
+                detector_key,
+                meta.key_id,
+                summary.encoding.clone(),
+                &reveal_opts,
+            ) {
+                RevealContextOutcome::Revealed {
+                    matched_value: Some(raw_value),
+                    status: SpanVerifyStatus::Verified,
+                    ..
+                } => (*apply_mask_for_detector(&raw_value, &cfg, detector_key)).clone(),
+                _ => preview_without_source(&before_preview, &cfg, detector_key),
+            },
+            (Some(cfg), None) => preview_without_source(&before_preview, &cfg, detector_key),
+        };
+        samples.push(MaskPreviewSample {
+            detector_key: detector_key.clone(),
+            before_preview,
+            masked_preview,
+        });
+    }
+    samples
+}
+
+fn preview_without_source(before_preview: &str, cfg: &MaskConfig, detector_key: &str) -> String {
+    match cfg.strategy {
+        MaskStrategy::Redact | MaskStrategy::RedactLabel => {
+            (*apply_mask_for_detector(before_preview, cfg, detector_key)).clone()
+        }
+        MaskStrategy::PreserveFormat | MaskStrategy::KeepFirst | MaskStrategy::KeepLast => {
+            before_preview.to_owned()
+        }
+    }
+}
+
+fn push_unique_blocker(blockers: &mut Vec<MaskOutcome>, outcome: MaskOutcome) {
+    if !blockers.contains(&outcome) {
+        blockers.push(outcome);
+    }
+}
+
+fn is_local_metadata_stale(meta: &fs::Metadata, recorded_fp: Option<&SourceFingerprint>) -> bool {
+    let Some(fp) = recorded_fp else {
+        return false;
+    };
+    if meta.len() != fp.size_bytes {
+        return true;
+    }
+    if let Some(expected_mtime) = fp.mtime_ns
+        && let Ok(modified) = meta.modified()
+        && let Some(actual_mtime) = system_time_to_unix_ns(modified)
+        && actual_mtime != expected_mtime
+    {
+        return true;
+    }
+    false
+}
+
+fn apply_live_dry_run_outcome(
+    outcome: MaskOutcome,
+    stale: &mut bool,
+    signed: &mut bool,
+    unsupported_format: &mut bool,
+    planned_replacements: &mut usize,
+    blockers: &mut Vec<MaskOutcome>,
+) {
+    match outcome {
+        MaskOutcome::Masked {
+            replaced_count,
+            warnings,
+            ..
+        } => {
+            *planned_replacements = replaced_count;
+            if warnings
+                .iter()
+                .any(|w| matches!(w, MaskWarning::DigitalSignatureStripped))
+            {
+                *signed = true;
+            }
+        }
+        MaskOutcome::AbortedDigitallySigned => {
+            *signed = true;
+            push_unique_blocker(blockers, MaskOutcome::AbortedDigitallySigned);
+        }
+        MaskOutcome::AbortedSourceModified => {
+            *stale = true;
+            push_unique_blocker(blockers, MaskOutcome::AbortedSourceModified);
+        }
+        MaskOutcome::UnsupportedLocator
+        | MaskOutcome::UnsupportedEncryptedContainer
+        | MaskOutcome::UnsupportedFormulaCell => {
+            *unsupported_format = true;
+            *planned_replacements = 0;
+            push_unique_blocker(blockers, outcome);
+        }
+        other => {
+            push_unique_blocker(blockers, other);
+        }
+    }
 }
 
 fn matching_detector_key<'a>(
@@ -1344,72 +2530,6 @@ fn matching_detector_key<'a>(
         return None;
     }
     Some(detector_key)
-}
-
-fn has_matching_finding(
-    findings: &[FindingRecord],
-    meta: &ScanMeta,
-    plan: &ads_detect::DetectionPlan,
-    detector_key_filter: Option<&HashSet<&str>>,
-    severity_filter: Option<&HashSet<Severity>>,
-) -> bool {
-    findings.iter().any(|finding| {
-        matching_detector_key(finding, meta, plan, detector_key_filter, severity_filter).is_some()
-    })
-}
-
-fn build_mask_items(
-    findings: &[FindingRecord],
-    meta: &ScanMeta,
-    plan: &ads_detect::DetectionPlan,
-    options: &MaskRequestOptions<'_>,
-) -> Vec<MaskItem> {
-    let detector_key_filter: Option<HashSet<&str>> = (!options.detector_keys.is_empty())
-        .then(|| options.detector_keys.iter().map(String::as_str).collect());
-    let severity_filter: Option<HashSet<Severity>> =
-        (!options.severities.is_empty()).then(|| options.severities.iter().copied().collect());
-    build_mask_items_with_filters(
-        findings,
-        meta,
-        plan,
-        options.mask_config,
-        options.mask_char_override,
-        detector_key_filter.as_ref(),
-        severity_filter.as_ref(),
-    )
-}
-
-fn build_mask_items_with_filters(
-    findings: &[FindingRecord],
-    meta: &ScanMeta,
-    plan: &ads_detect::DetectionPlan,
-    mask_config: Option<MaskConfig>,
-    mask_char_override: Option<char>,
-    detector_key_filter: Option<&HashSet<&str>>,
-    severity_filter: Option<&HashSet<Severity>>,
-) -> Vec<MaskItem> {
-    let mut items = Vec::with_capacity(findings.len());
-    for finding in findings {
-        let Some(detector_key) =
-            matching_detector_key(finding, meta, plan, detector_key_filter, severity_filter)
-        else {
-            continue;
-        };
-        let mut item = MaskItem::new(
-            finding.locator.clone(),
-            detector_key,
-            meta.key_id,
-            finding.value_hmac,
-        )
-        .with_finding_flags(finding.flags);
-        let effective_cfg =
-            resolve_effective_mask_config(mask_config, mask_char_override, plan, detector_key);
-        if let Some(cfg) = effective_cfg {
-            item = item.with_mask_config(cfg);
-        }
-        items.push(item);
-    }
-    items
 }
 
 fn resolve_effective_mask_config(
@@ -1603,8 +2723,7 @@ fn is_remote_object_plannable(
     plan: &ads_detect::DetectionPlan,
     summary: &ObjectScanSummary,
     options: &MaskRequestOptions<'_>,
-    detector_key_filter: Option<&HashSet<&str>>,
-    severity_filter: Option<&HashSet<Severity>>,
+    filters: &FindingFilters<'_>,
     dispatcher: &ads_reveal::MaskDispatcher,
     lazy_conn: &mut LazyScanConnector<'_>,
 ) -> Result<bool, AppError> {
@@ -1613,14 +2732,13 @@ fn is_remote_object_plannable(
         RemoteConnectorClass::FileObjectOrUnknown => {}
     }
     let findings = store.read_object_findings(summary.object_id)?;
-    let items = build_mask_items_with_filters(
-        &findings,
+    let selected = select_findings_for_object(summary, &findings, meta, plan, options, filters)?;
+    let items = build_mask_items_from_selected(
+        &selected,
         meta,
         plan,
         options.mask_config,
         options.mask_char_override,
-        detector_key_filter,
-        severity_filter,
     );
     if items.is_empty() {
         return Ok(false);
@@ -2046,6 +3164,8 @@ struct StagedRemoteObject {
 fn handle_remote_write_back_result(
     scan_dir: &Path,
     summary: &ObjectScanSummary,
+    items: &[MaskItem],
+    excluded_count: usize,
     masked_path: &Path,
     masked_sha256: [u8; 32],
     replaced_count: usize,
@@ -2070,13 +3190,15 @@ fn handle_remote_write_back_result(
                     backup_path: PathBuf::from(backup_uri),
                 });
             }
-            let event = RemediationEvent {
-                object_id: summary.object_id,
-                source_uri: summary.uri.clone(),
-                new_fingerprint: remote_fp.clone(),
-                replaced_count: u64::try_from(replaced_count).unwrap_or(u64::MAX),
-                timestamp_ns: now_unix_ns(),
-            };
+            let event = build_remediation_event(
+                summary.object_id,
+                &summary.uri,
+                remote_fp.clone(),
+                replaced_count,
+                items,
+                excluded_count,
+                &warnings,
+            );
             ScanStore::append_remediation_event(scan_dir, event)?;
             Ok(MaskObjectResult {
                 object_id: summary.object_id,
@@ -2177,52 +3299,84 @@ fn remote_processed_result(summary: &ObjectScanSummary, outcome: MaskOutcome) ->
     }
 }
 
+struct RemoteStageError {
+    outcome: MaskOutcome,
+    exceeds_stage_limit: bool,
+}
+
 fn download_remote_to_stage(
     paths: &WorkspacePaths,
     opened: &OpenedConnection,
     uri: &str,
     virtual_path: &Path,
     max_stage_bytes: u64,
-) -> Result<Result<StagedRemoteObject, Box<MaskOutcome>>, AppError> {
+) -> Result<Result<StagedRemoteObject, Box<RemoteStageError>>, AppError> {
     let opaque_key = match opened.adapter.resolve_uri_to_key(uri) {
         Ok(key) => key,
-        Err(err) => return Ok(Err(Box::new(map_connector_read_error(&err)))),
+        Err(err) => {
+            return Ok(Err(Box::new(RemoteStageError {
+                outcome: map_connector_read_error(&err),
+                exceeds_stage_limit: false,
+            })));
+        }
     };
     let (remote_meta, mut reader) = match opened.adapter.open_for_meta_and_read(&opaque_key, None) {
         Ok(pair) => pair,
-        Err(err) => return Ok(Err(Box::new(map_connector_read_error(&err)))),
+        Err(err) => {
+            return Ok(Err(Box::new(RemoteStageError {
+                outcome: map_connector_read_error(&err),
+                exceeds_stage_limit: false,
+            })));
+        }
     };
     if let Some(total_len) = remote_meta.total_len
         && total_len > max_stage_bytes
     {
-        return Ok(Err(Box::new(MaskOutcome::IoError(format!(
-            "remote object size {total_len} exceeds max_remote_stage_bytes ({max_stage_bytes})"
-        )))));
+        return Ok(Err(Box::new(RemoteStageError {
+            outcome: MaskOutcome::IoError(format!(
+                "remote object size {total_len} exceeds max_remote_stage_bytes ({max_stage_bytes})"
+            )),
+            exceeds_stage_limit: true,
+        })));
     }
 
     let guard = RemoteStageGuard::new(paths)?;
     let (staged_path, mut staged_file) = guard.create_staged_file("src", virtual_path)?;
     let mut downloaded = 0u64;
     let mut limited_reader = reader.as_mut().take(max_stage_bytes.saturating_add(1));
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
     loop {
         let n = match limited_reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(err) => return Ok(Err(Box::new(MaskOutcome::IoError(err.to_string())))),
+            Err(err) => {
+                return Ok(Err(Box::new(RemoteStageError {
+                    outcome: MaskOutcome::IoError(err.to_string()),
+                    exceeds_stage_limit: false,
+                })));
+            }
         };
         downloaded = downloaded.saturating_add(n as u64);
         if downloaded > max_stage_bytes {
-            return Ok(Err(Box::new(MaskOutcome::IoError(format!(
-                "remote object exceeded max_remote_stage_bytes ({max_stage_bytes}) during download"
-            )))));
+            return Ok(Err(Box::new(RemoteStageError {
+                outcome: MaskOutcome::IoError(format!(
+                    "remote object exceeded max_remote_stage_bytes ({max_stage_bytes}) during download"
+                )),
+                exceeds_stage_limit: true,
+            })));
         }
         if let Err(err) = staged_file.write_all(&buf[..n]) {
-            return Ok(Err(Box::new(MaskOutcome::IoError(err.to_string()))));
+            return Ok(Err(Box::new(RemoteStageError {
+                outcome: MaskOutcome::IoError(err.to_string()),
+                exceeds_stage_limit: false,
+            })));
         }
     }
     if let Err(err) = staged_file.flush() {
-        return Ok(Err(Box::new(MaskOutcome::IoError(err.to_string()))));
+        return Ok(Err(Box::new(RemoteStageError {
+            outcome: MaskOutcome::IoError(err.to_string()),
+            exceeds_stage_limit: false,
+        })));
     }
     drop(staged_file);
 
@@ -2237,7 +3391,7 @@ fn download_remote_to_stage(
 fn compute_file_sha256_and_len(path: &Path) -> Result<(u64, [u8; 32]), std::io::Error> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
     let mut total = 0u64;
     loop {
         let n = file.read(&mut buf)?;
@@ -2369,6 +3523,8 @@ mod tests {
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         };
         let store = ScanStore::create(tmp.path(), cfg, gov).expect("create store");
         let scan_dir = store.scan_dir().to_path_buf();
@@ -2412,7 +3568,8 @@ mod tests {
         drop(store);
 
         let ro = ScanStore::open_readonly(&scan_dir).expect("open ro");
-        let all = collect_affected_object_ids(&ro, &MaskRequestOptions::new(MaskMode::DryRun));
+        let all = collect_affected_object_ids(&ro, &MaskRequestOptions::new(MaskMode::DryRun))
+            .expect("collect all");
         let expected: Vec<u64> = (1..=total_affected).collect();
         assert_eq!(all, expected);
 
@@ -2423,7 +3580,7 @@ mod tests {
             String::from("file:///data/item_1199.txt"),
             String::from("file:///data/clean.txt"),
         ];
-        let filtered = collect_affected_object_ids(&ro, &filtered_opts);
+        let filtered = collect_affected_object_ids(&ro, &filtered_opts).expect("collect filtered");
         assert_eq!(filtered, vec![42, 1199]);
     }
 

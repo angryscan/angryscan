@@ -15,10 +15,11 @@ use ads_plugin::{
     RegistryModuleEntry,
 };
 use ads_plugin_runtime::{
-    ConnectorCapabilities, ConnectorDiscoverContext, ConnectorObjectMeta, ConnectorOpError,
-    ConnectorOpenOptions, ConnectorRecordBatch, ConnectorRuntimeBackend, ConnectorRuntimeHandle,
-    ConnectorWriteRequest, ConnectorWriteResult, NativeConnectorInstance, PluginConnectorAdapter,
-    RemoteObjectWriteBackend, VerifiedInstalledModule,
+    ConnectorCapabilities, ConnectorChildKind, ConnectorDiscoverContext, ConnectorHasChildrenHint,
+    ConnectorListRequest, ConnectorObjectMeta, ConnectorOpError, ConnectorOpenOptions,
+    ConnectorRecordBatch, ConnectorRuntimeBackend, ConnectorRuntimeHandle, ConnectorWriteRequest,
+    ConnectorWriteResult, NativeConnectorInstance, PluginConnectorAdapter,
+    RemoteObjectWriteBackend, VerifiedInstalledModule, validate_and_normalize_selected_roots,
 };
 use ads_reveal::{SourceLocatorProvider, SourceProviderError};
 use ads_types::{Locator, LocatorSegment, ReadPlan};
@@ -27,6 +28,7 @@ use tempfile::TempDir;
 use crate::c_fixtures::{
     connector_v1_1_cdylib_path, connector_v1_4_bad_caps_cdylib_path,
     connector_v1_4_full_cdylib_path, connector_v1_4_missing_req_cdylib_path,
+    connector_v1_5_full_cdylib_path,
 };
 
 fn test_governor() -> Arc<MemoryGovernor> {
@@ -1742,4 +1744,509 @@ fn sdk_random_access_connector_prefers_random_access_over_fetch_locator_slice_an
         .expect("fallback fetch_locator_slice");
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
     assert_eq!(&*fallback_slice.bytes, b"fallback-slice");
+}
+
+// ---------------------------------------------------------------------------
+// Connector ABI v1.5 Integration Tests
+// ---------------------------------------------------------------------------
+
+fn load_v15_connector(cfg_json: &str) -> Arc<NativeConnectorInstance> {
+    let dir = TempDir::new().expect("tempdir");
+    let inst = NativeConnectorInstance::load_from_path(
+        connector_v1_5_full_cdylib_path(),
+        dir.path(),
+        cfg_json.as_bytes(),
+        test_governor(),
+    )
+    .expect("load full v1.5 connector");
+    Arc::new(inst)
+}
+
+#[test]
+fn v1_4_connector_loaded_via_v1_5_validator_fails_closed_for_v1_5_features() {
+    let backend = load_full_connector("{}");
+    assert!(!backend.capabilities().supports_list_children());
+    assert!(!backend.capabilities().supports_multi_root());
+
+    // list_children on v1.4 plugin returns Unsupported
+    let err = backend
+        .list_children(&ConnectorListRequest::default(), None)
+        .expect_err("v1.4 plugin must reject list_children");
+    assert!(
+        matches!(err, ConnectorOpError::Unsupported(_)),
+        "expected Unsupported, got {err:?}"
+    );
+
+    // discover with non-empty selected_roots on v1.4 plugin fails closed with Unsupported
+    let ctx = ConnectorDiscoverContext {
+        selected_roots: vec![String::from("hr/")],
+        ..ConnectorDiscoverContext::default()
+    };
+    let err = backend
+        .discover(&ctx, &|| false, &mut |_| true)
+        .expect_err("v1.4 plugin without CAP_MULTI_ROOT must fail closed");
+    assert!(
+        matches!(err, ConnectorOpError::Unsupported(_)),
+        "expected Unsupported, got {err:?}"
+    );
+}
+
+#[test]
+fn v1_5_connector_list_children_pagination_cancel_and_limits() {
+    let backend = load_v15_connector("{}");
+    assert!(backend.capabilities().supports_list_children());
+    assert!(backend.capabilities().supports_multi_root());
+
+    let adapter = PluginConnectorAdapter::new("mock15", backend);
+
+    // Page 1 (page_size = 0 normalizes to 200)
+    let page1 = adapter
+        .list_children(&ConnectorListRequest::default(), None)
+        .expect("list_children page 1");
+    assert_eq!(page1.entries.len(), 2);
+    assert_eq!(page1.entries[0].kind, ConnectorChildKind::Dir);
+    assert_eq!(
+        page1.entries[0].has_children_hint,
+        ConnectorHasChildrenHint::True
+    );
+    assert_eq!(page1.entries[0].item_count_hint, Some(10));
+    assert_eq!(page1.entries[0].opaque_key, "hr/");
+    assert_eq!(page1.entries[1].opaque_key, "finance/");
+    assert_eq!(page1.next_cursor.as_deref(), Some("page2"));
+    assert!(page1.truncated);
+
+    // Page 2 via cursor
+    let page2 = adapter
+        .list_children(
+            &ConnectorListRequest {
+                cursor: page1.next_cursor,
+                ..ConnectorListRequest::default()
+            },
+            None,
+        )
+        .expect("list_children page 2");
+    assert_eq!(page2.entries.len(), 1);
+    assert_eq!(page2.entries[0].kind, ConnectorChildKind::File);
+    assert_eq!(
+        page2.entries[0].has_children_hint,
+        ConnectorHasChildrenHint::False
+    );
+    assert_eq!(page2.entries[0].size_bytes, Some(1234));
+    assert_eq!(page2.entries[0].opaque_key, "notes.txt");
+    assert!(!page2.truncated);
+    assert!(page2.next_cursor.is_none());
+
+    // Cancellation before FFI call
+    let cancel_flag = AtomicBool::new(true);
+    let cancel_fn = || cancel_flag.load(Ordering::SeqCst);
+    let err = adapter
+        .list_children(&ConnectorListRequest::default(), Some(&cancel_fn))
+        .expect_err("cancelled list_children must fail");
+    assert_eq!(err, ConnectorOpError::Cancelled);
+
+    // Mid-call cancellation via BorrowedCancelCtx inside the C plugin
+    let cancel_calls = AtomicUsize::new(0);
+    let mid_cancel = || cancel_calls.fetch_add(1, Ordering::SeqCst) >= 1;
+    let err = adapter
+        .list_children(&ConnectorListRequest::default(), Some(&mid_cancel))
+        .expect_err("mid-call BorrowedCancelCtx cancellation must fail");
+    assert_eq!(err, ConnectorOpError::Cancelled);
+    assert!(cancel_calls.load(Ordering::SeqCst) >= 2);
+
+    // Overflow protection: plugin emits 2 entries + next_cursor="page2" while page_size=1;
+    // host must cap at 1 entry, set truncated=true, and drop next_cursor to avoid skipping entry #2.
+    let overflow_page = adapter
+        .list_children(
+            &ConnectorListRequest {
+                page_size: 1,
+                ..ConnectorListRequest::default()
+            },
+            None,
+        )
+        .expect("overflow page");
+    assert_eq!(overflow_page.entries.len(), 1);
+    assert!(overflow_page.truncated);
+    assert!(
+        overflow_page.next_cursor.is_none(),
+        "overflowed page must drop next_cursor to prevent skipping dropped entries"
+    );
+
+    // page_size = 1500 -> InvalidArgument
+    let err = adapter
+        .list_children(
+            &ConnectorListRequest {
+                page_size: 1500,
+                ..ConnectorListRequest::default()
+            },
+            None,
+        )
+        .expect_err("page_size > 1000 must fail");
+    assert!(matches!(err, ConnectorOpError::InvalidArgument(_)));
+
+    // cursor > 4 KiB -> InvalidArgument
+    let err = adapter
+        .list_children(
+            &ConnectorListRequest {
+                cursor: Some("x".repeat(4097)),
+                ..ConnectorListRequest::default()
+            },
+            None,
+        )
+        .expect_err("cursor > 4096 must fail");
+    assert!(matches!(err, ConnectorOpError::InvalidArgument(_)));
+
+    // Traversal in parent_key -> InvalidArgument
+    let err = adapter
+        .list_children(
+            &ConnectorListRequest {
+                parent_key: Some(String::from("../etc")),
+                ..ConnectorListRequest::default()
+            },
+            None,
+        )
+        .expect_err("traversal parent_key must fail");
+    assert!(matches!(err, ConnectorOpError::InvalidArgument(_)));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v1_5_connector_selected_roots_fail_closed_subsumption_and_traversal_rejection() {
+    // 1. Fail-closed when plugin does not advertise CAP_MULTI_ROOT
+    let no_multi = load_v15_connector(r#"{"no_multi_root":true}"#);
+    assert!(!no_multi.capabilities().supports_multi_root());
+    let ctx = ConnectorDiscoverContext {
+        selected_roots: vec![String::from("hr/")],
+        ..ConnectorDiscoverContext::default()
+    };
+    let err = no_multi
+        .discover(&ctx, &|| false, &mut |_| true)
+        .expect_err("must fail closed without CAP_MULTI_ROOT");
+    assert!(matches!(err, ConnectorOpError::Unsupported(_)));
+
+    // 2. Subsumption: ["hr/", "hr/2026/"] -> ["hr/"] passed to plugin
+    let backend = load_v15_connector("{}");
+    let mut captured_keys = Vec::new();
+    let ctx_subsume = ConnectorDiscoverContext {
+        selected_roots: vec![String::from("hr/"), String::from("hr/2026/")],
+        ..ConnectorDiscoverContext::default()
+    };
+    backend
+        .discover(&ctx_subsume, &|| false, &mut |ev| {
+            if let DiscoveryEvent::Object(o) = ev {
+                captured_keys.push(o.opaque_key);
+            }
+            true
+        })
+        .expect("discover with subsumed roots");
+    assert_eq!(captured_keys, vec![r#"["hr/"]"#]);
+
+    // 3. Segment boundary: ["corp/hr", "corp/hr2"] MUST preserve both
+    captured_keys.clear();
+    let ctx_boundary = ConnectorDiscoverContext {
+        selected_roots: vec![String::from("corp/hr"), String::from("corp/hr2")],
+        ..ConnectorDiscoverContext::default()
+    };
+    backend
+        .discover(&ctx_boundary, &|| false, &mut |ev| {
+            if let DiscoveryEvent::Object(o) = ev {
+                captured_keys.push(o.opaque_key);
+            }
+            true
+        })
+        .expect("discover with sibling prefix roots");
+    assert_eq!(captured_keys, vec![r#"["corp/hr","corp/hr2"]"#]);
+
+    // 4. Child-before-parent subsumption and DB JSON keys preserved
+    let norm = validate_and_normalize_selected_roots(&[
+        String::from("hr/2026/q1"),
+        String::from("hr/"),
+        String::from(r#"{"schema":"public","table":"users"}"#),
+    ])
+    .expect("valid roots");
+    assert_eq!(
+        norm,
+        vec![
+            String::from("hr/"),
+            String::from(r#"{"schema":"public","table":"users"}"#),
+        ]
+    );
+
+    // 5. Reject traversal, backslash, percent-encoding, multi-layer encoding, fake JSON prefix,
+    //    URI schemes, NUL/CRLF, drive/UNC
+    let bad_roots = [
+        "",
+        "../finance",
+        r"..\finance",
+        "hr/../secret",
+        "%2e%2e/x",
+        "%2E%2E/x",
+        "%252e%252e/x",
+        "%25%32%35%25%33%32%25%33%35%25%33%32%25%36%35%25%32%35%25%33%32%25%33%35%25%33%32%25%36%35/x",
+        "{GUID}/../secret",
+        "{https://evil.host/x",
+        r"{C:\Windows",
+        "hr%2fsecret",
+        "hr%5csecret",
+        "https://evil.host/x",
+        "http://evil.host/x",
+        "file:///etc/passwd",
+        "smb://server/share",
+        "hr/\0bad",
+        "hr/\r\nbad",
+        r#"{"schema":"hr\u0000x"}"#,
+        r#"{"table":"t\n1"}"#,
+        r#"{"k\r":"v"}"#,
+        r"C:\Windows\System32",
+        "C:/Windows/System32",
+        r"\\server\share",
+        "//server/share",
+        r#" {"bucket":"other-bucket","host":"169.254.169.254"}"#,
+        "\t{\"database\":\"other_db\"}",
+        r#"{"database":"prod"} "#,
+        // Round 1 audit regressions:
+        "   ",
+        "\t  ",
+        "hr//secret",
+        "a/b//c",
+        "/C:/Windows/System32",
+        "///D:/secret",
+        " C:/Windows/System32",
+        "\tC:/Windows",
+        "hr/%ff/bad",
+        "hr/%c0%af/bad",
+        // Duplicate JSON keys (top-level & nested)
+        r#"{"schema":"a\u0000","schema":"safe"}"#,
+        r#"{"schema":"public","nested":{"k":"1","k":"2"}}"#,
+        // Forbidden JSON keys (case-insensitive)
+        r#"{"endpoint":"internal"}"#,
+        r#"{"HOST":"169.254.169.254"}"#,
+        r#"{"Password":"secret"}"#,
+        r#"{"dsn":"pg"}"#,
+        r#"{"nested":{"Credentials":"x"}}"#,
+        r#"{"api_key":"abc"}"#,
+        // URI scheme in JSON string value or key
+        r#"{"schema":"https://evil.host/x"}"#,
+        r#"{"items":["smb://server/share"]}"#,
+        r#"{"https://evil.host/x":"v"}"#,
+        // Percent-encoded JSON object smuggling
+        "%7B%22host%22%3A%22evil%22%7D",
+        "%257B%2522schema%2522%253A%2522public%2522%257D",
+    ];
+    for bad in bad_roots {
+        let err = validate_and_normalize_selected_roots(&[String::from(bad)])
+            .expect_err(&format!("expected rejection for bad root: {bad:?}"));
+        assert!(
+            matches!(err, ConnectorOpError::InvalidArgument(_)),
+            "expected InvalidArgument for {bad:?}, got {err:?}"
+        );
+    }
+
+    // Excessive nested percent-encoding (> 16 iterations) must be rejected
+    let mut deeply_encoded = String::from("a");
+    for _ in 0..17 {
+        deeply_encoded = deeply_encoded.replace('%', "%25");
+        if deeply_encoded == "a" {
+            deeply_encoded = String::from("%61");
+        }
+    }
+    assert!(matches!(
+        validate_and_normalize_selected_roots(&[deeply_encoded]),
+        Err(ConnectorOpError::InvalidArgument(_))
+    ));
+
+    // Non-JSON folder name starting with '{' (e.g. {GUID}) is still accepted as a path
+    let guid_norm = validate_and_normalize_selected_roots(&[String::from("{GUID}/docs")])
+        .expect("non-JSON {GUID} path must be accepted");
+    assert_eq!(guid_norm, vec![String::from("{GUID}/docs")]);
+
+    // Whitespace-only parent_key must be rejected in validate_and_normalize_list_request
+    let ws_req = ConnectorListRequest {
+        parent_key: Some(String::from("   ")),
+        ..ConnectorListRequest::default()
+    };
+    assert!(matches!(
+        ads_plugin_runtime::validate_and_normalize_list_request(&ws_req),
+        Err(ConnectorOpError::InvalidArgument(_))
+    ));
+
+    // 6. Reject > 256 roots and > 64 KiB serialized JSON
+    let too_many: Vec<String> = (0..257).map(|i| format!("dir_{i}/")).collect();
+    assert!(matches!(
+        validate_and_normalize_selected_roots(&too_many),
+        Err(ConnectorOpError::InvalidArgument(_))
+    ));
+    let huge_roots = vec!["a".repeat(65 * 1024)];
+    assert!(matches!(
+        validate_and_normalize_selected_roots(&huge_roots),
+        Err(ConnectorOpError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn plugin_connector_adapter_enforces_v1_5_guards_for_non_native_backends() {
+    use ads_plugin::{ADS_CONNECTOR_CAP_LIST_CHILDREN, ADS_CONNECTOR_CAP_MULTI_ROOT};
+    use ads_plugin_runtime::ConnectorListPage;
+    use std::sync::Mutex;
+
+    struct RecordingMockBackend {
+        caps: ConnectorCapabilities,
+        seen_roots: Mutex<Vec<Vec<String>>>,
+        seen_page_sizes: Mutex<Vec<u32>>,
+    }
+
+    impl ConnectorRuntimeBackend for RecordingMockBackend {
+        fn capabilities(&self) -> &ConnectorCapabilities {
+            &self.caps
+        }
+        fn test_connection(
+            &self,
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<String, ConnectorOpError> {
+            Ok(String::from("ok"))
+        }
+        fn discover(
+            &self,
+            ctx: &ConnectorDiscoverContext,
+            _cancel: &dyn Fn() -> bool,
+            _emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), ConnectorOpError> {
+            self.seen_roots
+                .lock()
+                .unwrap()
+                .push(ctx.selected_roots.clone());
+            Ok(())
+        }
+        fn open_object(
+            &self,
+            _opaque_key: &str,
+            _opts: &ConnectorOpenOptions,
+        ) -> Result<Box<dyn ConnectorRuntimeHandle>, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("unused")))
+        }
+        fn fetch_locator_slice(
+            &self,
+            _uri: &str,
+            _segments_json: &[u8],
+        ) -> Result<Option<Vec<u8>>, ConnectorOpError> {
+            Ok(None)
+        }
+        fn write_object(
+            &self,
+            _req: &ConnectorWriteRequest,
+            _reader: &mut (dyn Read + Send),
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<ConnectorWriteResult, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("unused")))
+        }
+        fn resolve_uri_to_key(&self, _uri: &str) -> Result<String, ConnectorOpError> {
+            Err(ConnectorOpError::Unsupported(String::from("unused")))
+        }
+        fn list_children(
+            &self,
+            req: &ConnectorListRequest,
+            _cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        ) -> Result<ConnectorListPage, ConnectorOpError> {
+            self.seen_page_sizes.lock().unwrap().push(req.page_size);
+            Ok(ConnectorListPage::default())
+        }
+    }
+
+    // Without CAP_MULTI_ROOT / CAP_LIST_CHILDREN: adapter fails closed before calling backend
+    let restricted = Arc::new(RecordingMockBackend {
+        caps: ConnectorCapabilities {
+            cap_flags: ADS_CONNECTOR_CAP_BYTE_READ,
+            max_concurrent_opens: 1,
+            uri_schemes: vec![String::from("mock")],
+        },
+        seen_roots: Mutex::new(Vec::new()),
+        seen_page_sizes: Mutex::new(Vec::new()),
+    });
+    let restricted_adapter = PluginConnectorAdapter::new("mock", Arc::clone(&restricted) as _)
+        .with_discover_context(ConnectorDiscoverContext {
+            selected_roots: vec![String::from("hr/")],
+            ..ConnectorDiscoverContext::default()
+        });
+    assert!(
+        restricted_adapter
+            .discover(&|| false, &mut |_| true)
+            .is_err(),
+        "adapter must fail closed when backend lacks CAP_MULTI_ROOT"
+    );
+    assert!(restricted.seen_roots.lock().unwrap().is_empty());
+    assert!(matches!(
+        restricted_adapter.list_children(&ConnectorListRequest::default(), None),
+        Err(ConnectorOpError::Unsupported(_))
+    ));
+    assert!(restricted.seen_page_sizes.lock().unwrap().is_empty());
+
+    // With capabilities: adapter normalizes selected_roots and validates/normalizes list_children
+    let capable = Arc::new(RecordingMockBackend {
+        caps: ConnectorCapabilities {
+            cap_flags: ADS_CONNECTOR_CAP_BYTE_READ
+                | ADS_CONNECTOR_CAP_LIST_CHILDREN
+                | ADS_CONNECTOR_CAP_MULTI_ROOT,
+            max_concurrent_opens: 1,
+            uri_schemes: vec![String::from("mock")],
+        },
+        seen_roots: Mutex::new(Vec::new()),
+        seen_page_sizes: Mutex::new(Vec::new()),
+    });
+    let capable_adapter = PluginConnectorAdapter::new("mock", Arc::clone(&capable) as _)
+        .with_discover_context(ConnectorDiscoverContext {
+            selected_roots: vec![String::from("hr/"), String::from("hr/2026/")],
+            ..ConnectorDiscoverContext::default()
+        });
+    capable_adapter
+        .discover(&|| false, &mut |_| true)
+        .expect("discover with normalized roots");
+    assert_eq!(
+        *capable.seen_roots.lock().unwrap(),
+        vec![vec![String::from("hr/")]]
+    );
+
+    capable_adapter
+        .list_children(&ConnectorListRequest::default(), None)
+        .expect("list_children with page_size=0 normalized to 200");
+    assert_eq!(*capable.seen_page_sizes.lock().unwrap(), vec![200]);
+
+    assert!(matches!(
+        capable_adapter.list_children(
+            &ConnectorListRequest {
+                page_size: 1500,
+                ..ConnectorListRequest::default()
+            },
+            None,
+        ),
+        Err(ConnectorOpError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        capable_adapter.list_children(
+            &ConnectorListRequest {
+                parent_key: Some(String::from("{GUID}/../secret")),
+                ..ConnectorListRequest::default()
+            },
+            None,
+        ),
+        Err(ConnectorOpError::InvalidArgument(_))
+    ));
+    for ws_json in [
+        r#" {"bucket":"other-bucket","host":"169.254.169.254"}"#,
+        "\t{\"database\":\"other_db\"}",
+        r#"{"database":"prod"} "#,
+    ] {
+        assert!(
+            matches!(
+                capable_adapter.list_children(
+                    &ConnectorListRequest {
+                        parent_key: Some(String::from(ws_json)),
+                        ..ConnectorListRequest::default()
+                    },
+                    None,
+                ),
+                Err(ConnectorOpError::InvalidArgument(_))
+            ),
+            "whitespace-padded JSON parent_key must be rejected: {ws_json:?}"
+        );
+    }
 }

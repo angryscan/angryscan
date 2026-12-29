@@ -21,6 +21,10 @@ pub const WAL_MAGIC: &[u8; 8] = b"ADSWAL01";
 /// Maximum permitted payload length for a single WAL frame (64 MiB).
 pub const MAX_WAL_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 
+const fn slice_is_empty<T>(slice: &[T]) -> bool {
+    slice.is_empty()
+}
+
 /// Persisted remediation event recorded when an object's findings are remediated/masked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemediationEvent {
@@ -34,6 +38,24 @@ pub struct RemediationEvent {
     pub replaced_count: u64,
     /// Event timestamp in nanoseconds since Unix epoch.
     pub timestamp_ns: u64,
+    /// Remediation mode label (e.g. `"in_place"`, `"out_dir"`), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Detector keys targeted by this remediation, if recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detector_keys: Vec<String>,
+    /// Number of distinct `value_hmac` values among the masked findings of this object.
+    #[serde(default)]
+    pub value_hmac_count: u64,
+    /// Number of findings/objects excluded from this remediation.
+    #[serde(default)]
+    pub excluded_count: u64,
+    /// Whether a backup file was created prior to in-place modification.
+    #[serde(default)]
+    pub backup_created: bool,
+    /// Whether digital signatures were stripped during remediation.
+    #[serde(default)]
+    pub signatures_stripped: bool,
 }
 
 /// Framed records stored sequentially in `ledger/wal.seg`.
@@ -83,6 +105,24 @@ pub enum WalRecord {
         replaced_count: u64,
         /// Event timestamp in nanoseconds since Unix epoch.
         timestamp_ns: u64,
+        /// Remediation mode label, if recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        /// Detector keys targeted by this remediation, if recorded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        detector_keys: Vec<String>,
+        /// Number of distinct `value_hmac` filters applied, if any.
+        #[serde(default)]
+        value_hmac_count: u64,
+        /// Number of findings/objects excluded from this remediation.
+        #[serde(default)]
+        excluded_count: u64,
+        /// Whether a backup file was created prior to in-place modification.
+        #[serde(default)]
+        backup_created: bool,
+        /// Whether digital signatures were stripped during remediation.
+        #[serde(default)]
+        signatures_stripped: bool,
     },
     /// Staged object findings discarded prior to commit (e.g. mid-stream tier escalation).
     ObjectDiscarded {
@@ -116,6 +156,9 @@ pub enum WalRecord {
         /// Highest finding severity observed up to `cursor`.
         #[serde(default)]
         max_severity: Option<Severity>,
+        /// Whether any finding emitted up to `cursor` had `UNVERIFIED_PLUGIN_ERROR`.
+        #[serde(default)]
+        has_unverified_findings: bool,
         /// Cumulative `occ` frame references accumulated up to `cursor`.
         #[serde(default)]
         occ_refs: Vec<OccFrameRef>,
@@ -174,6 +217,20 @@ pub enum WalRecordRef<'a> {
         replaced_count: u64,
         /// Event timestamp in nanoseconds since Unix epoch.
         timestamp_ns: u64,
+        /// Remediation mode label, if recorded.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<&'a str>,
+        /// Detector keys targeted by this remediation, if recorded.
+        #[serde(skip_serializing_if = "slice_is_empty")]
+        detector_keys: &'a [String],
+        /// Number of distinct `value_hmac` filters applied, if any.
+        value_hmac_count: u64,
+        /// Number of findings/objects excluded from this remediation.
+        excluded_count: u64,
+        /// Whether a backup file was created prior to in-place modification.
+        backup_created: bool,
+        /// Whether digital signatures were stripped during remediation.
+        signatures_stripped: bool,
     },
     /// Staged object findings discarded prior to commit (e.g. mid-stream tier escalation).
     ObjectDiscarded {
@@ -202,6 +259,8 @@ pub enum WalRecordRef<'a> {
         detector_ids: &'a [DetectorId],
         /// Highest finding severity observed up to `cursor`.
         max_severity: Option<Severity>,
+        /// Whether any finding emitted up to `cursor` had `UNVERIFIED_PLUGIN_ERROR`.
+        has_unverified_findings: bool,
         /// Cumulative `occ` frame references accumulated up to `cursor`.
         occ_refs: &'a [OccFrameRef],
     },
@@ -241,12 +300,24 @@ impl<'a> From<&'a WalRecord> for WalRecordRef<'a> {
                 new_fingerprint,
                 replaced_count,
                 timestamp_ns,
+                mode,
+                detector_keys,
+                value_hmac_count,
+                excluded_count,
+                backup_created,
+                signatures_stripped,
             } => Self::RemediationEvent {
                 object_id: *object_id,
                 source_uri: source_uri.as_str(),
                 new_fingerprint,
                 replaced_count: *replaced_count,
                 timestamp_ns: *timestamp_ns,
+                mode: mode.as_deref(),
+                detector_keys: detector_keys.as_slice(),
+                value_hmac_count: *value_hmac_count,
+                excluded_count: *excluded_count,
+                backup_created: *backup_created,
+                signatures_stripped: *signatures_stripped,
             },
             WalRecord::ObjectDiscarded {
                 object_id,
@@ -265,6 +336,7 @@ impl<'a> From<&'a WalRecord> for WalRecordRef<'a> {
                 occurrence_count,
                 detector_ids,
                 max_severity,
+                has_unverified_findings,
                 occ_refs,
             } => Self::SourceCheckpoint {
                 object_id: *object_id,
@@ -276,6 +348,7 @@ impl<'a> From<&'a WalRecord> for WalRecordRef<'a> {
                 occurrence_count: *occurrence_count,
                 detector_ids: detector_ids.as_slice(),
                 max_severity: *max_severity,
+                has_unverified_findings: *has_unverified_findings,
                 occ_refs: occ_refs.as_slice(),
             },
             WalRecord::EngineMetrics {
@@ -1190,6 +1263,22 @@ mod tests {
                 cursor: String,
             },
         }
+        #[derive(Serialize)]
+        struct LegacyGiantFileCheckpoint {
+            object_id: u64,
+            source_uri: String,
+            watermark_byte: u64,
+            total_bytes: u64,
+            findings_count: u64,
+            epoch: u32,
+        }
+        #[derive(Serialize)]
+        enum LegacyGiantWalRecord {
+            GiantFileCheckpoint {
+                checkpoint: LegacyGiantFileCheckpoint,
+                occ_refs: Vec<OccFrameRef>,
+            },
+        }
 
         let legacy = LegacyWalRecord::SourceCheckpoint {
             object_id: 42,
@@ -1213,6 +1302,41 @@ mod tests {
                 occurrence_count: 0,
                 detector_ids: Vec::new(),
                 max_severity: None,
+                has_unverified_findings: false,
+                occ_refs: Vec::new(),
+            }
+        );
+
+        // Legacy GiantFileCheckpoint without `has_unverified_findings` also defaults to `false`.
+        let legacy_giant = LegacyGiantWalRecord::GiantFileCheckpoint {
+            checkpoint: LegacyGiantFileCheckpoint {
+                object_id: 99,
+                source_uri: String::from("file:///legacy_giant.log"),
+                watermark_byte: 4096,
+                total_bytes: 8192,
+                findings_count: 2,
+                epoch: 0,
+            },
+            occ_refs: Vec::new(),
+        };
+        let mut giant_bytes = Vec::new();
+        ciborium::into_writer(&legacy_giant, &mut giant_bytes)
+            .expect("encode legacy giant wal record");
+        let decoded_giant: WalRecord = ciborium::from_reader(giant_bytes.as_slice())
+            .expect("decode legacy GiantFileCheckpoint");
+        assert_eq!(
+            decoded_giant,
+            WalRecord::GiantFileCheckpoint {
+                checkpoint: GiantFileCheckpoint {
+                    object_id: 99,
+                    source_uri: String::from("file:///legacy_giant.log"),
+                    source_fingerprint: None,
+                    watermark_byte: 4096,
+                    total_bytes: 8192,
+                    findings_count: 2,
+                    epoch: 0,
+                    has_unverified_findings: false,
+                },
                 occ_refs: Vec::new(),
             }
         );
@@ -1248,6 +1372,7 @@ mod tests {
                     total_bytes: 8192,
                     findings_count: 3,
                     epoch: 1,
+                    has_unverified_findings: true,
                 },
                 occ_refs: vec![occ_ref],
             },
@@ -1277,6 +1402,12 @@ mod tests {
                 },
                 replaced_count: 1,
                 timestamp_ns: 100,
+                mode: Some(String::from("in_place")),
+                detector_keys: vec![String::from("ru.inn.12")],
+                value_hmac_count: 1,
+                excluded_count: 0,
+                backup_created: true,
+                signatures_stripped: false,
             },
             WalRecord::ObjectDiscarded {
                 object_id: 11,
@@ -1292,6 +1423,7 @@ mod tests {
                 occurrence_count: 1,
                 detector_ids: vec![DetectorId(1)],
                 max_severity: Some(Severity::Critical),
+                has_unverified_findings: true,
                 occ_refs: vec![occ_ref],
             },
             WalRecord::EngineMetrics {

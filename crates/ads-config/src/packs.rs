@@ -2,12 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ads_pack::{Pack, PackLoadLimits, TrustStore, parse_pubkey_hex, parse_pubkeys_text};
 
+use crate::allowlist::encode_hex_32;
 use crate::atomic::read_toml_file;
 use crate::error::ConfigError;
 use crate::l10n::{FluentArgs, Localizer};
@@ -372,12 +373,4 @@ fn effective_pack_id(pack: &Pack, path: &Path) -> String {
     } else {
         pack.pack_id().to_owned()
     }
-}
-
-fn encode_hex_32(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }

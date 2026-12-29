@@ -73,6 +73,12 @@ fn write_csv_occurrences<W: Write>(
         } else {
             finding.detector_key.as_str()
         };
+        if options.is_value_suppressed(
+            &finding.value_hmac,
+            (!detector_key.is_empty()).then_some(detector_key),
+        ) {
+            return Ok(());
+        }
         let obj_id = finding.object_id.to_string();
         let severity_label = localized_severity(l, finding.severity);
         let locator_str = format_locator(&finding.locator);
@@ -145,6 +151,12 @@ fn write_csv_distinct<W: Write>(
         } else {
             distinct.detector_key.as_str()
         };
+        if options.is_value_suppressed(
+            &distinct.value_hmac,
+            (!detector_key.is_empty()).then_some(detector_key),
+        ) {
+            continue;
+        }
         let severity_label = localized_severity(l, distinct.severity);
         let total_count = distinct.total_count.to_string();
         let affected_count = distinct.affected_object_count.to_string();

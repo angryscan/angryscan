@@ -17,11 +17,11 @@ use ads_extract::{
     ExtractError, ExtractEvent, ExtractInput, ExtractOutcome, ExtractRouteOutcome, ExtractSink,
     ExtractorCapabilities, ExtractorRegistry, ExtractorTier, FormatExtractor, OdpExtractor,
     OdsExtractor, OdtExtractor, Ole2Extractor, OwnedRecordField, PptxExtractor, ProbeInfo,
-    ProbeMatch, SharedStringTable, XlsxExtractor, ZipArchive,
+    ProbeMatch, SharedStringTable, XlsxExtractor, ZipArchive, extract_recursive,
 };
 use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryPlan, MemoryProfile, PoolCapacities};
 use ads_sink::{SkipReason, StructuralUnit};
-use ads_types::{LocatorSegment, ReadPlan};
+use ads_types::{LocatorSegment, ObjectFlags, ReadPlan};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 
@@ -34,9 +34,26 @@ struct CapturingSink {
     records: Vec<Vec<OwnedRecordField>>,
     progress: Vec<(u64, Option<StructuralSnapshot>)>,
     child_streams: Vec<(String, Option<u64>, LocatorSegment)>,
+    object_flags: ObjectFlags,
+    discard_committed_calls: usize,
 }
 
 impl ExtractSink for CapturingSink {
+    fn on_object_flags(&mut self, flags: ObjectFlags) -> Result<(), ExtractError> {
+        self.object_flags.insert(flags);
+        Ok(())
+    }
+
+    fn on_discard_committed(&mut self) -> Result<(), ExtractError> {
+        self.discard_committed_calls += 1;
+        self.chunks.clear();
+        self.records.clear();
+        self.progress.clear();
+        self.child_streams.clear();
+        self.object_flags = ObjectFlags::EMPTY;
+        Ok(())
+    }
+
     fn on_event(&mut self, event: ExtractEvent<'_>) -> Result<(), ExtractError> {
         match event {
             ExtractEvent::TextChunk {
@@ -3787,4 +3804,246 @@ fn xlsx_slot_reuse_preserves_sparse_columns_far_headers_attr_entities_and_parall
     seq_sorted.sort_by_key(key_fn);
     par_sorted.sort_by_key(key_fn);
     assert_eq!(par_sorted, seq_sorted);
+}
+
+#[test]
+fn ooxml_digitally_signed_root_vs_nested_and_unsigned() {
+    let docx_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Signed document body</w:t></w:r></w:p></w:body>
+</w:document>"#;
+
+    let signed_docx = build_zip(&[
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/document.xml",
+            data: docx_xml,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "_xmlsignatures/sig1.xml",
+            data: b"<Signature/>",
+            method: 8,
+        },
+    ]);
+
+    let unsigned_docx = build_zip(&[
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/document.xml",
+            data: docx_xml,
+            method: 8,
+        },
+    ]);
+
+    let signed_xlsx = build_zip(&[
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/workbook.xml",
+            data: br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/_rels/workbook.xml.rels",
+            data: br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "xl/worksheets/sheet1.xml",
+            data: br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>hello</t></is></c></row></sheetData></worksheet>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "_xmlsignatures/origin.sigs",
+            data: b"",
+            method: 8,
+        },
+    ]);
+
+    // Signed PPTX detected via digital-signature relationship in _rels/.rels.
+    let signed_pptx_rels = build_zip(&[
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: b"<Types/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "_rels/.rels",
+            data: br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin" Target="_xmlsignatures/origin.sigs"/></Relationships>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "ppt/presentation.xml",
+            data: b"<presentation/>",
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "ppt/slides/slide1.xml",
+            data: br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            method: 8,
+        },
+    ]);
+
+    let registry = ExtractorRegistry::with_builtin_extractors();
+    let gov = governor_with_container_budget(4 * 1024 * 1024, AntiBombLimits::default());
+    let ctx = ExtractContext::new(gov);
+
+    // 1. Signed DOCX at depth == 0 -> DIGITALLY_SIGNED set.
+    let mut sink = CapturingSink::default();
+    let probe = ProbeInfo::new(&signed_docx).with_file_name("signed.docx");
+    extract_recursive(
+        &registry,
+        &probe,
+        &mut ExtractInput::from_slice(&signed_docx),
+        &ctx,
+        &mut sink,
+    )
+    .expect("signed docx extract");
+    assert!(sink.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED));
+
+    // 2. Signed XLSX at depth == 0 -> DIGITALLY_SIGNED set.
+    let mut sink = CapturingSink::default();
+    let probe = ProbeInfo::new(&signed_xlsx).with_file_name("signed.xlsx");
+    extract_recursive(
+        &registry,
+        &probe,
+        &mut ExtractInput::from_slice(&signed_xlsx),
+        &ctx,
+        &mut sink,
+    )
+    .expect("signed xlsx extract");
+    assert!(sink.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED));
+
+    // 3. Signed PPTX (via _rels/.rels digital-signature/origin) at depth == 0 -> DIGITALLY_SIGNED set.
+    let mut sink = CapturingSink::default();
+    let probe = ProbeInfo::new(&signed_pptx_rels).with_file_name("signed.pptx");
+    extract_recursive(
+        &registry,
+        &probe,
+        &mut ExtractInput::from_slice(&signed_pptx_rels),
+        &ctx,
+        &mut sink,
+    )
+    .expect("signed pptx extract");
+    assert!(sink.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED));
+
+    // 3b. Signed DOCX detected solely via [Content_Types].xml digital-signature override -> DIGITALLY_SIGNED set.
+    let signed_docx_content_types = build_zip(&[
+        ZipEntrySpec {
+            name: "[Content_Types].xml",
+            data: br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/_xmlsignatures/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/></Types>"#,
+            method: 8,
+        },
+        ZipEntrySpec {
+            name: "word/document.xml",
+            data: docx_xml,
+            method: 8,
+        },
+    ]);
+    let mut sink = CapturingSink::default();
+    let probe = ProbeInfo::new(&signed_docx_content_types).with_file_name("signed_ct.docx");
+    extract_recursive(
+        &registry,
+        &probe,
+        &mut ExtractInput::from_slice(&signed_docx_content_types),
+        &ctx,
+        &mut sink,
+    )
+    .expect("signed content_types docx extract");
+    assert!(sink.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED));
+
+    // 4. Unsigned DOCX at depth == 0 -> DIGITALLY_SIGNED NOT set.
+    let mut sink = CapturingSink::default();
+    let probe = ProbeInfo::new(&unsigned_docx).with_file_name("unsigned.docx");
+    extract_recursive(
+        &registry,
+        &probe,
+        &mut ExtractInput::from_slice(&unsigned_docx),
+        &ctx,
+        &mut sink,
+    )
+    .expect("unsigned docx extract");
+    assert!(!sink.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED));
+
+    // 5. Outer ZIP containing signed DOCX (depth == 1) -> DIGITALLY_SIGNED NOT set on outer ZIP.
+    let outer_zip = build_zip(&[ZipEntrySpec {
+        name: "nested/signed.docx",
+        data: &signed_docx,
+        method: 8,
+    }]);
+    let mut sink = CapturingSink::default();
+    let probe = ProbeInfo::new(&outer_zip).with_file_name("bundle.zip");
+    extract_recursive(
+        &registry,
+        &probe,
+        &mut ExtractInput::from_slice(&outer_zip),
+        &ctx,
+        &mut sink,
+    )
+    .expect("outer zip extract");
+    assert!(
+        !sink.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED),
+        "DIGITALLY_SIGNED must never bubble up from nested depth == 1 OOXML into outer ZIP"
+    );
+    assert!(
+        sink.chunks
+            .iter()
+            .any(|(t, _, _, _)| t.contains("Signed document body")),
+        "nested signed docx text must still be extracted"
+    );
+}
+
+#[test]
+fn attempt_emitter_object_flags_buffering_commit_and_discard() {
+    // 1. Discard before commit drops buffered flags without calling sink.
+    let mut sink = CapturingSink::default();
+    {
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        emitter
+            .emit_object_flags(ObjectFlags::DIGITALLY_SIGNED)
+            .expect("buffer flag");
+        emitter.discard().expect("discard uncommitted");
+    }
+    assert_eq!(sink.object_flags, ObjectFlags::EMPTY);
+    assert_eq!(sink.discard_committed_calls, 0);
+
+    // 2. Commit delivers buffered flags; post-commit emit delivers immediately; discard after commit resets sink.
+    let mut sink = CapturingSink::default();
+    {
+        let mut emitter = AttemptEmitter::new(&mut sink, None);
+        emitter
+            .emit_object_flags(ObjectFlags::DIGITALLY_SIGNED)
+            .expect("buffer flag");
+        emitter.mark_committed().expect("commit");
+        emitter
+            .emit_object_flags(ObjectFlags::FAST_SCANNED)
+            .expect("post-commit flag");
+        assert!(emitter.is_committed());
+    }
+    assert!(sink.object_flags.contains(ObjectFlags::DIGITALLY_SIGNED));
+    assert!(sink.object_flags.contains(ObjectFlags::FAST_SCANNED));
+
+    let mut sink2 = CapturingSink::default();
+    {
+        let mut emitter = AttemptEmitter::new(&mut sink2, None);
+        emitter
+            .emit_object_flags(ObjectFlags::DIGITALLY_SIGNED)
+            .expect("buffer flag");
+        emitter.mark_committed().expect("commit");
+        emitter.discard().expect("discard committed");
+    }
+    assert_eq!(sink2.object_flags, ObjectFlags::EMPTY);
+    assert_eq!(sink2.discard_committed_calls, 1);
 }

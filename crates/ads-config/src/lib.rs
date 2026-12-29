@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod allowlist;
 mod atomic;
 pub mod error;
 pub mod index;
@@ -18,14 +19,21 @@ pub mod workspace;
 pub use ads_pack::{MaskConfig, MaskStrategy};
 pub use ads_sink::ScanTrigger;
 
+pub use allowlist::{
+    ALLOWLIST_FILE_NAME, AllowlistConfig, AllowlistValueEntry, MAX_ALLOWLIST_DETECTOR_KEY_BYTES,
+    MAX_ALLOWLIST_FILE_BYTES, MAX_ALLOWLIST_NOTE_BYTES, MAX_ALLOWLIST_PATH_BYTES,
+    MAX_ALLOWLIST_PATHS, MAX_ALLOWLIST_VALUES, canonicalize_hex_32, decode_hex_32, encode_hex_32,
+    validate_allowlist_glob,
+};
 pub use error::ConfigError;
 pub use index::{
     CleanupReport, SCAN_INDEX_SCHEMA_VERSION, SCAN_META_SCHEMA_VERSION, ScanIndex, ScanIndexEntry,
 };
 pub use l10n::{EN_FTL, FluentArgs, Localizer, RU_FTL, resolve_locale};
 pub use model::{
-    CONFIG_SCHEMA_VERSION, ConnectionConfig, DEFAULT_SCAN_PROFILE_ID, JobConfig,
-    KeyProviderSetting, MAX_USER_DICTIONARY_FILE_BYTES, MemoryProfileSetting, ReadPlanSetting,
+    CONFIG_SCHEMA_VERSION, ConnectionConfig, CustomRuleGroupConfig, DEFAULT_SCAN_PROFILE_ID,
+    JobConfig, KeyProviderSetting, MAX_RULE_GROUPS, MAX_RULES_PER_GROUP,
+    MAX_USER_DICTIONARY_FILE_BYTES, MemoryProfileSetting, ReadPlanSetting, ScanLoadProfile,
     ScanProfileConfig, ScanProfileSetting, TrustConfig, UserDictionaryConfig, UserRegexConfig,
     UserSigBoundarySetting, UserSignatureConfig, WorkspaceConfig, load_user_dictionary_entries,
     resolve_user_dictionary_rule, validate_config, validate_connection_config,
@@ -45,7 +53,8 @@ pub use plugins::{
     validate_plugin_trust_config,
 };
 pub use scan_spec::{
-    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanPackSnapshot, ScanSpec, ScanSpecSource,
+    ConnectorScopeOverride, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanPackSnapshot,
+    ScanSpec, ScanSpecSource,
 };
 pub use secret_ref::SecretRef;
 pub use workspace::WorkspaceStore;

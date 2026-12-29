@@ -499,12 +499,11 @@ fn run_new_scan(
     policy: TerminalPolicy,
     signals: &SignalController,
 ) -> Result<ScanRunOutcome, Box<dyn Error>> {
-    let source = build_scan_source(args, job)?;
     let output = build_output_target(args, stream_format)?;
 
     let incremental = if let Some(from_ulid) = &args.incremental_from {
         IncrementalMode::FromScan(from_ulid.clone())
-    } else if args.incremental || job.is_some_and(|j| j.incremental) {
+    } else if args.incremental {
         IncrementalMode::LatestCompleted
     } else {
         IncrementalMode::Off
@@ -524,7 +523,7 @@ fn run_new_scan(
         None
     };
 
-    let options = StartScanOptions {
+    let base_options = StartScanOptions {
         output,
         read_plan,
         memory_profile: args.memory_profile.map(Into::into),
@@ -538,6 +537,29 @@ fn run_new_scan(
         object_telemetry_path: args.object_telemetry.clone(),
         ..StartScanOptions::default()
     };
+
+    let (source, mut options) = if let Some(j) = job {
+        let dash_present = args.paths.iter().any(|p| p == Path::new("-"));
+        if args.stdin || dash_present {
+            let source = build_scan_source(args)?;
+            let job_options = ads_app::apply_job_options_to_start_options(j, base_options)
+                .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
+            (source, job_options)
+        } else {
+            let mut effective_job = j.clone();
+            if !args.paths.is_empty() && effective_job.connection_id.is_none() {
+                effective_job.targets.clone_from(&args.paths);
+            }
+            ads_app::prepare_scan_from_job(&effective_job, base_options)
+                .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?
+        }
+    } else {
+        (build_scan_source(args)?, base_options)
+    };
+    // Post-scan export is executed explicitly by `execute_scan` after `run_new_scan`
+    // (preserving CLI `--excel-bom`, `--include-raw-values`, `--include-value-hmac`, and stdout streaming).
+    options.export_format = None;
+    options.export_out = None;
 
     let starting_guard = signals.begin_starting_scan();
     let session = start_scan(workspace, source, options)
@@ -578,10 +600,7 @@ fn await_session_with_ux(
         .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))
 }
 
-fn build_scan_source(
-    args: &ScanArgs,
-    job: Option<&JobConfig>,
-) -> Result<ScanSource, Box<dyn Error>> {
+fn build_scan_source(args: &ScanArgs) -> Result<ScanSource, Box<dyn Error>> {
     if let Some(conn_sel) = &args.connection {
         if !args.paths.is_empty() || args.stdin {
             return Err(Box::new(SimpleError(String::from(
@@ -590,11 +609,7 @@ fn build_scan_source(
         }
         return Ok(ScanSource::Connector {
             connection_id: conn_sel.clone(),
-        });
-    }
-    if let Some(conn_sel) = job.and_then(|j| j.connection_id.as_deref()) {
-        return Ok(ScanSource::Connector {
-            connection_id: conn_sel.to_owned(),
+            scope_override: None,
         });
     }
 
@@ -616,29 +631,13 @@ fn build_scan_source(
         return Ok(ScanSource::Stdin);
     }
 
-    let roots = if !args.paths.is_empty() {
-        args.paths.clone()
-    } else if let Some(j) = job {
-        j.targets.clone()
-    } else {
-        Vec::new()
-    };
-
-    if roots.is_empty() {
+    if args.paths.is_empty() {
         return Err(Box::new(SimpleError(String::from(
             "no scan targets specified; pass PATHS, --stdin, '-', --connection, or --job with targets",
         ))));
     }
 
-    let mut fs_cfg = FsDiscoveryConfig::new(roots);
-    if let Some(j) = job {
-        fs_cfg = fs_cfg
-            .with_include_globs(j.include_globs.clone())
-            .with_exclude_globs(j.exclude_globs.clone())
-            .with_max_file_size(j.max_file_size_bytes)
-            .with_follow_symlinks(j.follow_symlinks);
-    }
-    Ok(ScanSource::Fs(fs_cfg))
+    Ok(ScanSource::Fs(FsDiscoveryConfig::new(args.paths.clone())))
 }
 
 fn build_output_target(
@@ -1060,5 +1059,48 @@ access_key = "plaintext-secret-value"
         let err_mix_stdin = execute_scan(&global, &args_mix_stdin, TerminalPolicy::detect(true))
             .expect_err("combining connection job with --stdin must fail");
         assert!(err_mix_stdin.to_string().contains("cannot combine"));
+    }
+
+    #[test]
+    fn build_scan_source_handles_connection_stdin_and_paths() {
+        let (_tmp, ws_root, _store) = setup_passphrase_ws_without_packs();
+
+        let (_global, args_conn) = parse_scan_for_ws(&ws_root, &["--connection", "s3_conn"]);
+        match build_scan_source(&args_conn).expect("connection source") {
+            ScanSource::Connector {
+                connection_id,
+                scope_override,
+            } => {
+                assert_eq!(connection_id, "s3_conn");
+                assert_eq!(scope_override, None);
+            }
+            other => panic!("expected ScanSource::Connector, got {other:?}"),
+        }
+
+        let (_global, args_stdin) = parse_scan_for_ws(&ws_root, &["--stdin"]);
+        assert!(matches!(
+            build_scan_source(&args_stdin).expect("stdin source"),
+            ScanSource::Stdin
+        ));
+
+        let (_global, args_dash) = parse_scan_for_ws(&ws_root, &["-"]);
+        assert!(matches!(
+            build_scan_source(&args_dash).expect("dash stdin source"),
+            ScanSource::Stdin
+        ));
+
+        let (_global, args_fs) = parse_scan_for_ws(&ws_root, &["/tmp/a", "/tmp/b"]);
+        match build_scan_source(&args_fs).expect("fs source") {
+            ScanSource::Fs(cfg) => {
+                assert_eq!(
+                    cfg.roots,
+                    vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+                );
+            }
+            other => panic!("expected ScanSource::Fs, got {other:?}"),
+        }
+
+        let (_global, args_empty) = parse_scan_for_ws(&ws_root, &[]);
+        assert!(build_scan_source(&args_empty).is_err());
     }
 }

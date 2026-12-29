@@ -54,6 +54,8 @@ fn make_config_with_detectors(detector_manifest: Vec<DetectorManifestEntry>) -> 
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 
@@ -1574,6 +1576,12 @@ fn lazy_open_readonly_o1_ignores_corrupt_middle_wal_and_serves_object_dir_and_re
         },
         replaced_count: 1,
         timestamp_ns: 9_000_000_001,
+        mode: None,
+        detector_keys: Vec::new(),
+        value_hmac_count: 0,
+        excluded_count: 0,
+        backup_created: false,
+        signatures_stripped: false,
     };
     ScanStore::append_remediation_event(&scan_dir, rem_ev.clone()).expect("append remediation");
 
@@ -1876,6 +1884,12 @@ fn append_remediation_event_rejects_mismatched_tail_metadata_with_matching_wal_l
             },
             replaced_count: 1,
             timestamp_ns: 1_800_000_000_000,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect("append remediation");
@@ -2075,6 +2089,12 @@ fn append_remediation_event_rejects_active_store_via_scan_lock_and_succeeds_afte
         },
         replaced_count: 1,
         timestamp_ns: 1_800_000_000_000,
+        mode: None,
+        detector_keys: Vec::new(),
+        value_hmac_count: 0,
+        excluded_count: 0,
+        backup_created: false,
+        signatures_stripped: false,
     };
 
     let err = ScanStore::append_remediation_event(&scan_dir, event.clone())
@@ -2152,6 +2172,7 @@ fn lazy_readonly_paused_giant_file_reads_occ_refs_and_findings() {
             total_bytes: 4 * 1024 * 1024,
             findings_count: 2,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         })
         .expect("giant checkpoint");
     store

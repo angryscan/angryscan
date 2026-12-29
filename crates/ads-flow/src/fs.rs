@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use ads_extract::RandomAccessSource;
 use ads_sink::SkipReason;
 use ads_types::SourceFingerprint;
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::source::{
     DataSource, DataSourceError, DiscoveredObject, DiscoveryEvent, OpenedObject,
@@ -824,6 +824,95 @@ fn is_absolute_glob_pattern(normalized: &str) -> bool {
     normalized.starts_with('/') || is_windows_drive_absolute_str(normalized)
 }
 
+fn is_glob_metachar(ch: char) -> bool {
+    matches!(ch, '[' | ']' | '{' | '}' | '*' | '?' | '\\')
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClassState {
+    Outside,
+    /// Immediately after `[`: `!` or `^` is negation, `]` is a literal member.
+    AfterOpen,
+    /// Immediately after `[!` or `[^`: `]` is a literal member.
+    AfterNegation,
+    /// After at least one member char: `]` closes the class.
+    InBody,
+}
+
+/// Normalizes path separators `\` -> `/` outside `[...]` while preserving POSIX glob escapes
+/// (`\c`) before glob metacharacters (`[`, `]`, `{`, `}`, `*`, `?`, `\`) and `\,` inside `{...}`
+/// brace alternations.
+///
+/// Inside `[...]` character classes, `\` is emitted verbatim as a literal character (matching
+/// `globset`, where `\` does not escape `]`), and `]` immediately after `[` / `[!` / `[^` is
+/// treated as a literal member rather than closing the class.
+fn normalize_glob_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut char_class = CharClassState::Outside;
+    let mut brace_depth: usize = 0;
+
+    while let Some(ch) = chars.next() {
+        match char_class {
+            CharClassState::Outside => match ch {
+                '\\' => match chars.peek().copied() {
+                    Some(next) if is_glob_metachar(next) || (brace_depth > 0 && next == ',') => {
+                        out.push('\\');
+                        out.push(next);
+                        let _ = chars.next();
+                    }
+                    Some(_) => {
+                        out.push('/');
+                    }
+                    None => {
+                        out.push('\\');
+                    }
+                },
+                '[' => {
+                    out.push('[');
+                    char_class = CharClassState::AfterOpen;
+                }
+                '{' => {
+                    out.push('{');
+                    brace_depth = brace_depth.saturating_add(1);
+                }
+                '}' => {
+                    out.push('}');
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                other => out.push(other),
+            },
+            CharClassState::AfterOpen => {
+                out.push(ch);
+                char_class = if matches!(ch, '!' | '^') {
+                    CharClassState::AfterNegation
+                } else {
+                    CharClassState::InBody
+                };
+            }
+            CharClassState::AfterNegation => {
+                out.push(ch);
+                char_class = CharClassState::InBody;
+            }
+            CharClassState::InBody => {
+                out.push(ch);
+                if ch == ']' {
+                    char_class = CharClassState::Outside;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn build_glob(raw: &str, pattern: &str) -> Result<Glob, DataSourceError> {
+    GlobBuilder::new(pattern)
+        .backslash_escape(true)
+        .build()
+        .map_err(|e| DataSourceError::CorruptFormat(format!("invalid glob '{raw}': {e}")))
+}
+
 fn add_glob_pattern(
     builder: &mut GlobSetBuilder,
     raw: &str,
@@ -833,23 +922,15 @@ fn add_glob_pattern(
     if for_directories {
         if let Some(prefix) = normalized.strip_suffix("/**") {
             if !prefix.is_empty() {
-                let g = Glob::new(prefix).map_err(|e| {
-                    DataSourceError::CorruptFormat(format!("invalid glob '{raw}': {e}"))
-                })?;
-                builder.add(g);
+                builder.add(build_glob(raw, prefix)?);
             }
         } else if let Some(prefix) = normalized.strip_suffix('/')
             && !prefix.is_empty()
         {
-            let g = Glob::new(prefix).map_err(|e| {
-                DataSourceError::CorruptFormat(format!("invalid glob '{raw}': {e}"))
-            })?;
-            builder.add(g);
+            builder.add(build_glob(raw, prefix)?);
         }
     }
-    let glob = Glob::new(normalized)
-        .map_err(|e| DataSourceError::CorruptFormat(format!("invalid glob '{raw}': {e}")))?;
-    builder.add(glob);
+    builder.add(build_glob(raw, normalized)?);
     Ok(())
 }
 
@@ -867,7 +948,7 @@ fn compile_glob_set(
     let mut has_abs = false;
 
     for raw in patterns {
-        let normalized = raw.replace('\\', "/");
+        let normalized = normalize_glob_pattern(raw);
         if is_absolute_glob_pattern(&normalized) {
             has_abs = true;
             add_glob_pattern(&mut abs_builder, raw, &normalized, for_directories)?;
@@ -1143,5 +1224,159 @@ fn acquire_dir_identity(
                 Ok(ResolveOutcome::Stop)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_and_compile_preserves_posix_escapes_and_converts_path_separators() {
+        assert_eq!(normalize_glob_pattern(r"foo\[bar.txt"), r"foo\[bar.txt");
+        assert_eq!(normalize_glob_pattern(r"dir\{a,b\}.txt"), r"dir\{a,b\}.txt");
+        assert_eq!(
+            normalize_glob_pattern(r"dir\sub\file.txt"),
+            "dir/sub/file.txt"
+        );
+        assert_eq!(normalize_glob_pattern(r"dir\sub\*.tmp"), r"dir/sub\*.tmp");
+        assert_eq!(
+            normalize_glob_pattern(r"dir/{a\,b,c}.txt"),
+            r"dir/{a\,b,c}.txt"
+        );
+
+        let globs = compile_glob_set(
+            &[
+                String::from(r"foo\[bar.txt"),
+                String::from(r"dir\{a,b\}.txt"),
+                String::from(r"dir\sub\*.tmp"),
+                String::from(r"dir\sub\file.txt"),
+                String::from(r"dir/{a\,b,c}.txt"),
+            ],
+            false,
+        )
+        .expect("compile_glob_set must succeed for all validated patterns");
+
+        assert!(globs.matches(
+            Some(Path::new("foo[bar.txt")),
+            Path::new("/foo[bar.txt"),
+            Some("foo[bar.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("dir{a,b}.txt")),
+            Path::new("/dir{a,b}.txt"),
+            Some("dir{a,b}.txt"),
+            false
+        ));
+        assert!(!globs.matches(
+            Some(Path::new("dir/a.txt")),
+            Path::new("/dir/a.txt"),
+            Some("a.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("dir/sub/file.txt")),
+            Path::new("/dir/sub/file.txt"),
+            Some("file.txt"),
+            false
+        ));
+        // `\*` is preserved as an escaped literal `*` (not a path separator before wildcard).
+        assert!(!globs.matches(
+            Some(Path::new("dir/sub/foo.tmp")),
+            Path::new("/dir/sub/foo.tmp"),
+            Some("foo.tmp"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("dir/sub*.tmp")),
+            Path::new("/dir/sub*.tmp"),
+            Some("sub*.tmp"),
+            false
+        ));
+        // `\,` inside `{...}` is preserved as a literal comma rather than rewritten to `/,`.
+        assert!(globs.matches(
+            Some(Path::new("dir/a,b.txt")),
+            Path::new("/dir/a,b.txt"),
+            Some("a,b.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("dir/c.txt")),
+            Path::new("/dir/c.txt"),
+            Some("c.txt"),
+            false
+        ));
+        assert!(!globs.matches(
+            Some(Path::new("dir/a/.txt")),
+            Path::new("/dir/a/.txt"),
+            Some(".txt"),
+            false
+        ));
+        assert!(!globs.matches(
+            Some(Path::new("dir/b.txt")),
+            Path::new("/dir/b.txt"),
+            Some("b.txt"),
+            false
+        ));
+    }
+
+    #[test]
+    fn normalize_and_compile_character_classes_match_globset_semantics() {
+        assert_eq!(normalize_glob_pattern("foo[-az].txt"), "foo[-az].txt");
+        assert_eq!(normalize_glob_pattern("foo[az-].txt"), "foo[az-].txt");
+        assert_eq!(normalize_glob_pattern("foo[]a].txt"), "foo[]a].txt");
+        assert_eq!(
+            normalize_glob_pattern(r"foo[\]\sub\file.txt"),
+            r"foo[\]/sub/file.txt"
+        );
+        assert_eq!(
+            normalize_glob_pattern(r"foo[]a]\sub\file.txt"),
+            "foo[]a]/sub/file.txt"
+        );
+        assert_eq!(
+            normalize_glob_pattern(r"foo[!]a]\sub\file.txt"),
+            "foo[!]a]/sub/file.txt"
+        );
+        assert_eq!(
+            normalize_glob_pattern(r"foo[^]a]\sub\file.txt"),
+            "foo[^]a]/sub/file.txt"
+        );
+
+        let globs = compile_glob_set(
+            &[
+                String::from("foo[-az].txt"),
+                String::from("foo[az-].txt"),
+                String::from("foo[]a].txt"),
+            ],
+            false,
+        )
+        .expect("compile_glob_set must succeed for character classes");
+
+        // `foo[-az].txt` / `foo[az-].txt` / `foo[]a].txt` match literal `-`, `a`, `z`, `]`, NOT `b`.
+        assert!(globs.matches(
+            Some(Path::new("foo-.txt")),
+            Path::new("/foo-.txt"),
+            Some("foo-.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("fooa.txt")),
+            Path::new("/fooa.txt"),
+            Some("fooa.txt"),
+            false
+        ));
+        assert!(globs.matches(
+            Some(Path::new("foo].txt")),
+            Path::new("/foo].txt"),
+            Some("foo].txt"),
+            false
+        ));
+        assert!(!globs.matches(
+            Some(Path::new("foob.txt")),
+            Path::new("/foob.txt"),
+            Some("foob.txt"),
+            false
+        ));
     }
 }

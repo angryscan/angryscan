@@ -59,7 +59,8 @@ enum {
     ADS_ABI_MINOR_V1_1 = 1,
     ADS_ABI_MINOR_V1_2 = 2,
     ADS_ABI_MINOR_V1_3 = 3,
-    ADS_ABI_MINOR_V1_4 = 4
+    ADS_ABI_MINOR_V1_4 = 4,
+    ADS_ABI_MINOR_V1_5 = 5
 };
 
 enum {
@@ -654,6 +655,8 @@ typedef struct ads_record_row_v1_t {
 #define ADS_CONNECTOR_CAP_CURSOR_RESUME      (1u << 4)
 #define ADS_CONNECTOR_CAP_TEST_CONNECTION    (1u << 5)
 #define ADS_CONNECTOR_CAP_FAST_SCAN_PUSHDOWN (1u << 6)
+#define ADS_CONNECTOR_CAP_LIST_CHILDREN      (1u << 7)
+#define ADS_CONNECTOR_CAP_MULTI_ROOT         (1u << 8)
 
 /*
  * Pointer lifetime & struct_size contract:
@@ -682,9 +685,14 @@ typedef struct ads_connector_discover_ctx_v1_4_t {
     size_t include_globs_json_len;
     const char* exclude_globs_json_utf8;
     size_t exclude_globs_json_len;
+    /* v1.5 tail */
+    const char* selected_roots_json_utf8;
+    size_t selected_roots_json_len;
 } ads_connector_discover_ctx_v1_4_t;
 
-#define ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE sizeof(ads_connector_discover_ctx_v1_4_t)
+#define ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE \
+    (offsetof(ads_connector_discover_ctx_v1_4_t, exclude_globs_json_len) + sizeof(((ads_connector_discover_ctx_v1_4_t*)0)->exclude_globs_json_len))
+#define ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE sizeof(ads_connector_discover_ctx_v1_4_t)
 
 /*
  * Pointer lifetime contract:
@@ -796,6 +804,70 @@ typedef struct ads_connector_write_result_v1_4_t {
 
 #define ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE sizeof(ads_connector_write_result_v1_4_t)
 
+enum {
+    ADS_CONNECTOR_CHILD_KIND_DIR = 1,
+    ADS_CONNECTOR_CHILD_KIND_PREFIX = 2,
+    ADS_CONNECTOR_CHILD_KIND_BUCKET = 3,
+    ADS_CONNECTOR_CHILD_KIND_SCHEMA = 4,
+    ADS_CONNECTOR_CHILD_KIND_TABLE = 5,
+    ADS_CONNECTOR_CHILD_KIND_COLLECTION = 6,
+    ADS_CONNECTOR_CHILD_KIND_FILE = 7,
+    ADS_CONNECTOR_CHILD_KIND_DATABASE = 8
+};
+
+enum {
+    ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN = 0,
+    ADS_CONNECTOR_HAS_CHILDREN_FALSE = 1,
+    ADS_CONNECTOR_HAS_CHILDREN_TRUE = 2
+};
+
+typedef struct ads_connector_child_entry_v1_5_t {
+    uint32_t struct_size;
+    uint32_t entry_kind;
+    uint8_t has_children_hint;
+    uint8_t has_item_count_hint;
+    uint8_t has_size_bytes;
+    uint8_t _reserved0;
+    uint32_t _reserved1;
+    uint64_t item_count_hint;
+    uint64_t size_bytes;
+    const char* opaque_key_utf8;
+    size_t opaque_key_len;
+    const char* display_name_utf8;
+    size_t display_name_len;
+} ads_connector_child_entry_v1_5_t;
+
+#define ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE sizeof(ads_connector_child_entry_v1_5_t)
+
+typedef struct ads_connector_list_req_v1_5_t {
+    uint32_t struct_size;
+    uint32_t page_size;
+    const char* parent_key_utf8;
+    size_t parent_key_len;
+    const char* prefix_filter_utf8;
+    size_t prefix_filter_len;
+    const char* cursor_utf8;
+    size_t cursor_len;
+    void* cancel_ctx;
+    uint8_t (*check_cancelled)(void* cancel_ctx);
+} ads_connector_list_req_v1_5_t;
+
+#define ADS_CONNECTOR_LIST_REQ_V1_5_STRUCT_SIZE sizeof(ads_connector_list_req_v1_5_t)
+
+typedef struct ads_connector_list_callbacks_v1_5_t {
+    uint32_t struct_size;
+    uint32_t _reserved;
+    void* ctx;
+    uint8_t (*on_entry)(void* ctx, const ads_connector_child_entry_v1_5_t* entry);
+    void (*on_page_end)(
+        void* ctx,
+        const char* next_cursor_utf8,
+        size_t next_cursor_len,
+        uint8_t truncated);
+} ads_connector_list_callbacks_v1_5_t;
+
+#define ADS_CONNECTOR_LIST_CALLBACKS_V1_5_STRUCT_SIZE sizeof(ads_connector_list_callbacks_v1_5_t)
+
 typedef struct ads_connector_ops_v1_t {
     uint32_t struct_size;
     ads_status_t (*discover)(
@@ -876,11 +948,19 @@ typedef struct ads_connector_ops_v1_t {
         const char* uri_utf8,
         size_t uri_len,
         ads_mutable_slice_v1_t* out_opaque_key);
+    /* v1.5 tail */
+    ads_status_t (*list_children)(
+        void* state,
+        const ads_host_api_v1_t* host,
+        const ads_connector_list_req_v1_5_t* req,
+        const ads_connector_list_callbacks_v1_5_t* cb);
 } ads_connector_ops_v1_t;
 
 #define ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE \
     (offsetof(ads_connector_ops_v1_t, fetch_locator_slice) + sizeof(((ads_connector_ops_v1_t*)0)->fetch_locator_slice))
-#define ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE sizeof(ads_connector_ops_v1_t)
+#define ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE \
+    (offsetof(ads_connector_ops_v1_t, resolve_uri_to_key) + sizeof(((ads_connector_ops_v1_t*)0)->resolve_uri_to_key))
+#define ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE sizeof(ads_connector_ops_v1_t)
 
 typedef struct ads_export_sink_v1_t {
     uint32_t struct_size;

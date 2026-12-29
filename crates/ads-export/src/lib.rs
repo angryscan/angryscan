@@ -20,6 +20,7 @@ pub use format_util::{
 };
 pub use post_scan::{
     ExportGroupBy, ExporterRegistry, PostScanExportOptions, PostScanExporter,
-    RevealOnExportContext, XLSX_MAX_ROWS_PER_SHEET, export_scan_to_path, export_scan_to_writer,
+    RevealOnExportContext, VisibleExportCounts, VisibleObjectStats, XLSX_MAX_ROWS_PER_SHEET,
+    compute_visible_export_counts, export_scan_to_path, export_scan_to_writer,
 };
 pub use streaming::{StreamingExportConfig, StreamingExportSink};

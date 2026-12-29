@@ -9,6 +9,7 @@ pub mod meta;
 pub mod occ;
 mod state;
 pub mod store;
+pub mod triage;
 pub mod wal;
 mod worker;
 
@@ -38,6 +39,10 @@ pub use occ::{
     OCC_TARGET_FRAME_BYTES, OccFrameRef, OccReadSession, OccSegmentReader, OccSegmentWriter,
 };
 pub use store::{ScanStore, StoreWorkerWriter};
+pub use triage::{
+    MAX_TRIAGE_FILE_BYTES, MAX_TRIAGE_NOTE_BYTES, ScanTriageData, ScanTriageStore,
+    TRIAGE_SCHEMA_VERSION, TriageEntry, TriageLoadResult, TriageLoadWarning, TriageStatus,
+};
 pub use wal::{
     MAX_WAL_FRAME_BYTES, RemediationEvent, WAL_MAGIC, WalReader, WalRecord, WalRecordRef,
     WalReplay, WalStreamSummary, WalWriter, read_wal_record_at, replay_wal_and_truncate,

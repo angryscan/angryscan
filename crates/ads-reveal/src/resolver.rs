@@ -25,6 +25,9 @@ use crate::verify::{
 /// Default context window radius in Unicode scalar values (`64` characters on each side).
 pub const DEFAULT_CONTEXT_RADIUS_CHARS: usize = 64;
 
+/// Deterministic error message used when a batch reveal or locator resolution is cancelled.
+pub const REVEAL_CANCELLED_MESSAGE: &str = "reveal cancelled";
+
 const MAX_CONTEXT_RADIUS_CHARS: usize = 65_536;
 
 /// Request passed to [`LocatorResolver::resolve`].
@@ -271,6 +274,34 @@ pub trait LocatorResolver: Send + Sync {
         catalog: &dyn DetectorCatalog,
         keys: &dyn KeyLookup,
     ) -> ResolveOutcome;
+
+    /// Resolves a batch of locator requests, preserving 1-to-1 positional ordering with `requests`.
+    ///
+    /// Checks `cancel()` before each item; once cancelled, stops resolving remaining requests
+    /// and fills remaining slots with [`ResolveOutcome::IoError`] containing
+    /// [`REVEAL_CANCELLED_MESSAGE`].
+    ///
+    /// Implementations may override this method to amortize file/container opens strictly within
+    /// the lifetime of a single batch call (no cross-call caching).
+    fn resolve_batch(
+        &self,
+        requests: &[ResolveLocatorRequest<'_>],
+        catalog: &dyn DetectorCatalog,
+        keys: &dyn KeyLookup,
+        cancel: &dyn Fn() -> bool,
+    ) -> Vec<ResolveOutcome> {
+        let mut outcomes = Vec::with_capacity(requests.len());
+        for req in requests {
+            if cancel() {
+                outcomes.resize_with(requests.len(), || {
+                    ResolveOutcome::IoError(String::from(REVEAL_CANCELLED_MESSAGE))
+                });
+                break;
+            }
+            outcomes.push(self.resolve(req, catalog, keys));
+        }
+        outcomes
+    }
 }
 
 /// Default [`LocatorResolver`] for flat `[LocatorSegment::FileByteRange]` findings.

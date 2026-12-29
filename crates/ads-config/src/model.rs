@@ -29,6 +29,20 @@ pub const DEFAULT_SCAN_PROFILE_ID: &str = "default";
 /// Maximum allowed byte size of an external user dictionary file (`16 MiB`).
 pub const MAX_USER_DICTIONARY_FILE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum total number of rules (signatures + regexes + dictionaries) allowed in a single [`CustomRuleGroupConfig`].
+pub const MAX_RULES_PER_GROUP: usize = 256;
+
+/// Maximum number of custom rule groups allowed in a workspace (and per profile).
+pub const MAX_RULE_GROUPS: usize = 128;
+
+const MAX_JOB_SELECTED_ROOTS: usize = 256;
+const MAX_JOB_SELECTED_ROOTS_JSON_BYTES: usize = 65_536;
+const MAX_DISPLAY_NAME_LEN: usize = 256;
+
+const fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -279,6 +293,19 @@ impl ReadPlanSetting {
     }
 }
 
+/// Resource / concurrency load profile for scan execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanLoadProfile {
+    /// Low-impact background scanning.
+    Background,
+    /// Balanced default load profile.
+    #[default]
+    Normal,
+    /// Maximum throughput load profile.
+    Max,
+}
+
 /// Boundary mode persisted for user-defined literal signatures in `profiles/<id>.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -321,6 +348,9 @@ pub struct UserSignatureConfig {
     /// Default masking configuration for findings produced by this signature.
     #[serde(default = "default_mask_config")]
     pub mask_default: MaskConfig,
+    /// Whether this rule is active during scan compilation (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 impl UserSignatureConfig {
@@ -357,6 +387,9 @@ pub struct UserRegexConfig {
     /// Default masking configuration for findings produced by this rule.
     #[serde(default = "default_mask_config")]
     pub mask_default: MaskConfig,
+    /// Whether this rule is active during scan compilation (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 impl UserRegexConfig {
@@ -397,6 +430,75 @@ pub struct UserDictionaryConfig {
     /// Default masking configuration for findings produced by this dictionary.
     #[serde(default = "default_mask_config")]
     pub mask_default: MaskConfig,
+    /// Whether this rule is active during scan compilation (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Named reusable custom rule group persisted in `rules/<id>.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomRuleGroupConfig {
+    /// Configuration schema version (`CONFIG_SCHEMA_VERSION = 1`).
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    /// Safe rule group identifier matching `rules/<id>.toml`.
+    pub id: String,
+    /// Optional human-readable display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// User-defined literal signatures in this group.
+    #[serde(default)]
+    pub signatures: Vec<UserSignatureConfig>,
+    /// User-defined linear regex rules in this group.
+    #[serde(default)]
+    pub regexes: Vec<UserRegexConfig>,
+    /// User-defined dictionary rules in this group.
+    #[serde(default)]
+    pub dictionaries: Vec<UserDictionaryConfig>,
+}
+
+impl Default for CustomRuleGroupConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            id: String::new(),
+            name: None,
+            description: None,
+            signatures: Vec::new(),
+            regexes: Vec::new(),
+            dictionaries: Vec::new(),
+        }
+    }
+}
+
+impl CustomRuleGroupConfig {
+    /// Validates schema version, safe `id`, optional `name`, rule count limit (`<= MAX_RULES_PER_GROUP`),
+    /// and all embedded rules (including disabled rules) for syntax and canonical key uniqueness.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedSchemaVersion {
+                path: None,
+                expected: CONFIG_SCHEMA_VERSION,
+                actual: self.schema_version,
+            });
+        }
+        validate_safe_id(&self.id)?;
+        validate_optional_display_name("rule_group.name", self.name.as_deref())?;
+        let total_rules = self.signatures.len() + self.regexes.len() + self.dictionaries.len();
+        if total_rules > MAX_RULES_PER_GROUP {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "rule group '{}' has {total_rules} rules (max {MAX_RULES_PER_GROUP})",
+                    self.id
+                ),
+            });
+        }
+        validate_user_rules(&self.signatures, &self.regexes, &self.dictionaries)
+    }
 }
 
 /// Scan profile configuration persisted in `profiles/<id>.toml` or an external `.toml` file.
@@ -407,6 +509,9 @@ pub struct ScanProfileConfig {
     pub schema_version: u32,
     /// Profile identifier.
     pub id: String,
+    /// Optional human-readable display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Optional human-readable description.
     #[serde(default)]
     pub description: Option<String>,
@@ -455,6 +560,9 @@ pub struct ScanProfileConfig {
     /// Dynamic user-defined dictionary matchers included with this profile.
     #[serde(default)]
     pub user_dictionaries: Vec<UserDictionaryConfig>,
+    /// Identifiers of workspace custom rule groups (`rules/<id>.toml`) enabled for this profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_rule_groups: Vec<String>,
 }
 
 impl Default for ScanProfileConfig {
@@ -462,6 +570,7 @@ impl Default for ScanProfileConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             id: default_scan_profile_id(),
+            name: None,
             description: None,
             scan_profile: ScanProfileSetting::default(),
             read_plan: ReadPlanSetting::default(),
@@ -478,6 +587,7 @@ impl Default for ScanProfileConfig {
             user_signatures: Vec::new(),
             user_regexes: Vec::new(),
             user_dictionaries: Vec::new(),
+            enabled_rule_groups: Vec::new(),
         }
     }
 }
@@ -490,15 +600,21 @@ pub struct JobConfig {
     pub schema_version: u32,
     /// Job identifier.
     pub id: String,
+    /// Optional human-readable display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Optional human-readable description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Filesystem/URI targets to scan (mutually exclusive with `connection_id`).
+    /// Filesystem/URI targets to scan (mutually exclusive with `connection_id` and `selected_roots`).
     #[serde(default)]
     pub targets: Vec<PathBuf>,
     /// Optional connector connection identifier or path to a connection `.toml` file (mutually exclusive with `targets`).
     #[serde(default)]
     pub connection_id: Option<String>,
+    /// Optional subset of connector root identifiers to scan (requires `connection_id`, mutually exclusive with `targets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_roots: Vec<String>,
     /// Optional scan profile identifier or path to a profile `.toml` file.
     #[serde(default)]
     pub profile: Option<String>,
@@ -529,6 +645,21 @@ pub struct JobConfig {
     /// Optional default export output path.
     #[serde(default)]
     pub export_out: Option<PathBuf>,
+    /// Optional read plan override for this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_plan: Option<ReadPlanSetting>,
+    /// Optional OCR enable/disable override for this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<bool>,
+    /// Optional maximum nested archive extraction depth (`1..=64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_max_depth: Option<u32>,
+    /// Optional pack identifiers disabled for this job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_packs: Vec<String>,
+    /// Optional load profile override for this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_profile: Option<ScanLoadProfile>,
 }
 
 impl Default for JobConfig {
@@ -536,9 +667,11 @@ impl Default for JobConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             id: String::from("default"),
+            name: None,
             description: None,
             targets: Vec::new(),
             connection_id: None,
+            selected_roots: Vec::new(),
             profile: None,
             include_globs: Vec::new(),
             exclude_globs: Vec::new(),
@@ -549,6 +682,11 @@ impl Default for JobConfig {
             strict_errors: false,
             export_format: None,
             export_out: None,
+            read_plan: None,
+            ocr: None,
+            archive_max_depth: None,
+            disabled_packs: Vec::new(),
+            load_profile: None,
         }
     }
 }
@@ -626,26 +764,40 @@ pub fn validate_trust_config(trust: &TrustConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-pub(crate) fn validate_profile_config(
-    profile: &ScanProfileConfig,
-    strict_id: bool,
+pub(crate) fn validate_optional_display_name(
+    field: &str,
+    name: Option<&str>,
 ) -> Result<(), ConfigError> {
-    if profile.schema_version != CONFIG_SCHEMA_VERSION {
-        return Err(ConfigError::UnsupportedSchemaVersion {
-            path: None,
-            expected: CONFIG_SCHEMA_VERSION,
-            actual: profile.schema_version,
-        });
+    if let Some(raw) = name {
+        if raw.trim().is_empty() {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!("{field} must not be empty when specified"),
+            });
+        }
+        if raw.len() > MAX_DISPLAY_NAME_LEN {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "{field} length {} exceeds max {MAX_DISPLAY_NAME_LEN} bytes",
+                    raw.len()
+                ),
+            });
+        }
+        if raw.contains('\0') || raw.chars().any(char::is_control) {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!("{field} must not contain NUL or control characters"),
+            });
+        }
     }
-    if strict_id {
-        validate_safe_id(&profile.id)?;
-    } else if profile.id.trim().is_empty() {
-        return Err(ConfigError::InvalidConfig {
-            reason: String::from("profile.id must not be empty"),
-        });
-    }
+    Ok(())
+}
+
+fn validate_user_rules(
+    signatures: &[UserSignatureConfig],
+    regexes: &[UserRegexConfig],
+    dictionaries: &[UserDictionaryConfig],
+) -> Result<(), ConfigError> {
     let mut seen_keys = BTreeSet::new();
-    for sig in &profile.user_signatures {
+    for sig in signatures {
         if sig.key.trim().is_empty() {
             return Err(ConfigError::InvalidConfig {
                 reason: String::from("user_signatures.key must not be empty"),
@@ -662,7 +814,7 @@ pub(crate) fn validate_profile_config(
             });
         }
     }
-    for rule in &profile.user_regexes {
+    for rule in regexes {
         if rule.key.trim().is_empty() {
             return Err(ConfigError::InvalidConfig {
                 reason: String::from("user_regexes.key must not be empty"),
@@ -698,10 +850,55 @@ pub(crate) fn validate_profile_config(
             })?;
         }
     }
-    for dict in &profile.user_dictionaries {
+    for dict in dictionaries {
         validate_user_dictionary_config(dict, &mut seen_keys)?;
     }
     Ok(())
+}
+
+pub(crate) fn validate_profile_config(
+    profile: &ScanProfileConfig,
+    strict_id: bool,
+) -> Result<(), ConfigError> {
+    if profile.schema_version != CONFIG_SCHEMA_VERSION {
+        return Err(ConfigError::UnsupportedSchemaVersion {
+            path: None,
+            expected: CONFIG_SCHEMA_VERSION,
+            actual: profile.schema_version,
+        });
+    }
+    if strict_id {
+        validate_safe_id(&profile.id)?;
+    } else if profile.id.trim().is_empty() {
+        return Err(ConfigError::InvalidConfig {
+            reason: String::from("profile.id must not be empty"),
+        });
+    }
+    validate_optional_display_name("profile.name", profile.name.as_deref())?;
+    if profile.enabled_rule_groups.len() > MAX_RULE_GROUPS {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!(
+                "profile.enabled_rule_groups has {} entries (max {MAX_RULE_GROUPS})",
+                profile.enabled_rule_groups.len()
+            ),
+        });
+    }
+    let mut seen_groups = BTreeSet::new();
+    for group_id in &profile.enabled_rule_groups {
+        validate_safe_id(group_id)?;
+        if !seen_groups.insert(group_id.as_str()) {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "duplicate rule group id '{group_id}' in profile.enabled_rule_groups"
+                ),
+            });
+        }
+    }
+    validate_user_rules(
+        &profile.user_signatures,
+        &profile.user_regexes,
+        &profile.user_dictionaries,
+    )
 }
 
 fn validate_user_dictionary_config<'a>(
@@ -978,10 +1175,66 @@ pub(crate) fn validate_job_config(job: &JobConfig, strict_id: bool) -> Result<()
             reason: String::from("job.id must not be empty"),
         });
     }
+    validate_optional_display_name("job.name", job.name.as_deref())?;
     if !job.targets.is_empty() && job.connection_id.is_some() {
         return Err(ConfigError::InvalidConfig {
             reason: String::from("job.targets and job.connection_id are mutually exclusive"),
         });
+    }
+    if !job.targets.is_empty() && !job.selected_roots.is_empty() {
+        return Err(ConfigError::InvalidConfig {
+            reason: String::from("job.targets and job.selected_roots are mutually exclusive"),
+        });
+    }
+    if !job.selected_roots.is_empty() {
+        if job.connection_id.is_none() {
+            return Err(ConfigError::InvalidConfig {
+                reason: String::from("job.selected_roots requires job.connection_id"),
+            });
+        }
+        if job.selected_roots.len() > MAX_JOB_SELECTED_ROOTS {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "job.selected_roots has {} entries (max {MAX_JOB_SELECTED_ROOTS})",
+                    job.selected_roots.len()
+                ),
+            });
+        }
+        for (idx, root) in job.selected_roots.iter().enumerate() {
+            if root.trim().is_empty()
+                || root.contains('\0')
+                || root.contains('\r')
+                || root.contains('\n')
+            {
+                return Err(ConfigError::InvalidConfig {
+                    reason: format!(
+                        "job.selected_roots[{idx}] must not be empty or contain NUL/CR/LF bytes"
+                    ),
+                });
+            }
+        }
+        let serialized_len = serde_json::to_string(&job.selected_roots)
+            .map_err(|err| ConfigError::InvalidConfig {
+                reason: format!("failed to serialize job.selected_roots: {err}"),
+            })?
+            .len();
+        if serialized_len > MAX_JOB_SELECTED_ROOTS_JSON_BYTES {
+            return Err(ConfigError::InvalidConfig {
+                reason: format!(
+                    "serialized job.selected_roots JSON size {serialized_len} exceeds max {MAX_JOB_SELECTED_ROOTS_JSON_BYTES} bytes"
+                ),
+            });
+        }
+    }
+    if let Some(depth) = job.archive_max_depth
+        && !(1..=64).contains(&depth)
+    {
+        return Err(ConfigError::InvalidConfig {
+            reason: format!("job.archive_max_depth must be between 1 and 64 (got {depth})"),
+        });
+    }
+    for pack_id in &job.disabled_packs {
+        validate_safe_id(pack_id)?;
     }
     if let Some(ref conn_sel) = job.connection_id {
         if conn_sel.is_empty() || conn_sel.trim().is_empty() || conn_sel.contains('\0') {
@@ -1023,6 +1276,9 @@ pub struct ConnectionConfig {
     pub schema_version: u32,
     /// Connection identifier.
     pub id: String,
+    /// Optional human-readable display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Target connector plugin identifier (`^[A-Za-z0-9._-]+$`).
     pub plugin_id: String,
     /// Optional human-readable description.
@@ -1041,6 +1297,7 @@ impl Default for ConnectionConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             id: String::from("default"),
+            name: None,
             plugin_id: String::new(),
             description: None,
             config: BTreeMap::new(),
@@ -1054,6 +1311,8 @@ impl Default for ConnectionConfig {
 struct RawConnectionConfig {
     schema_version: u32,
     id: String,
+    #[serde(default)]
+    name: Option<String>,
     plugin_id: String,
     #[serde(default)]
     description: Option<String>,
@@ -1090,6 +1349,7 @@ pub(crate) fn parse_connection_toml(
     Ok(ConnectionConfig {
         schema_version: raw.schema_version,
         id: raw.id,
+        name: raw.name,
         plugin_id: raw.plugin_id,
         description: raw.description,
         config: raw.config,
@@ -1120,6 +1380,7 @@ pub(crate) fn validate_connection_config_inner(
             reason: String::from("connection.id must not be empty"),
         });
     }
+    validate_optional_display_name("connection.name", conn.name.as_deref())?;
     if !is_valid_plugin_id(&conn.plugin_id) {
         return Err(ConfigError::InvalidConfig {
             reason: format!(
@@ -1269,6 +1530,7 @@ mod tests {
         ConnectionConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             id: String::from("pg-prod"),
+            name: None,
             plugin_id: String::from("org.angryscan.postgres"),
             description: Some(String::from("Production Postgres")),
             config,

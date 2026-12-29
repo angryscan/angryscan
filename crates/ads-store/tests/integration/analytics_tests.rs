@@ -91,6 +91,8 @@ fn make_config(key_byte: u8, detector_manifest: Vec<DetectorManifestEntry>) -> S
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 

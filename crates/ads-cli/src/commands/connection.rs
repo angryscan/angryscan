@@ -358,6 +358,7 @@ fn build_connection_config(
     Ok(ConnectionConfig {
         schema_version: CONFIG_SCHEMA_VERSION,
         id,
+        name: None,
         plugin_id,
         description,
         config,

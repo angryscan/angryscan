@@ -8,13 +8,18 @@ use std::time::Instant;
 use ads_config::{
     ConfigError, ConnectionConfig, SecretRef, WorkspaceStore, validate_connection_config,
 };
+use ads_flow::DataSourceError;
 use ads_plugin::{ConfigSchema, PluginError};
+use ads_plugin_runtime::{
+    ConnectorListPage, ConnectorListRequest, ConnectorOpError, validate_and_normalize_list_request,
+};
 use ads_reveal::OsKeystoreBackend;
 use ads_types::sanitize_connection_string;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::connector_scope::validate_parent_key_within_connection;
 use crate::error::AppError;
 use crate::plugins::{ConnectorRegistry, PluginLoadWarning, autoload_workspace_connectors_keyless};
 use crate::sanitize::sanitize_error_or_detail_text;
@@ -321,6 +326,125 @@ impl<'a> ConnectionService<'a> {
         self.test_loaded_connection(conn, &loaded.registry, &secret_resolver, loaded.warnings)
     }
 
+    /// Lists direct children (or top-level roots when `request.parent_key` is `None`) for
+    /// `id_or_path` against an already-populated [`ConnectorRegistry`] and [`SecretResolver`].
+    pub fn list_children_with_registry(
+        &self,
+        id_or_path: &str,
+        request: &ConnectorListRequest,
+        registry: &ConnectorRegistry,
+        secret_resolver: &SecretResolver<'_>,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<ConnectorListPage, AppError> {
+        let conn = self.get(id_or_path)?;
+        self.list_loaded_connection(conn, request, registry, secret_resolver, cancel)
+    }
+
+    /// Lists direct children for `id_or_path` by keylessly indexing enabled workspace connectors
+    /// without loading `.adspack` files.
+    ///
+    /// Security ordering:
+    /// 1. Checks connector installation and `!is_blocked` **before** touching the Vault/passphrase.
+    /// 2. Unlocks the workspace key only when the connection uses `SecretRef::Vault(...)` for an
+    ///    unblocked connector (returning `AppErrorCode::PassphraseRequired` without network I/O
+    ///    when a passphrase is required and absent).
+    /// 3. Validates `request` and `parent_key` against the connection's root bounds before opening
+    ///    the connector or making any remote request.
+    pub fn list_children_keyless(
+        &self,
+        id_or_path: &str,
+        request: &ConnectorListRequest,
+        passphrase: Option<&str>,
+        keystore: Option<&dyn OsKeystoreBackend>,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<ConnectorListPage, AppError> {
+        let conn = self.get(id_or_path)?;
+        let loaded = autoload_workspace_connectors_keyless(self.store)?;
+        if !loaded.registry.has_plugin(&conn.plugin_id) {
+            return Err(AppError::ConnectorNotInstalled {
+                connection_id: conn.id,
+                plugin_id: conn.plugin_id,
+            });
+        }
+        if loaded.registry.is_blocked(&conn.plugin_id) {
+            // Delegate to open_loaded_connection without touching Vault/passphrase so the exact
+            // IsolationPolicyViolation reason is returned.
+            let empty_resolver = SecretResolver::new();
+            let _ = loaded
+                .registry
+                .open_loaded_connection(self, conn, &empty_resolver)?;
+            unreachable!("blocked connector must fail in open_loaded_connection");
+        }
+
+        let _ = validate_and_normalize_list_request(request).map_err(|err| {
+            AppError::InvalidInput(sanitize_error_or_detail_text(&err.to_string()))
+        })?;
+        validate_parent_key_within_connection(&conn, request.parent_key.as_deref())?;
+
+        let needs_vault = conn
+            .secrets
+            .values()
+            .any(|secret_ref| matches!(secret_ref, SecretRef::Vault { .. }));
+        let secret_resolver = if needs_vault {
+            let key_handle = open_workspace_key(self.store, passphrase, keystore)?;
+            let vault = SecretVaultService::from_key_handle(self.store, &key_handle);
+            SecretResolver::new().with_vault(vault)
+        } else {
+            SecretResolver::new()
+        };
+
+        self.list_validated_connection(conn, request, &loaded.registry, &secret_resolver, cancel)
+    }
+
+    fn list_loaded_connection(
+        self,
+        conn: ConnectionConfig,
+        request: &ConnectorListRequest,
+        registry: &ConnectorRegistry,
+        secret_resolver: &SecretResolver<'_>,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<ConnectorListPage, AppError> {
+        if !registry.has_plugin(&conn.plugin_id) {
+            return Err(AppError::ConnectorNotInstalled {
+                connection_id: conn.id,
+                plugin_id: conn.plugin_id,
+            });
+        }
+        if registry.is_blocked(&conn.plugin_id) {
+            let _ = registry.open_loaded_connection(&self, conn, secret_resolver)?;
+            unreachable!("blocked connector must fail in open_loaded_connection");
+        }
+
+        let _ = validate_and_normalize_list_request(request).map_err(|err| {
+            AppError::InvalidInput(sanitize_error_or_detail_text(&err.to_string()))
+        })?;
+        validate_parent_key_within_connection(&conn, request.parent_key.as_deref())?;
+
+        self.list_validated_connection(conn, request, registry, secret_resolver, cancel)
+    }
+
+    fn list_validated_connection(
+        self,
+        conn: ConnectionConfig,
+        request: &ConnectorListRequest,
+        registry: &ConnectorRegistry,
+        secret_resolver: &SecretResolver<'_>,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<ConnectorListPage, AppError> {
+        let opened = registry.open_loaded_connection(&self, conn, secret_resolver)?;
+        if !opened.adapter.capabilities().supports_list_children() {
+            return Err(AppError::InvalidInput(format!(
+                "connector plugin '{}' does not support list_children (CAP_LIST_CHILDREN)",
+                opened.plugin_id
+            )));
+        }
+
+        opened
+            .adapter
+            .list_children(request, cancel)
+            .map_err(map_connector_list_error)
+    }
+
     fn test_loaded_connection(
         self,
         conn: ConnectionConfig,
@@ -368,6 +492,26 @@ fn map_config_err(err: ConfigError) -> AppError {
             AppError::PlaintextSecretRejected { field, reason }
         }
         other => AppError::Config(other),
+    }
+}
+
+fn map_connector_list_error(err: ConnectorOpError) -> AppError {
+    match err {
+        ConnectorOpError::InvalidArgument(msg) | ConnectorOpError::Unsupported(msg) => {
+            AppError::InvalidInput(sanitize_error_or_detail_text(&msg))
+        }
+        ConnectorOpError::Cancelled => AppError::DataSource(DataSourceError::Cancelled),
+        ConnectorOpError::PermissionDenied(msg) | ConnectorOpError::AuthFailed(msg) => {
+            AppError::DataSource(DataSourceError::PermissionDenied(
+                sanitize_error_or_detail_text(&msg),
+            ))
+        }
+        ConnectorOpError::CursorInvalid(msg) => AppError::DataSource(
+            DataSourceError::CursorInvalid(sanitize_error_or_detail_text(&msg)),
+        ),
+        other => AppError::DataSource(DataSourceError::Io(sanitize_error_or_detail_text(
+            &other.to_string(),
+        ))),
     }
 }
 

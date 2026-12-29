@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ads_mem::ContainerAdmissionPermit;
 use ads_sink::StructuralUnit;
-use ads_types::{LocatorSegment, ReadPlan};
+use ads_types::{LocatorSegment, ObjectFlags, ReadPlan};
 use memchr::memchr;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
@@ -28,6 +28,7 @@ pub(crate) const MAX_XML_DEPTH: usize = 256;
 pub(crate) const TEXT_CHUNK_TARGET_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PARAGRAPH_BUFFER_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_OFFICE_RASTER_MEDIA_ENTRIES: usize = 256;
+const MAX_OOXML_SIG_META_PART_BYTES: u64 = 256 * 1024;
 
 const OFFICE_RASTER_MEDIA_EXTENSIONS: &[&str] =
     &["png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"];
@@ -437,6 +438,156 @@ pub fn is_supported_zip_entry(entry: &crate::zip::ZipEntryMeta) -> bool {
         && !entry.is_encrypted
         && (entry.compression_method == ZIP_METHOD_STORE
             || entry.compression_method == ZIP_METHOD_DEFLATE)
+}
+
+fn is_ooxml_signature_entry(name: &str) -> bool {
+    let trimmed = name.trim_start_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "_xmlsignatures" || lower.starts_with("_xmlsignatures/")
+}
+
+fn read_small_ooxml_meta_part(
+    archive: &ZipArchive,
+    path: &str,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<Option<Vec<u8>>, ExtractError> {
+    ctx.check_cancelled()?;
+    let Some(entry) = find_zip_entry(archive, path) else {
+        return Ok(None);
+    };
+    if !is_supported_zip_entry(entry) || entry.uncompressed_size > MAX_OOXML_SIG_META_PART_BYTES {
+        return Ok(None);
+    }
+    let isolated = quota.snapshot_isolated();
+    let reader = match archive.open_quota_entry_reader(
+        entry,
+        ctx.depth,
+        Arc::clone(&isolated.session),
+        isolated.local_session(),
+        Arc::clone(&isolated.tripwire),
+        ctx.cancel,
+    ) {
+        Ok(r) => r,
+        Err(err @ (ExtractError::Cancelled | ExtractError::Quota(_))) => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    let mut limited = reader.take(MAX_OOXML_SIG_META_PART_BYTES + 1);
+    let mut buf = Vec::new();
+    if let Err(err) = limited.read_to_end(&mut buf) {
+        match limited.get_ref().classify_error(&err) {
+            classified @ (ExtractError::Cancelled | ExtractError::Quota(_)) => {
+                return Err(classified);
+            }
+            _ => return Ok(None),
+        }
+    }
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_OOXML_SIG_META_PART_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+fn xml_rels_has_digital_signature(xml_bytes: &[u8]) -> bool {
+    let mut reader = quick_xml::Reader::from_reader(xml_bytes);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e) | Event::Empty(ref e)) => {
+                if e.local_name().as_ref() != b"Relationship" {
+                    continue;
+                }
+                let dec = reader.decoder();
+                for attr in e.attributes().with_checks(false).flatten() {
+                    if attr.key.local_name().as_ref() == b"Type"
+                        && let Ok(val) = decode_attr_value(&attr.value, dec)
+                        && val
+                            .to_ascii_lowercase()
+                            .contains("digital-signature/origin")
+                    {
+                        return true;
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
+fn xml_content_types_has_digital_signature(xml_bytes: &[u8]) -> bool {
+    let mut reader = quick_xml::Reader::from_reader(xml_bytes);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e) | Event::Empty(ref e)) => {
+                if !matches!(e.local_name().as_ref(), b"Override" | b"Default") {
+                    continue;
+                }
+                let dec = reader.decoder();
+                for attr in e.attributes().with_checks(false).flatten() {
+                    if matches!(attr.key.local_name().as_ref(), b"PartName" | b"ContentType")
+                        && let Ok(val) = decode_attr_value(&attr.value, dec)
+                    {
+                        let lower = val.to_ascii_lowercase();
+                        if lower.starts_with("/_xmlsignatures/")
+                            || lower.starts_with("_xmlsignatures/")
+                            || lower.contains("digital-signature")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
+/// Returns `true` if the OOXML package contains digital signature parts (`_xmlsignatures/`)
+/// or digital-signature relationships/content-types in `_rels/.rels` / `[Content_Types].xml`.
+pub(crate) fn ooxml_has_digital_signature(
+    archive: &ZipArchive,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+) -> Result<bool, ExtractError> {
+    if archive
+        .entries()
+        .iter()
+        .any(|e| !e.is_dir && is_ooxml_signature_entry(&e.name))
+    {
+        return Ok(true);
+    }
+    if let Some(rels) = read_small_ooxml_meta_part(archive, "_rels/.rels", quota, ctx)?
+        && xml_rels_has_digital_signature(&rels)
+    {
+        return Ok(true);
+    }
+    if let Some(ct) = read_small_ooxml_meta_part(archive, "[Content_Types].xml", quota, ctx)?
+        && xml_content_types_has_digital_signature(&ct)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Emits root-only OOXML [`ObjectFlags`] (such as [`ObjectFlags::DIGITALLY_SIGNED`])
+/// strictly when `ctx.depth == 0`.
+pub(crate) fn emit_ooxml_root_flags(
+    archive: &ZipArchive,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    emitter: &mut AttemptEmitter<'_>,
+) -> Result<(), ExtractError> {
+    if ctx.depth == 0 && ooxml_has_digital_signature(archive, quota, ctx)? {
+        emitter.emit_object_flags(ObjectFlags::DIGITALLY_SIGNED)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn emit_zip_embeddings(

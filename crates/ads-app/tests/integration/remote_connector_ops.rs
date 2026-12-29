@@ -443,6 +443,7 @@ fn open_workspace_with_token_sig_and_factories(
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::keep_first(4, '*'),
+        enabled: true,
     });
     let store = ads_app::WorkspaceStore::portable(ws_dir);
     store.init_dirs().expect("init_dirs");
@@ -462,6 +463,7 @@ fn register_connection(ws: &Workspace, id: &str, plugin_id: &str) {
         .save(&ConnectionConfig {
             schema_version: 1,
             id: id.to_owned(),
+            name: None,
             plugin_id: plugin_id.to_owned(),
             description: None,
             config: BTreeMap::new(),
@@ -496,6 +498,8 @@ fn run_connector_scan(
             plugin_id: plugin_id.to_owned(),
             connection_id: connection_id.to_owned(),
             config_redacted: json!({}),
+            scope_override: None,
+            exclude_globs: Vec::new(),
         },
         profile_snapshot: ws.active_profile(),
         packs_snapshot: Vec::new(),
@@ -507,6 +511,9 @@ fn run_connector_scan(
         distinct_spill_threshold_bytes: 1_048_576,
         job_id: None,
         trigger: ScanTrigger::Manual,
+        disabled_packs: Vec::new(),
+        ocr_enabled: None,
+        load_profile: None,
     };
     ws.store()
         .save_scan_spec(&scan_ulid, &spec)
@@ -873,6 +880,8 @@ fn mask_service_zero_download_preflight_for_pdf_and_stage_limit() {
         trigger: ScanTrigger::Manual,
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     };
     let pdf_store = ScanStore::create(
         ws.paths().data_dir(),
@@ -926,6 +935,8 @@ fn mask_service_zero_download_preflight_for_pdf_and_stage_limit() {
                     plugin_id: String::from("s3-mock"),
                     connection_id: String::from("s3-conn"),
                     config_redacted: json!({}),
+                    scope_override: None,
+                    exclude_globs: Vec::new(),
                 },
                 profile_snapshot: ws.active_profile(),
                 packs_snapshot: Vec::new(),
@@ -937,6 +948,9 @@ fn mask_service_zero_download_preflight_for_pdf_and_stage_limit() {
                 distinct_spill_threshold_bytes: 1_048_576,
                 job_id: None,
                 trigger: ScanTrigger::Manual,
+                disabled_packs: Vec::new(),
+                ocr_enabled: None,
+                load_profile: None,
             },
         )
         .expect("save pdf scan_spec");
@@ -1797,6 +1811,8 @@ fn mask_service_enforces_streaming_download_cap_when_size_is_underreported() {
             trigger: ScanTrigger::Manual,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         Arc::clone(ws.governor()),
     )
@@ -1847,6 +1863,8 @@ fn mask_service_enforces_streaming_download_cap_when_size_is_underreported() {
                     plugin_id: String::from("s3-mock"),
                     connection_id: String::from("s3-conn"),
                     config_redacted: json!({}),
+                    scope_override: None,
+                    exclude_globs: Vec::new(),
                 },
                 profile_snapshot: ws.active_profile(),
                 packs_snapshot: Vec::new(),
@@ -1858,6 +1876,9 @@ fn mask_service_enforces_streaming_download_cap_when_size_is_underreported() {
                 distinct_spill_threshold_bytes: 1_048_576,
                 job_id: None,
                 trigger: ScanTrigger::Manual,
+                disabled_packs: Vec::new(),
+                ocr_enabled: None,
+                load_profile: None,
             },
         )
         .expect("save spec");
@@ -1937,6 +1958,7 @@ fn export_service_opens_connector_even_when_unrelated_workspace_provider_is_regi
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::keep_first(4, '*'),
+        enabled: true,
     });
     let store = ads_app::WorkspaceStore::portable(&ws_dir);
     store.init_dirs().expect("init_dirs");
@@ -2160,6 +2182,7 @@ fn scan_source_connector_full_cycle_sanitizes_spec_pauses_and_resumes_with_plugi
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::keep_first(4, '*'),
+        enabled: true,
     });
     profile.user_signatures.push(UserSignatureConfig {
         key: String::from("sig.conn_tok2"),
@@ -2168,6 +2191,7 @@ fn scan_source_connector_full_cycle_sanitizes_spec_pauses_and_resumes_with_plugi
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::keep_first(4, '*'),
+        enabled: true,
     });
     let store = ads_app::WorkspaceStore::portable(&ws_dir);
     store.init_dirs().expect("init_dirs");
@@ -2200,6 +2224,7 @@ fn scan_source_connector_full_cycle_sanitizes_spec_pauses_and_resumes_with_plugi
         &ws,
         ScanSource::Connector {
             connection_id: String::from("s3-resume-conn"),
+            scope_override: None,
         },
         StartScanOptions {
             output: ScanOutputTarget::Store,
@@ -2247,6 +2272,8 @@ fn scan_source_connector_full_cycle_sanitizes_spec_pauses_and_resumes_with_plugi
                 "endpoint": "https://s3.internal/bucket",
                 "auth": { "secret_key": "[REDACTED]" }
             }),
+            scope_override: None,
+            exclude_globs: Vec::new(),
         }
     );
 
@@ -2805,6 +2832,7 @@ supports_test_connection = true
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::keep_first(4, '*'),
+        enabled: true,
     });
     profile.user_signatures.push(UserSignatureConfig {
         key: String::from("sig.cdylib_beta"),
@@ -2813,6 +2841,7 @@ supports_test_connection = true
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::keep_first(4, '*'),
+        enabled: true,
     });
     store.save_profile(&profile).expect("save_profile");
 
@@ -2877,6 +2906,7 @@ supports_test_connection = true
         &ws,
         ScanSource::Connector {
             connection_id: String::from("cdylib-conn"),
+            scope_override: None,
         },
         StartScanOptions {
             output: ScanOutputTarget::Store,
@@ -3417,6 +3447,7 @@ supports_test_connection = true
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::keep_first(4, '*'),
+        enabled: true,
     });
     profile.user_signatures.push(UserSignatureConfig {
         key: String::from("sig.tab_row2"),
@@ -3425,6 +3456,7 @@ supports_test_connection = true
         boundary_mode: UserSigBoundarySetting::WholeWord,
         case_insensitive: false,
         mask_default: MaskConfig::keep_first(4, '*'),
+        enabled: true,
     });
     store.save_profile(&profile).expect("save_profile");
 
@@ -3463,6 +3495,7 @@ supports_test_connection = true
         &ws,
         ScanSource::Connector {
             connection_id: String::from("tab-conn"),
+            scope_override: None,
         },
         StartScanOptions {
             output: ScanOutputTarget::Store,

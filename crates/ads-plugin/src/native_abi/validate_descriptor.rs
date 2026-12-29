@@ -1,4 +1,4 @@
-//! Descriptor header and role-specific operations vtable validation (`v1.0` through `v1.4`).
+//! Descriptor header and role-specific operations vtable validation (`v1.0` through `v1.5`).
 
 use std::ffi::c_void;
 use std::mem::{MaybeUninit, size_of};
@@ -12,7 +12,8 @@ use super::codec::read_optional_cstr;
 #[cfg(doc)]
 use super::connector::validate_connector_ops_for_capabilities;
 use super::connector::{
-    ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE, AdsConnectorOpsV1,
+    ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE, AdsConnectorOpsV1,
 };
 use super::engine::{ADS_ENGINE_OPS_MIN_V1_STRUCT_SIZE, AdsEngineOpsV1};
 use super::exporter::{
@@ -22,7 +23,7 @@ use super::extractor::{
     ADS_EXTRACTOR_OPS_MIN_V1_STRUCT_SIZE, ADS_EXTRACTOR_OPS_V1_2_STRUCT_SIZE, AdsExtractorOpsV1,
 };
 use super::types::{
-    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_3, ADS_ABI_MINOR_V1_4, ADS_ABI_V1,
+    ADS_ABI_MINOR_V1_1, ADS_ABI_MINOR_V1_3, ADS_ABI_MINOR_V1_4, ADS_ABI_MINOR_V1_5, ADS_ABI_V1,
     ADS_PLUGIN_MIN_V1_STRUCT_SIZE, AdsPluginDescriptorV1,
 };
 use super::validator::{ADS_VALIDATOR_OPS_MIN_V1_STRUCT_SIZE, AdsValidatorOpsV1};
@@ -71,10 +72,11 @@ fn validate_descriptor_header(
 }
 
 #[allow(unsafe_code)]
-unsafe fn read_ops_vtable<T: Copy>(
+unsafe fn read_ops_vtable_stepped<T: Copy>(
     ops_ptr: *const c_void,
     component: &'static str,
     min_size: u32,
+    boundaries: &[u32],
 ) -> Result<T, PluginError> {
     if ops_ptr.is_null() {
         return Err(PluginError::InvalidStructSize {
@@ -93,15 +95,17 @@ unsafe fn read_ops_vtable<T: Copy>(
         });
     }
     let mut out = MaybeUninit::<T>::zeroed();
-    // Never copy a partial v1.2 tail (`min_size < ops_size < size_of::<T>()`), which
-    // would populate `Option<unsafe extern "C" fn>` with a torn pointer.
-    let copy_bytes = if (ops_size as usize) >= size_of::<T>() {
-        size_of::<T>()
-    } else {
-        min_size as usize
-    };
-    // SAFETY: `ops_ptr` is readable for at least `ops_size` bytes (`>= min_size`), and
-    // `copy_bytes <= size_of::<T>()`, leaving any absent or partial trailing v1.2 fields zeroed (`None`).
+    // Copy only up to the largest complete ABI boundary `<= ops_size` (never copy a partial
+    // tail between boundaries, which would populate `Option<unsafe extern "C" fn>` with a
+    // torn pointer).
+    let copy_bytes = boundaries
+        .iter()
+        .copied()
+        .filter(|&b| b >= min_size && b <= ops_size && (b as usize) <= size_of::<T>())
+        .max()
+        .map_or(min_size as usize, |b| b as usize);
+    // SAFETY: `ops_ptr` is readable for at least `ops_size` bytes (`>= copy_bytes`), and
+    // `copy_bytes <= size_of::<T>()`, leaving any absent or partial trailing fields zeroed (`None`).
     unsafe {
         ptr::copy_nonoverlapping(
             ops_ptr.cast::<u8>(),
@@ -110,6 +114,18 @@ unsafe fn read_ops_vtable<T: Copy>(
         );
         Ok(out.assume_init())
     }
+}
+
+#[allow(unsafe_code)]
+unsafe fn read_ops_vtable<T: Copy>(
+    ops_ptr: *const c_void,
+    component: &'static str,
+    min_size: u32,
+) -> Result<T, PluginError> {
+    #[allow(clippy::cast_possible_truncation)]
+    let full_size = size_of::<T>() as u32;
+    // SAFETY: Forwarded from caller invariants.
+    unsafe { read_ops_vtable_stepped(ops_ptr, component, min_size, &[full_size, min_size]) }
 }
 
 const fn require_op(present: bool, component: &'static str, min: u32) -> Result<(), PluginError> {
@@ -256,10 +272,15 @@ unsafe fn read_and_validate_connector_ops(
 ) -> Result<AdsConnectorOpsV1, PluginError> {
     // SAFETY: Forwarded from `validate_plugin_descriptor_v1_1` caller invariants.
     let ops = unsafe {
-        read_ops_vtable::<AdsConnectorOpsV1>(
+        read_ops_vtable_stepped::<AdsConnectorOpsV1>(
             ops_ptr,
             "ads_connector_ops_v1_t",
             ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
+            &[
+                ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE,
+                ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+                ADS_CONNECTOR_OPS_MIN_V1_STRUCT_SIZE,
+            ],
         )?
     };
     for (present, component) in [
@@ -582,12 +603,17 @@ unsafe fn read_and_validate_connector_ops_v1_4(
         });
     }
 
-    // SAFETY: `ops_size >= ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE == size_of::<AdsConnectorOpsV1>()`.
+    // SAFETY: `ops_size >= ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE`; stepped copy preserves all 10
+    // v1.4 callbacks for v1.4 plugins while leaving `list_children = None` unless `ops_size >= V1_5`.
     let ops = unsafe {
-        read_ops_vtable::<AdsConnectorOpsV1>(
+        read_ops_vtable_stepped::<AdsConnectorOpsV1>(
             desc.ops,
             "ads_connector_ops_v1_t",
             ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+            &[
+                ADS_CONNECTOR_OPS_V1_5_STRUCT_SIZE,
+                ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE,
+            ],
         )?
     };
 
@@ -633,6 +659,44 @@ pub unsafe fn validate_plugin_descriptor_v1_4(
         return Err(PluginError::UnsupportedAbiVersion {
             found: desc.flags,
             expected: ADS_ABI_MINOR_V1_4,
+        });
+    }
+
+    if expected_kind == PluginKind::Connector {
+        // SAFETY: Caller guarantees `desc.ops` matches `PluginKind::Connector` when non-null.
+        return unsafe {
+            read_and_validate_connector_ops_v1_4(desc).map(AdsPluginOpsV1::Connector)
+        };
+    }
+
+    // SAFETY: Caller guarantees `desc.ops` matches `expected_kind` when non-null.
+    unsafe { validate_plugin_descriptor_v1_2(desc, expected_kind) }
+}
+
+/// Validates an [`AdsPluginDescriptorV1`] for all 6 `ADS_ABI_V1` (v1.1–v1.5) plugin roles.
+///
+/// Requires `desc.flags` (`abi_minor`) to be in `ADS_ABI_MINOR_V1_1..=ADS_ABI_MINOR_V1_5`.
+/// - For [`PluginKind::Connector`]: requires `ops.struct_size >= ADS_CONNECTOR_OPS_V1_4_STRUCT_SIZE`
+///   (returning [`PluginError::ConnectorAbiTooOld`] for older v1.1 connectors), performs stepped
+///   vtable copying (`V1_5 -> V1_4`) so v1.4 plugins preserve all 10 v1.4 callbacks with
+///   `list_children = None`, and verifies all 6 always-required callbacks. Optional capability-gated
+///   callbacks (including `list_children` for `ADS_CONNECTOR_CAP_LIST_CHILDREN`) are validated
+///   post-`init` via [`validate_connector_ops_for_capabilities`].
+/// - For all other 5 roles: preserves full v1.1–v1.5 compatibility.
+///
+/// # Safety
+///
+/// Same safety invariants as [`validate_plugin_descriptor_v1_1`].
+#[allow(unsafe_code)]
+pub unsafe fn validate_plugin_descriptor_v1_5(
+    desc: &AdsPluginDescriptorV1,
+    expected_kind: PluginKind,
+) -> Result<AdsPluginOpsV1, PluginError> {
+    validate_descriptor_header(desc, expected_kind)?;
+    if desc.flags < ADS_ABI_MINOR_V1_1 || desc.flags > ADS_ABI_MINOR_V1_5 {
+        return Err(PluginError::UnsupportedAbiVersion {
+            found: desc.flags,
+            expected: ADS_ABI_MINOR_V1_5,
         });
     }
 

@@ -13,7 +13,7 @@ use ads_mem::{
     ContainerQuotaGuard, LeaseOutcome, PoolError, QuotaError,
 };
 use ads_sink::{ErrorKind, SkipReason, StructuralUnit};
-use ads_types::LocatorSegment;
+use ads_types::{LocatorSegment, ObjectFlags};
 use bzip2_rs::DecoderReader as Bzip2DecoderReader;
 use flate2::read::MultiGzDecoder;
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder as ZstdStreamingDecoder};
@@ -1845,6 +1845,14 @@ impl ExtractSink for RecursiveSink<'_, '_> {
                     self.observer,
                 )
             }
+        }
+    }
+
+    fn on_object_flags(&mut self, flags: ObjectFlags) -> Result<(), ExtractError> {
+        if self.ctx.depth == 0 {
+            self.outer_sink.on_object_flags(flags)
+        } else {
+            Ok(())
         }
     }
 

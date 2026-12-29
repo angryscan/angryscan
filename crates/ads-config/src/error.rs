@@ -97,6 +97,13 @@ pub enum ConfigError {
         /// Underlying `ads-pattern` error.
         source: PatternError,
     },
+    /// Rule group cannot be deleted because one or more profiles still reference it.
+    RuleGroupInUse {
+        /// Identifier of the rule group being deleted.
+        group_id: String,
+        /// Sorted identifiers of profiles referencing this rule group.
+        profile_ids: Vec<String>,
+    },
 }
 
 impl ConfigError {
@@ -195,6 +202,14 @@ impl fmt::Display for ConfigError {
             Self::InvalidPattern { key, source } => {
                 write!(f, "invalid pattern for '{key}': {source}")
             }
+            Self::RuleGroupInUse {
+                group_id,
+                profile_ids,
+            } => write!(
+                f,
+                "rule group '{group_id}' is referenced by profiles: {}",
+                profile_ids.join(", ")
+            ),
         }
     }
 }

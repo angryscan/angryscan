@@ -11,7 +11,7 @@ use ads_app::{
     WorkspaceOpenOptions, compute_profile_plan_fingerprint, detector_manifest_from_plan,
     plan_options_for_sources_in_dir, plan_options_from_profile, resume_scan, start_scan,
 };
-use ads_config::UserSigBoundarySetting;
+use ads_config::{UserRegexConfig, UserSigBoundarySetting, UserSignatureConfig};
 use ads_detect::DetectionPlan;
 use ads_store::ScanStore;
 use tempfile::TempDir;
@@ -47,6 +47,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -66,6 +67,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -101,6 +103,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -125,6 +128,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -147,6 +151,7 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -189,9 +194,21 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
         "adding a word to the dictionary file must invalidate plan_fingerprint"
     );
 
-    // Resuming the previous scan with the mutated dictionary must fail due to plan_fingerprint mismatch.
+    // scan_spec.json materialized the file dictionary inline (path == None) so resume_scan
+    // uses the snapshot rather than the mutated disk file; removing scan_spec.json falls back
+    // to the live workspace plan and fails due to plan_fingerprint mismatch.
+    let spec = ws
+        .store()
+        .load_scan_spec(&scan_ulid)
+        .expect("load scan_spec");
+    assert_eq!(spec.profile_snapshot.user_dictionaries.len(), 1);
+    assert_eq!(spec.profile_snapshot.user_dictionaries[0].path, None);
+    assert!(spec.profile_snapshot.user_dictionaries[0].entries.is_some());
+
+    fs::remove_file(ws.paths().scan_spec_file(&scan_ulid).expect("spec path"))
+        .expect("remove scan_spec for legacy fallback check");
     let resume_res = resume_scan(&ws, &scan_ulid, ResumeScanOptions::default());
-    let resume_err = resume_res.expect_err("resume must fail after dictionary change");
+    let resume_err = resume_res.expect_err("legacy resume must fail after dictionary change");
     let err_msg = resume_err.to_string().to_ascii_lowercase();
     assert!(
         err_msg.contains("fingerprint") || err_msg.contains("plan"),
@@ -221,6 +238,7 @@ fn user_dictionary_end_to_end_scan_stream_export_reveal_and_mask() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: true,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -414,5 +432,119 @@ fn user_dictionary_end_to_end_scan_stream_export_reveal_and_mask() {
         ),
         "expected AbortedSourceModified after boundary break, got {:?}",
         aborted.disposition
+    );
+}
+
+#[test]
+fn disabled_user_rules_are_excluded_from_plan_scan_disk_and_fingerprint() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws_dir = dir.path().join("ws");
+
+    let base_profile = ScanProfileConfig {
+        id: String::from("base-profile"),
+        ..ScanProfileConfig::default()
+    };
+    let disabled_profile = ScanProfileConfig {
+        id: String::from("disabled-rules-profile"),
+        user_signatures: vec![UserSignatureConfig {
+            key: String::from("user.sig.disabled"),
+            literal: String::from("DISABLED-SIG-TOKEN"),
+            severity: Severity::Critical,
+            boundary_mode: UserSigBoundarySetting::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+            enabled: false,
+        }],
+        user_regexes: vec![UserRegexConfig {
+            key: String::from("user.regex.disabled"),
+            pattern: String::from(r"DISREG-[0-9]{4}"),
+            severity: Severity::High,
+            boundary_mode: UserSigBoundarySetting::WholeWord,
+            case_insensitive: false,
+            mask_default: MaskConfig::redact('*'),
+            enabled: false,
+        }],
+        user_dictionaries: vec![
+            UserDictionaryConfig {
+                key: String::from("user.dict.disabled_inline"),
+                entries: Some(vec![String::from("DISABLED-DICT-TERM")]),
+                path: None,
+                severity: Severity::High,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: false,
+                mask_default: MaskConfig::redact('*'),
+                enabled: false,
+            },
+            UserDictionaryConfig {
+                key: String::from("user.dict.disabled_missing_file"),
+                entries: None,
+                path: Some(String::from("dictionaries/does_not_exist.txt")),
+                severity: Severity::Critical,
+                boundary_mode: UserSigBoundarySetting::WholeWord,
+                case_insensitive: true,
+                mask_default: MaskConfig::redact('*'),
+                enabled: false,
+            },
+        ],
+        ..ScanProfileConfig::default()
+    };
+
+    // 1. plan_options_from_profile excludes all disabled rules.
+    let from_profile_opts = plan_options_from_profile(&disabled_profile);
+    assert_eq!(from_profile_opts.user_signatures.len(), 0);
+    assert_eq!(from_profile_opts.user_regexes.len(), 0);
+    assert_eq!(from_profile_opts.user_dictionaries.len(), 0);
+
+    // 2. plan_options_for_sources_in_dir skips disabled file-backed dictionary BEFORE disk read.
+    let base_opts =
+        plan_options_for_sources_in_dir(&base_profile, Some(&ws_dir), &[], &BTreeSet::new())
+            .expect("base opts");
+    let disabled_opts =
+        plan_options_for_sources_in_dir(&disabled_profile, Some(&ws_dir), &[], &BTreeSet::new())
+            .expect("disabled file-backed dict must not touch disk");
+    assert_eq!(disabled_opts.user_signatures.len(), 0);
+    assert_eq!(disabled_opts.user_regexes.len(), 0);
+    assert_eq!(disabled_opts.user_dictionaries.len(), 0);
+
+    // 3. DetectionPlan and plan_fingerprint are identical to baseline profile without disabled rules.
+    let base_plan =
+        DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &base_opts)
+            .expect("base plan");
+    let disabled_plan =
+        DetectionPlan::from_sources_with_options(Vec::new(), &BTreeSet::new(), &disabled_opts)
+            .expect("disabled plan");
+    assert_eq!(disabled_plan.user_signatures().len(), 0);
+    assert_eq!(disabled_plan.user_regexes().len(), 0);
+    assert_eq!(disabled_plan.user_dictionaries().len(), 0);
+
+    let base_fp = compute_profile_plan_fingerprint(&base_plan, &base_opts, &base_profile);
+    let disabled_fp =
+        compute_profile_plan_fingerprint(&disabled_plan, &disabled_opts, &disabled_profile);
+    assert_eq!(
+        base_fp, disabled_fp,
+        "disabled user rules must not affect plan_fingerprint"
+    );
+
+    // 4. End-to-end scan produces zero findings for disabled rules.
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    let sample = data_dir.join("sample.txt");
+    fs::write(
+        &sample,
+        "DISABLED-SIG-TOKEN DISREG-1234 DISABLED-DICT-TERM\n",
+    )
+    .expect("write sample");
+
+    let ws = open_ws_with_profile(&ws_dir, &disabled_profile);
+    let session = start_scan(
+        &ws,
+        ScanSource::fs_paths(vec![data_dir]),
+        StartScanOptions::default(),
+    )
+    .expect("start_scan");
+    let outcome = session.wait().expect("wait");
+    assert_eq!(
+        outcome.summary.affected_objects, 0,
+        "disabled user rules must not fire during scan"
     );
 }

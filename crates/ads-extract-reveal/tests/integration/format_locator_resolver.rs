@@ -7863,3 +7863,511 @@ fn hybrid_and_inline_image_pdf_scanned_page_escalates_in_reveal_resolver() {
         "digital page 1 must resolve via builtin.pdf.fast with 0 delegate calls"
     );
 }
+
+fn build_xlsx_with_shared_strings(emails: &[String]) -> Vec<u8> {
+    use std::fmt::Write as _;
+
+    let mut sst = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>email</t></si>"#,
+    );
+    for email in emails {
+        sst.push_str("<si><t>");
+        sst.push_str(email);
+        sst.push_str("</t></si>");
+    }
+    sst.push_str("</sst>");
+
+    let mut sheet = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row>"#,
+    );
+    for (idx, _) in emails.iter().enumerate() {
+        let row = idx + 2;
+        let sst_idx = idx + 1;
+        let _ = write!(
+            sheet,
+            r#"<row r="{row}"><c r="A{row}" t="s"><v>{sst_idx}</v></c></row>"#
+        );
+    }
+    sheet.push_str("</sheetData></worksheet>");
+
+    let workbook = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>"#;
+
+    build_zip(&[
+        ("xl/workbook.xml", workbook.as_bytes(), 0),
+        ("xl/sharedStrings.xml", sst.as_bytes(), 0),
+        ("xl/worksheets/sheet1.xml", sheet.as_bytes(), 0),
+    ])
+}
+
+struct MixedExtensionlessProvider {
+    uri: String,
+    payload: Vec<u8>,
+    seq_opens: AtomicUsize,
+}
+
+impl ads_reveal::SourceLocatorProvider for MixedExtensionlessProvider {
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn provider_name(&self) -> &str {
+        "mixed-extensionless"
+    }
+    fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+        uri == self.uri
+    }
+    fn read_locator_slice(
+        &self,
+        uri: &str,
+        locator: &Locator,
+        context_bytes: usize,
+    ) -> Result<ads_reveal::SourceSlice, ads_reveal::SourceProviderError> {
+        if uri != self.uri {
+            return Err(ads_reveal::SourceProviderError::UnsupportedLocator);
+        }
+        let Some((raw_start, raw_end)) = ads_reveal::extract_flat_file_range(locator) else {
+            return Err(ads_reveal::SourceProviderError::UnsupportedLocator);
+        };
+        let total = self.payload.len() as u64;
+        let pad = context_bytes as u64;
+        let start = usize::try_from(raw_start.saturating_sub(pad).min(total)).unwrap_or(0);
+        let end =
+            usize::try_from(raw_end.saturating_add(pad).min(total)).unwrap_or(self.payload.len());
+        Ok(
+            ads_reveal::SourceSlice::from_bytes(self.payload[start..end].to_vec())
+                .with_base_offset(start as u64)
+                .with_total_len(total),
+        )
+    }
+    fn open_sequential(
+        &self,
+        uri: &str,
+    ) -> Result<Option<Box<dyn std::io::Read + Send>>, ads_reveal::SourceProviderError> {
+        if uri != self.uri {
+            return Ok(None);
+        }
+        self.seq_opens.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(Box::new(std::io::Cursor::new(self.payload.clone()))))
+    }
+}
+
+#[test]
+fn resolve_batch_xlsx_20_findings_opens_once_cleans_private_stage_and_has_no_cross_call_cache() {
+    use std::cell::Cell;
+    use std::io::Read;
+    use std::sync::Mutex;
+
+    use ads_reveal::{
+        REVEAL_CANCELLED_MESSAGE, ResolveLocatorRequest, SourceLocatorProvider,
+        SourceProviderError, SourceSlice,
+    };
+
+    // Sequential-only provider counting opens and inspecting 0600 permissions while staging.
+    struct SeqCountingProvider {
+        uri: String,
+        payload: Mutex<Vec<u8>>,
+        open_count: AtomicUsize,
+        stage_dir: std::path::PathBuf,
+        observed_file_mode: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    struct AtomicModeReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        stage_dir: std::path::PathBuf,
+        observed_file_mode: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl Read for AtomicModeReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if self.observed_file_mode.load(Ordering::SeqCst) == 0
+                    && let Ok(entries) = fs::read_dir(&self.stage_dir)
+                {
+                    for entry in entries.flatten() {
+                        if let Ok(meta) = entry.metadata()
+                            && meta.is_file()
+                        {
+                            self.observed_file_mode
+                                .store(meta.permissions().mode() & 0o777, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl SourceLocatorProvider for SeqCountingProvider {
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn provider_name(&self) -> &str {
+            "seq-counting-xlsx"
+        }
+        fn supports(&self, uri: &str, _locator: &Locator) -> bool {
+            uri == self.uri
+        }
+        fn read_locator_slice(
+            &self,
+            _uri: &str,
+            _locator: &Locator,
+            _context_bytes: usize,
+        ) -> Result<SourceSlice, SourceProviderError> {
+            Err(SourceProviderError::UnsupportedLocator)
+        }
+        fn open_sequential(
+            &self,
+            uri: &str,
+        ) -> Result<Option<Box<dyn Read + Send>>, SourceProviderError> {
+            if uri != self.uri {
+                return Ok(None);
+            }
+            self.open_count.fetch_add(1, Ordering::SeqCst);
+            let bytes = self.payload.lock().unwrap().clone();
+            Ok(Some(Box::new(AtomicModeReader {
+                inner: std::io::Cursor::new(bytes),
+                stage_dir: self.stage_dir.clone(),
+                observed_file_mode: Arc::clone(&self.observed_file_mode),
+            })))
+        }
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let stage_dir = tmp.path().join("data_dir").join("tmp");
+
+    let email_det = cbor_detector(
+        "global.contact.email",
+        r"[a-zA-Z0-9._%+-]{1,32}@[a-zA-Z0-9.-]{1,32}\.[a-zA-Z]{2,8}",
+        &BoundaryRule::new(BoundarySpec::None, BoundarySpec::None),
+        Normalizer::AsciiLower,
+        &[],
+        -1.0,
+        1.0,
+        None,
+        5.0,
+        MaskConfig::default(),
+    );
+    let pack = build_signed_pack(&[email_det]);
+    let plan = Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).expect("compile plan"));
+    let catalog = ads_reveal::DetectionPlanCatalog::new(Arc::clone(&plan));
+    let key = LedgerMasterKey::from_bytes([0x5A; 32]);
+
+    let emails: Vec<String> = (0..20)
+        .map(|i| format!("user{i:02}@batch-test.example"))
+        .collect();
+    let xlsx_v1 = build_xlsx_with_shared_strings(&emails);
+
+    let uri = "s3://bucket/reports/batch20.xlsx";
+    let observed_file_mode = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let provider = Arc::new(SeqCountingProvider {
+        uri: uri.to_owned(),
+        payload: Mutex::new(xlsx_v1),
+        open_count: AtomicUsize::new(0),
+        stage_dir: stage_dir.clone(),
+        observed_file_mode: Arc::clone(&observed_file_mode),
+    });
+
+    let locators: Vec<Locator> = (0u32..20)
+        .map(|i| {
+            Locator::new(
+                uri,
+                vec![
+                    LocatorSegment::ArchiveEntry {
+                        path: String::from("xl/worksheets/sheet1.xml"),
+                    },
+                    LocatorSegment::SpreadsheetCell {
+                        sheet: String::from("Sheet1"),
+                        row: i + 2,
+                        col: 1,
+                    },
+                ],
+            )
+        })
+        .collect();
+
+    let reqs: Vec<ResolveLocatorRequest<'_>> = (0..20)
+        .map(|i| {
+            let hmac = key.compute_value_hmac(
+                "global.contact.email",
+                NORMALIZER_VERSION_V1,
+                emails[i].as_bytes(),
+            );
+            let mut req = ResolveLocatorRequest::new(
+                Path::new(""),
+                &locators[i],
+                "global.contact.email",
+                *key.key_id(),
+                hmac,
+            );
+            req.source_uri = Some(uri);
+            req.source_provider = Some(Arc::clone(&provider) as Arc<dyn SourceLocatorProvider>);
+            req
+        })
+        .collect();
+
+    let resolver = FormatLocatorResolver::new().with_stage_dir(&stage_dir);
+
+    // 1. Resolve all 20 findings in a single batch: source opened EXACTLY ONCE.
+    let outcomes = resolver.resolve_batch(&reqs, &catalog, &key, &|| false);
+    assert_eq!(
+        provider.open_count.load(Ordering::SeqCst),
+        1,
+        "resolve_batch must open/stage the remote XLSX strictly once for all 20 findings"
+    );
+    assert_eq!(outcomes.len(), 20);
+    for (i, outcome) in outcomes.iter().enumerate() {
+        match outcome {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified, "item {i}");
+                assert_eq!(span.matched_value.as_str(), emails[i]);
+                assert_eq!(span.metadata.column_name.as_deref(), Some("email"));
+                assert_eq!(span.metadata.row, Some((i + 2) as u32));
+            }
+            other => panic!("item {i}: expected Verified, got {other:?}"),
+        }
+    }
+
+    // 2. Verify private stage_dir permissions (0700) and staged file permissions (0600) on Unix,
+    //    and verify ZERO lingering temp files after resolve_batch returns.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(&stage_dir)
+            .expect("stage_dir exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "stage_dir must have 0700 permissions");
+        assert_eq!(
+            observed_file_mode.load(Ordering::SeqCst),
+            0o600,
+            "staged temp file must have 0600 permissions"
+        );
+    }
+    let remaining: Vec<_> = fs::read_dir(&stage_dir)
+        .expect("read stage_dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "stage_dir must have 0 lingering temp files after resolve_batch, found {remaining:?}"
+    );
+
+    // 3. Cancel mid-batch after 5 items: remaining items are cancelled and 0 temp files linger.
+    let checks = Cell::new(0usize);
+    let cancelled = resolver.resolve_batch(&reqs, &catalog, &key, &|| {
+        let c = checks.get();
+        checks.set(c + 1);
+        c >= 8
+    });
+    assert_eq!(cancelled.len(), 20);
+    assert!(
+        cancelled
+            .iter()
+            .any(|o| matches!(o, ResolveOutcome::IoError(msg) if msg == REVEAL_CANCELLED_MESSAGE)),
+        "mid-batch cancel must abort remaining items"
+    );
+    let remaining_after_cancel: Vec<_> = fs::read_dir(&stage_dir)
+        .expect("read stage_dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        remaining_after_cancel.is_empty(),
+        "stage_dir must have 0 lingering temp files after mid-batch cancel"
+    );
+
+    // 4. Zero cross-call cache (0 TOCTOU): mutate cell 0 between two resolve_batch calls
+    //    and verify the second call immediately sees ValueChanged.
+    let mut emails_v2 = emails.clone();
+    emails_v2[0] = String::from("changed00@batch-test.example");
+    *provider.payload.lock().unwrap() = build_xlsx_with_shared_strings(&emails_v2);
+
+    let outcomes_v2 = resolver.resolve_batch(&reqs[..2], &catalog, &key, &|| false);
+    match &outcomes_v2[0] {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(
+                span.status,
+                SpanVerifyStatus::ValueChanged,
+                "mutated cell must immediately report ValueChanged without cross-call cache"
+            );
+            assert_ne!(span.matched_value.as_str(), emails[0]);
+        }
+        other => panic!("expected ValueChanged for mutated cell 0, got {other:?}"),
+    }
+    match &outcomes_v2[1] {
+        ResolveOutcome::Resolved(span) => {
+            assert_eq!(span.status, SpanVerifyStatus::Verified);
+            assert_eq!(span.matched_value.as_str(), emails[1]);
+        }
+        other => panic!("expected Verified for unchanged cell 1, got {other:?}"),
+    }
+
+    // 5. F1 regression: tiny MemoryGovernor container_state forces BatchXlsxSst spill into
+    //    private stage_dir, resolves all 20 cells accurately, and leaves 0 temp files behind.
+    *provider.payload.lock().unwrap() = build_xlsx_with_shared_strings(&emails);
+    let tiny_plan = MemoryPlan {
+        profile: MemoryProfile::Balanced,
+        host_ram_bytes: 16 * 1024 * 1024,
+        cgroup_v2_max_bytes: None,
+        effective_ceiling_bytes: 16 * 1024 * 1024,
+        total_budget_bytes: 2 * 1024 * 1024,
+        pools: PoolCapacities {
+            compute_scratch: 256 * 1024,
+            chunk_slab_arena: 256 * 1024,
+            container_state: 1024, // smaller than INITIAL_BATCH_SST_LEASE_BYTES (64 KiB) -> forces spill
+            findings_stream: 256 * 1024,
+        },
+        io_threads: 1,
+        cpu_threads: 1,
+        container_admission_slots: 4,
+    };
+    let tiny_governor = Arc::new(
+        MemoryGovernor::from_plan(tiny_plan).with_anti_bomb_limits(AntiBombLimits::default()),
+    );
+    let spill_resolver = FormatLocatorResolver::new()
+        .with_governor(tiny_governor)
+        .with_stage_dir(&stage_dir);
+    let spill_outcomes = spill_resolver.resolve_batch(&reqs, &catalog, &key, &|| false);
+    assert_eq!(spill_outcomes.len(), 20);
+    for (i, outcome) in spill_outcomes.iter().enumerate() {
+        match outcome {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified, "spilled item {i}");
+                assert_eq!(span.matched_value.as_str(), emails[i]);
+            }
+            other => panic!("spilled item {i}: expected Verified, got {other:?}"),
+        }
+    }
+    let remaining_after_spill: Vec<_> = fs::read_dir(&stage_dir)
+        .expect("read stage_dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        remaining_after_spill.is_empty(),
+        "stage_dir must have 0 lingering SST/stage temp files after spill"
+    );
+
+    // 6. F8 regression (Unix): symlink stage_dir is rejected before set_permissions / tempfile_in.
+    #[cfg(unix)]
+    {
+        let real_target = tmp.path().join("real_target_dir");
+        fs::create_dir_all(&real_target).expect("create target");
+        let symlink_stage = tmp.path().join("symlink_tmp");
+        std::os::unix::fs::symlink(&real_target, &symlink_stage).expect("create symlink");
+        let sym_resolver = FormatLocatorResolver::new().with_stage_dir(&symlink_stage);
+        let sym_outcomes = sym_resolver.resolve_batch(&reqs[..1], &catalog, &key, &|| false);
+        assert!(
+            matches!(
+                &sym_outcomes[0],
+                ResolveOutcome::IoError(msg) if msg.contains("symlink")
+            ),
+            "symlink stage_dir must be rejected, got {:?}",
+            sym_outcomes[0]
+        );
+    }
+
+    // 7. F2 regression: mixed [FileByteRange] + [JsonPath] on extensionless remote URI over a
+    //    sequential-only provider resolves both items regardless of order.
+    let blob_uri = "s3://bucket/extensionless_blob";
+    let json_text = r#"{"email":"mixed@ext-free.example"}"#;
+    let email_pos = json_text.find("mixed@ext-free.example").unwrap() as u64;
+    let email_end = email_pos + "mixed@ext-free.example".len() as u64;
+    let mixed_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        b"mixed@ext-free.example",
+    );
+    let mixed_provider = Arc::new(MixedExtensionlessProvider {
+        uri: blob_uri.to_owned(),
+        payload: json_text.as_bytes().to_vec(),
+        seq_opens: AtomicUsize::new(0),
+    });
+    let flat_loc = Locator::new(
+        blob_uri,
+        vec![LocatorSegment::FileByteRange {
+            start: email_pos,
+            end: email_end,
+        }],
+    );
+    let json_loc = Locator::new(
+        blob_uri,
+        vec![LocatorSegment::JsonPath {
+            path: String::from("$.email"),
+        }],
+    );
+    let mut flat_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &flat_loc,
+        "global.contact.email",
+        *key.key_id(),
+        mixed_hmac,
+    );
+    flat_req.source_uri = Some(blob_uri);
+    flat_req.source_provider = Some(Arc::clone(&mixed_provider) as Arc<dyn SourceLocatorProvider>);
+    let mut json_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &json_loc,
+        "global.contact.email",
+        *key.key_id(),
+        mixed_hmac,
+    );
+    json_req.source_uri = Some(blob_uri);
+    json_req.source_provider = Some(Arc::clone(&mixed_provider) as Arc<dyn SourceLocatorProvider>);
+
+    let mixed_outcomes = resolver.resolve_batch(&[flat_req, json_req], &catalog, &key, &|| false);
+    assert_eq!(mixed_provider.seq_opens.load(Ordering::SeqCst), 1);
+    for (idx, out) in mixed_outcomes.iter().enumerate() {
+        match out {
+            ResolveOutcome::Resolved(span) => {
+                assert_eq!(span.status, SpanVerifyStatus::Verified, "mixed item {idx}");
+                assert_eq!(span.matched_value.as_str(), "mixed@ext-free.example");
+            }
+            other => panic!("mixed item {idx}: expected Verified, got {other:?}"),
+        }
+    }
+
+    // 8. Round 1 audit regression: extensionless remote RTF staging failure in resolve_batch
+    //    must return the staging IoError instead of falling back to raw slice (parity with resolve_remote_uri).
+    let rtf_uri = "s3://bucket/extensionless_rtf";
+    let rtf_payload = format!(
+        r"{{\rtf1\ansi\deff0 hello {} world {} }}",
+        "x".repeat(256),
+        "rtf@ext-free.example"
+    );
+    let rtf_hmac = key.compute_value_hmac(
+        "global.contact.email",
+        NORMALIZER_VERSION_V1,
+        b"rtf@ext-free.example",
+    );
+    let rtf_provider = Arc::new(MixedExtensionlessProvider {
+        uri: rtf_uri.to_owned(),
+        payload: rtf_payload.as_bytes().to_vec(),
+        seq_opens: AtomicUsize::new(0),
+    });
+    let rtf_loc = Locator::new(
+        rtf_uri,
+        vec![LocatorSegment::FileByteRange { start: 0, end: 16 }],
+    );
+    let mut rtf_req = ResolveLocatorRequest::new(
+        Path::new(""),
+        &rtf_loc,
+        "global.contact.email",
+        *key.key_id(),
+        rtf_hmac,
+    );
+    rtf_req.source_uri = Some(rtf_uri);
+    rtf_req.source_provider = Some(Arc::clone(&rtf_provider) as Arc<dyn SourceLocatorProvider>);
+
+    let tiny_stage_resolver = FormatLocatorResolver::new()
+        .with_stage_dir(&stage_dir)
+        .with_max_reveal_stage_bytes(64);
+    let single_rtf = tiny_stage_resolver.resolve(&rtf_req, &catalog, &key);
+    let batch_rtf = tiny_stage_resolver.resolve_batch(&[rtf_req], &catalog, &key, &|| false);
+    assert!(
+        matches!(single_rtf, ResolveOutcome::IoError(_)),
+        "single resolve must return staging IoError for oversized extensionless RTF, got {single_rtf:?}"
+    );
+    assert!(
+        matches!(batch_rtf.first(), Some(ResolveOutcome::IoError(_))),
+        "batch resolve must return staging IoError (no raw slice fallback), got {:?}",
+        batch_rtf.first()
+    );
+}

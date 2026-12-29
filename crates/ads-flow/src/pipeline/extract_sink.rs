@@ -15,7 +15,8 @@ use ads_sink::{
     SourceCheckpoint, TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{
-    DetectorId, Hmac256, LocatorSegment, ObjectFlags, PluginFaultSummary, RecordField, Severity,
+    DetectorId, FindingFlags, Hmac256, LocatorSegment, ObjectFlags, PluginFaultSummary,
+    RecordField, Severity,
 };
 
 use crate::distinct::BoundedDistinctCounter;
@@ -436,6 +437,7 @@ pub(crate) fn build_errored_summary(
     summary.occurrence_count = accum.occurrence_count;
     summary.source_id = Some(object.source_id);
     summary.max_severity = accum.max_severity;
+    summary.object_flags = accum.object_flags(false);
     summary.source_fingerprint = object.source_fingerprint;
     summary.error_kind = Some(error_kind);
     summary.error_message = Some(error_message);
@@ -464,11 +466,7 @@ pub(crate) fn build_completed_summary(
     summary.format = Some(format);
     summary.source_id = Some(object.source_id);
     summary.max_severity = accum.max_severity;
-    summary.object_flags = if estimated {
-        ObjectFlags::FAST_SCANNED
-    } else {
-        ObjectFlags::EMPTY
-    };
+    summary.object_flags = accum.object_flags(estimated);
     summary.source_fingerprint = object.source_fingerprint;
     summary.encoding = encoding;
     summary.estimated = estimated;
@@ -611,6 +609,8 @@ pub(crate) struct ObjectScanAccum {
     pub(crate) detector_ids: BTreeSet<DetectorId>,
     pub(crate) distinct_hmacs: BoundedDistinctCounter,
     pub(crate) max_severity: Option<Severity>,
+    pub(crate) has_unverified_findings: bool,
+    pub(crate) extracted_flags: ObjectFlags,
 }
 
 impl ObjectScanAccum {
@@ -620,6 +620,8 @@ impl ObjectScanAccum {
         self.detector_ids.clear();
         self.distinct_hmacs.clear();
         self.max_severity = None;
+        self.has_unverified_findings = false;
+        self.extracted_flags = ObjectFlags::EMPTY;
     }
 
     pub(crate) fn record_finding(
@@ -627,6 +629,7 @@ impl ObjectScanAccum {
         detector_id: DetectorId,
         value_hmac: Hmac256,
         severity: Severity,
+        flags: FindingFlags,
     ) {
         self.occurrence_count = self.occurrence_count.saturating_add(1);
         self.detector_ids.insert(detector_id);
@@ -635,6 +638,20 @@ impl ObjectScanAccum {
             self.max_severity
                 .map_or(severity, |prev| prev.max(severity)),
         );
+        if flags.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR) {
+            self.has_unverified_findings = true;
+        }
+    }
+
+    pub(crate) fn object_flags(&self, estimated: bool) -> ObjectFlags {
+        let mut flags = self.extracted_flags;
+        if estimated {
+            flags.insert(ObjectFlags::FAST_SCANNED);
+        }
+        if self.has_unverified_findings {
+            flags.insert(ObjectFlags::HAS_UNVERIFIED_FINDINGS);
+        }
+        flags
     }
 }
 
@@ -844,10 +861,14 @@ impl FindingsStageTarget<'_, '_> {
                 flush_when_full,
                 ..
             } => {
-                let (detector_id, value_hmac, severity) =
-                    (record.detector_id, record.value_hmac, record.severity);
+                let (detector_id, value_hmac, severity, flags) = (
+                    record.detector_id,
+                    record.value_hmac,
+                    record.severity,
+                    record.flags,
+                );
                 emitter.push_finding(record, *flush_when_full)?;
-                stats.record_finding(detector_id, value_hmac, severity);
+                stats.record_finding(detector_id, value_hmac, severity, flags);
                 Ok(())
             }
             Self::Child(storage) => storage.push_finding(record),
@@ -1186,6 +1207,14 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
         }
     }
 
+    fn on_object_flags(&mut self, flags: ObjectFlags) -> Result<(), ExtractError> {
+        self.check_ready_for_event()?;
+        if self.child_frames.is_empty() {
+            self.stats.extracted_flags.insert(flags);
+        }
+        Ok(())
+    }
+
     fn on_discard_committed(&mut self) -> Result<(), ExtractError> {
         self.root_pending_tail.clear();
         self.child_frames.clear();
@@ -1288,10 +1317,14 @@ impl ExtractSink for PipelineExtractSink<'_, '_> {
                 Ok(())
             }
             SpilledChildItem::Finding(record) => {
-                let (detector_id, value_hmac, severity) =
-                    (record.detector_id, record.value_hmac, record.severity);
+                let (detector_id, value_hmac, severity, flags) = (
+                    record.detector_id,
+                    record.value_hmac,
+                    record.severity,
+                    record.flags,
+                );
                 emitter.push_finding(record, allow_midstream)?;
-                stats.record_finding(detector_id, value_hmac, severity);
+                stats.record_finding(detector_id, value_hmac, severity, flags);
                 Ok(())
             }
         }) {

@@ -416,6 +416,9 @@ fn outcome_parts(
             MaskOutcome::UnsupportedFormulaCell => {
                 ("unsupported_formula_cell", 0, Vec::new(), None)
             }
+            MaskOutcome::AbortedTruncatedForHmac => {
+                ("aborted_truncated_for_hmac", 0, Vec::new(), None)
+            }
             MaskOutcome::IoError(msg) => ("io_error", 0, Vec::new(), Some(msg.clone())),
         },
     }

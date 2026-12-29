@@ -7,7 +7,7 @@ pub mod registry;
 pub mod sarif;
 pub mod xlsx;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -28,7 +28,7 @@ use ads_store::{
     DistinctStreamError, IndexSnapshot, IndexedRowRef, ObjectRow, ScanMeta, ScanStore,
     StoredDistinctValue,
 };
-use ads_types::{DetectorId, Locator, Severity};
+use ads_types::{DetectorId, Hmac256, Locator, Severity};
 use ads_validate::CustomValidator;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -114,6 +114,9 @@ impl fmt::Debug for RevealOnExportContext<'_> {
     }
 }
 
+/// Post-scan value suppression predicate `(value_hmac, detector_key) -> bool`.
+pub type SuppressedValuePredicate<'a> = dyn Fn(&Hmac256, Option<&str>) -> bool + Send + Sync + 'a;
+
 /// Configuration for post-scan exports (`export_scan_to_writer` / `export_scan_to_path`).
 #[derive(Clone)]
 pub struct PostScanExportOptions<'a> {
@@ -144,6 +147,11 @@ pub struct PostScanExportOptions<'a> {
     pub tool_version: String,
     /// Optional cooperative cancellation token checked by Stage B exporters (`check_cancelled` / `abort_export`).
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Optional post-scan value suppression predicate `(value_hmac, detector_key) -> bool`.
+    ///
+    /// When `Some(pred)` returns `true`, matching findings and distinct values are omitted from
+    /// exported output without mutating `ScanStore`.
+    pub suppressed_value_predicate: Option<&'a SuppressedValuePredicate<'a>>,
 }
 
 impl Default for PostScanExportOptions<'_> {
@@ -161,6 +169,7 @@ impl Default for PostScanExportOptions<'_> {
             xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
             tool_version: String::from(env!("CARGO_PKG_VERSION")),
             cancel: None,
+            suppressed_value_predicate: None,
         }
     }
 }
@@ -180,6 +189,10 @@ impl fmt::Debug for PostScanExportOptions<'_> {
             .field("xlsx_max_rows_per_sheet", &self.xlsx_max_rows_per_sheet)
             .field("tool_version", &self.tool_version)
             .field("has_cancel", &self.cancel.is_some())
+            .field(
+                "has_suppressed_value_predicate",
+                &self.suppressed_value_predicate.is_some(),
+            )
             .finish()
     }
 }
@@ -289,6 +302,14 @@ pub struct ManifestMetaTable {
 }
 
 impl PostScanExportOptions<'_> {
+    /// Returns `true` when `suppressed_value_predicate` is configured and matches
+    /// `(value_hmac, detector_key)`.
+    #[must_use]
+    pub fn is_value_suppressed(&self, value_hmac: &Hmac256, detector_key: Option<&str>) -> bool {
+        self.suppressed_value_predicate
+            .is_some_and(|pred| pred(value_hmac, detector_key))
+    }
+
     fn resolve_detector_name(&self, detector_key: &str) -> String {
         if let Some(name) = self
             .shared_packs
@@ -402,7 +423,11 @@ impl ManifestMetaTable {
     }
 }
 
-fn materialize_object_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> ObjectRow {
+fn materialize_object_row(
+    row: &IndexedRowRef<'_>,
+    snapshot: &IndexSnapshot,
+    remediation_count: u64,
+) -> ObjectRow {
     ObjectRow {
         row_id: row.row_id,
         object_id: row.object_id,
@@ -418,10 +443,11 @@ fn materialize_object_row(row: &IndexedRowRef<'_>, snapshot: &IndexSnapshot) -> 
         error_kind: row.error_kind,
         skip_reason: row.skip_reason.cloned(),
         detector_ids: row.detector_ids.to_vec(),
+        remediation_count,
     }
 }
 
-fn object_row_from_summary(summary: &ObjectScanSummary) -> ObjectRow {
+fn object_row_from_summary(summary: &ObjectScanSummary, remediation_count: u64) -> ObjectRow {
     ObjectRow {
         row_id: 0,
         object_id: summary.object_id,
@@ -437,6 +463,7 @@ fn object_row_from_summary(summary: &ObjectScanSummary) -> ObjectRow {
         error_kind: summary.error_kind,
         skip_reason: summary.skip_reason.clone(),
         detector_ids: summary.detector_ids.clone(),
+        remediation_count,
     }
 }
 
@@ -457,17 +484,22 @@ where
         }
     }
 
+    let remediation_counts = store.remediation_counts_snapshot();
     store.for_each_object_checkpoint(|summary| {
+        let rem_count = remediation_counts
+            .get(&summary.object_id)
+            .copied()
+            .unwrap_or(0);
         let row = if summary.status == ObjectStatus::Clean {
-            object_row_from_summary(&summary)
+            object_row_from_summary(&summary, rem_count)
         } else {
             indexed_row_ids
                 .get(&summary.object_id)
                 .copied()
                 .and_then(|row_id| snapshot.get_row(row_id))
                 .map_or_else(
-                    || object_row_from_summary(&summary),
-                    |row_ref| materialize_object_row(&row_ref, &snapshot),
+                    || object_row_from_summary(&summary, rem_count),
+                    |row_ref| materialize_object_row(&row_ref, &snapshot, rem_count),
                 )
         };
         f(&row, Some(&summary))
@@ -501,13 +533,18 @@ where
 {
     let snapshot = store.live_index_snapshot();
     let affected = collect_sorted_affected_rows(&snapshot);
+    let remediation_counts = store.remediation_counts_snapshot();
     let mut session = store.occ_read_session()?;
 
     for (object_id, row_id) in affected {
         let Some(row_ref) = snapshot.get_row(row_id) else {
             continue;
         };
-        let row = materialize_object_row(&row_ref, &snapshot);
+        let row = materialize_object_row(
+            &row_ref,
+            &snapshot,
+            remediation_counts.get(&object_id).copied().unwrap_or(0),
+        );
         let summary = session.object_summary(object_id);
         f(&row, summary.as_ref())?;
     }
@@ -523,6 +560,7 @@ where
 {
     let snapshot = store.live_index_snapshot();
     let affected = collect_sorted_affected_rows(&snapshot);
+    let remediation_counts = store.remediation_counts_snapshot();
     let mut session = store.occ_read_session()?;
     let mut findings_buf = Vec::new();
 
@@ -530,7 +568,11 @@ where
         let Some(row_ref) = snapshot.get_row(row_id) else {
             continue;
         };
-        let row = materialize_object_row(&row_ref, &snapshot);
+        let row = materialize_object_row(
+            &row_ref,
+            &snapshot,
+            remediation_counts.get(&object_id).copied().unwrap_or(0),
+        );
         let (summary, occ_refs) = session.object_checkpoint_with_refs(object_id);
         session.read_findings_into(object_id, &occ_refs, &mut findings_buf)?;
         f(&row, summary.as_ref(), &findings_buf)?;
@@ -545,13 +587,18 @@ where
 {
     let snapshot = store.live_index_snapshot();
     let affected = collect_sorted_affected_rows(&snapshot);
+    let remediation_counts = store.remediation_counts_snapshot();
     let mut session = store.occ_read_session()?;
 
     for (object_id, row_id) in affected {
         let Some(row_ref) = snapshot.get_row(row_id) else {
             continue;
         };
-        let row = materialize_object_row(&row_ref, &snapshot);
+        let row = materialize_object_row(
+            &row_ref,
+            &snapshot,
+            remediation_counts.get(&object_id).copied().unwrap_or(0),
+        );
         let (summary, occ_refs) = session.object_checkpoint_with_refs(object_id);
         let summary_ref = summary.as_ref();
         session.try_for_each_finding(object_id, &occ_refs, |finding| {
@@ -568,6 +615,111 @@ pub fn completed_distinct_count(store: &ScanStore, meta: &ScanMeta) -> Option<u6
         return None;
     }
     store.distinct_stats().ok().map(|d| d.total_distinct_values)
+}
+
+/// Per-object unsuppressed finding statistics computed for post-scan exports.
+#[derive(Debug, Default)]
+pub struct VisibleObjectStats {
+    /// Number of unsuppressed findings on this object.
+    pub finding_count: u64,
+    /// Highest severity among unsuppressed findings on this object.
+    pub max_severity: Option<Severity>,
+    /// Number of distinct unsuppressed `value_hmac` values on this object.
+    pub distinct_count: u64,
+}
+
+/// Scan-wide and per-object unsuppressed counts computed when value suppression is active.
+#[derive(Debug, Default)]
+pub struct VisibleExportCounts {
+    /// Total unsuppressed finding occurrences across all objects.
+    pub total_findings: u64,
+    /// Number of objects with at least one unsuppressed finding.
+    pub affected_objects: u64,
+    /// Total unsuppressed distinct values when the scan is finalized (`Completed`).
+    pub distinct_values: Option<u64>,
+    /// Unsuppressed per-object statistics keyed by `object_id`.
+    pub per_object: HashMap<u64, VisibleObjectStats>,
+}
+
+/// Computes unsuppressed aggregate counts when `options.suppressed_value_predicate` is set;
+/// returns `Ok(None)` in O(1) when no suppression predicate is active.
+pub fn compute_visible_export_counts(
+    store: &ScanStore,
+    meta: &ScanMeta,
+    table: &ManifestMetaTable,
+    options: &PostScanExportOptions<'_>,
+) -> Result<Option<VisibleExportCounts>, ExportError> {
+    if options.suppressed_value_predicate.is_none() {
+        return Ok(None);
+    }
+
+    let mut counts = VisibleExportCounts::default();
+    let mut current_obj_id: Option<u64> = None;
+    let mut current_obj_distinct: HashSet<Hmac256> = HashSet::new();
+
+    for_each_affected_finding(store, |_row, _summary, finding| {
+        let resolved = table.resolve(finding.detector_id, &finding.detector_key, options);
+        let detector_key = if finding.detector_key.is_empty() {
+            resolved.key
+        } else {
+            finding.detector_key.as_str()
+        };
+        if options.is_value_suppressed(
+            &finding.value_hmac,
+            (!detector_key.is_empty()).then_some(detector_key),
+        ) {
+            return Ok(());
+        }
+        if current_obj_id != Some(finding.object_id) {
+            current_obj_distinct.clear();
+            current_obj_id = Some(finding.object_id);
+        }
+        counts.total_findings = counts.total_findings.saturating_add(1);
+        let entry = counts.per_object.entry(finding.object_id).or_default();
+        entry.finding_count = entry.finding_count.saturating_add(1);
+        entry.max_severity = Some(
+            entry
+                .max_severity
+                .map_or(finding.severity, |prev| prev.max(finding.severity)),
+        );
+        if current_obj_distinct.insert(finding.value_hmac) {
+            entry.distinct_count = entry.distinct_count.saturating_add(1);
+        }
+        Ok(())
+    })?;
+    counts.affected_objects = counts.per_object.len() as u64;
+
+    if meta.status == ScanLifecycleState::Completed {
+        match store.iter_distinct_values_streaming() {
+            Ok(stream) => {
+                let mut distinct_total = 0u64;
+                for item in stream {
+                    let distinct = item?;
+                    let resolved =
+                        table.resolve(distinct.detector_id, &distinct.detector_key, options);
+                    let detector_key = if distinct.detector_key.is_empty() {
+                        resolved.key
+                    } else {
+                        distinct.detector_key.as_str()
+                    };
+                    if options.is_value_suppressed(
+                        &distinct.value_hmac,
+                        (!detector_key.is_empty()).then_some(detector_key),
+                    ) {
+                        continue;
+                    }
+                    distinct_total = distinct_total.saturating_add(1);
+                }
+                counts.distinct_values = Some(distinct_total);
+            }
+            Err(DistinctStreamError::NotFinalized) => {
+                counts.distinct_values = None;
+            }
+            Err(DistinctStreamError::Sink(err)) => return Err(ExportError::Sink(err)),
+        }
+    }
+
+    Ok(Some(counts))
 }
 
 pub(crate) fn resolve_finding_raw_value(
@@ -898,5 +1050,158 @@ mod tests {
                 Some(PathBuf::from(r"\\server\share\report.txt"))
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn compute_visible_export_counts_deduplicates_same_hmac_across_detectors_per_object() {
+        use std::sync::Arc;
+
+        use ads_mem::{MemoryGovernor, MemoryProfile};
+        use ads_sink::{FindingBatch, ResultSink};
+        use ads_store::{DetectorManifestEntry, ScanStoreConfig};
+        use ads_types::{FindingFlags, MaskedPreview, Normalizer, ReadPlan};
+        use tempfile::TempDir;
+
+        use super::*;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let gov = Arc::new(MemoryGovernor::new(
+            MemoryProfile::EmbeddedUdf {
+                explicit_budget_bytes: Some(32 * 1024 * 1024),
+            },
+            32 * 1024 * 1024,
+            None,
+            1,
+        ));
+        let manifest = vec![
+            DetectorManifestEntry {
+                detector_id: DetectorId(1),
+                key: String::from("det.a"),
+                category: String::from("pii"),
+                severity: Severity::High,
+                jurisdiction: None,
+                normalizer: Normalizer::Raw,
+                normalizer_version: 1,
+            },
+            DetectorManifestEntry {
+                detector_id: DetectorId(2),
+                key: String::from("det.b"),
+                category: String::from("pii"),
+                severity: Severity::Critical,
+                jurisdiction: None,
+                normalizer: Normalizer::Raw,
+                normalizer_version: 1,
+            },
+        ];
+        let cfg = ScanStoreConfig {
+            scan_ulid: Some(String::from("01JTESTVISCOUNT00000000001")),
+            started_at_ns: 1,
+            key_id: [0x11u8; 32],
+            plan_fingerprint: [0x22u8; 32],
+            read_plan: ReadPlan::Full,
+            scan_profile: String::from("default"),
+            include_raw_values: false,
+            distinct_spill_threshold_bytes: 1_048_576,
+            detector_manifest: manifest,
+            untrusted_packs_allowed: false,
+            untrusted_pack_ids: Vec::new(),
+            targets: vec![String::from("/data")],
+            job_id: None,
+            trigger: ads_sink::ScanTrigger::default(),
+            active_analyzers: Vec::new(),
+            active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
+        };
+        let store = ScanStore::create(tmp.path(), cfg, gov).expect("create store");
+        let shared_hmac = Hmac256([0xABu8; 32]);
+        let findings = vec![
+            FindingRecord {
+                object_id: 1,
+                detector_id: DetectorId(1),
+                severity: Severity::High,
+                flags: FindingFlags::EMPTY,
+                value_hmac: shared_hmac,
+                masked_preview: MaskedPreview::new("12**78"),
+                locator: Locator::new(String::from("file:///data/doc.txt"), Vec::new()),
+                confidence_bp: 9_500,
+                detector_key: String::from("det.a"),
+                normalizer: Normalizer::Raw,
+                normalizer_version: 1,
+                raw_value: None,
+                sanitized_context: None,
+            },
+            FindingRecord {
+                object_id: 1,
+                detector_id: DetectorId(2),
+                severity: Severity::Critical,
+                flags: FindingFlags::EMPTY,
+                value_hmac: shared_hmac,
+                masked_preview: MaskedPreview::new("12**78"),
+                locator: Locator::new(String::from("file:///data/doc.txt"), Vec::new()),
+                confidence_bp: 9_500,
+                detector_key: String::from("det.b"),
+                normalizer: Normalizer::Raw,
+                normalizer_version: 1,
+                raw_value: None,
+                sanitized_context: None,
+            },
+        ];
+        let mut writer = store.open_worker_writer(0).expect("open writer");
+        writer
+            .emit_batch(FindingBatch {
+                findings,
+                object_summaries: vec![ObjectScanSummary {
+                    object_id: 1,
+                    uri: String::from("file:///data/doc.txt"),
+                    source_id: Some(String::from("fs")),
+                    status: ObjectStatus::Affected,
+                    format: Some(String::from("txt")),
+                    encoding: Some(String::from("utf-8")),
+                    total_bytes: 32,
+                    scanned_bytes: 32,
+                    occurrence_count: 2,
+                    distinct_value_count: 1,
+                    max_severity: Some(Severity::Critical),
+                    detector_ids: vec![DetectorId(1), DetectorId(2)],
+                    object_flags: ads_types::ObjectFlags::EMPTY,
+                    source_fingerprint: None,
+                    error_kind: None,
+                    error_message: None,
+                    skip_reason: None,
+                    estimated: false,
+                }],
+                plugin_faults: Vec::new(),
+                batch_bytes: Some(64),
+            })
+            .expect("emit batch");
+        writer.flush().expect("flush");
+        let _ = store.finalize().expect("finalize");
+
+        let meta = store.meta();
+        let pred = |_hmac: &Hmac256, _det: Option<&str>| false;
+        let opts = PostScanExportOptions {
+            suppressed_value_predicate: Some(&pred),
+            ..PostScanExportOptions::default()
+        };
+        let table = ManifestMetaTable::build(&meta, &opts);
+        let visible = compute_visible_export_counts(&store, &meta, &table, &opts)
+            .expect("compute_visible_export_counts")
+            .expect("Some(VisibleExportCounts)");
+
+        assert_eq!(visible.total_findings, 2);
+        assert_eq!(visible.affected_objects, 1);
+        let obj1 = visible.per_object.get(&1).expect("object 1 stats");
+        assert_eq!(obj1.finding_count, 2);
+        assert_eq!(
+            obj1.distinct_count, 1,
+            "per-object distinct_count must deduplicate identical value_hmac across detectors"
+        );
+        assert_eq!(
+            obj1.distinct_count,
+            store.object_summary(1).unwrap().distinct_value_count
+        );
+        assert_eq!(obj1.max_severity, Some(Severity::Critical));
     }
 }

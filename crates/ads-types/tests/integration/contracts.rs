@@ -42,11 +42,26 @@ fn domain_types_and_flags_contracts() {
         ObjectFlags::from_bits(ObjectFlags::FAST_SCANNED.bits()),
         Some(ObjectFlags::FAST_SCANNED)
     );
-    let combined = ObjectFlags::LOCATORS_TRUNCATED | ObjectFlags::FAST_SCANNED;
+    assert_eq!(ObjectFlags::HAS_UNVERIFIED_FINDINGS.bits(), 1 << 2);
+    assert_eq!(
+        ObjectFlags::from_bits(ObjectFlags::HAS_UNVERIFIED_FINDINGS.bits()),
+        Some(ObjectFlags::HAS_UNVERIFIED_FINDINGS)
+    );
+    assert_eq!(ObjectFlags::DIGITALLY_SIGNED.bits(), 1 << 3);
+    assert_eq!(
+        ObjectFlags::from_bits(ObjectFlags::DIGITALLY_SIGNED.bits()),
+        Some(ObjectFlags::DIGITALLY_SIGNED)
+    );
+    let combined = ObjectFlags::LOCATORS_TRUNCATED
+        | ObjectFlags::FAST_SCANNED
+        | ObjectFlags::HAS_UNVERIFIED_FINDINGS
+        | ObjectFlags::DIGITALLY_SIGNED;
     assert_eq!(ObjectFlags::from_bits(combined.bits()), Some(combined));
     assert!(combined.contains(ObjectFlags::LOCATORS_TRUNCATED));
     assert!(combined.contains(ObjectFlags::FAST_SCANNED));
-    assert_eq!(ObjectFlags::from_bits(1 << 2), None);
+    assert!(combined.contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS));
+    assert!(combined.contains(ObjectFlags::DIGITALLY_SIGNED));
+    assert_eq!(ObjectFlags::from_bits(1 << 4), None);
 
     let h1 = Hmac256([0xAB; 32]);
     let h2 = Hmac256([0xAB; 32]);

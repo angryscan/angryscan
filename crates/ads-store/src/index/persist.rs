@@ -20,6 +20,16 @@ use crate::distinct::{persist_temp_file, sync_dir};
 /// Current schema version for `index/manifest.json`.
 pub const INDEX_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// Current schema version for `index/remediations.json`.
+pub const REMEDIATIONS_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedRemediations {
+    schema_version: u32,
+    #[serde(default)]
+    counts: BTreeMap<u64, u64>,
+}
+
 /// Byte width of one `(object_id: u64 LE, wal_checkpoint_offset: u64 LE)` record in `index/object_dir.bin`.
 pub(crate) const OBJECT_DIR_ENTRY_BYTES: u64 = 16;
 const OBJECT_DIR_ENTRY_LEN: usize = 16;
@@ -82,7 +92,8 @@ pub struct IndexManifest {
     pub persisted_summary: Option<PersistedStoreSummary>,
 }
 
-/// Atomically persists `snapshot`, `object_dir.bin`, and `manifest.json` into `index_dir/`.
+/// Atomically persists `snapshot`, `object_dir.bin`, `remediations.json`, and `manifest.json` into `index_dir/`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn save_index_to_dir(
     index_dir: &Path,
     snapshot: &IndexSnapshot,
@@ -90,6 +101,7 @@ pub(crate) fn save_index_to_dir(
     last_frame_offset: u64,
     last_frame_crc32c: u32,
     object_wal_offsets: &BTreeMap<u64, u64>,
+    remediation_counts: &BTreeMap<u64, u64>,
     persisted_summary: PersistedStoreSummary,
 ) -> Result<(), SinkError> {
     fs::create_dir_all(index_dir)?;
@@ -124,6 +136,7 @@ pub(crate) fn save_index_to_dir(
         .serialize_to_file_no_dir_sync(&dir_path)?;
 
     let object_dir_crc32c = write_object_dir_atomic(index_dir, object_wal_offsets)?;
+    write_remediations_atomic_no_dir_sync(index_dir, remediation_counts)?;
 
     let manifest = IndexManifest {
         schema_version: INDEX_MANIFEST_SCHEMA_VERSION,
@@ -174,6 +187,41 @@ fn write_manifest_atomic(index_dir: &Path, manifest: &IndexManifest) -> Result<(
     persist_temp_file(tmp, &index_dir.join("manifest.json"))?;
     sync_dir(index_dir);
     Ok(())
+}
+
+fn write_remediations_atomic_no_dir_sync(
+    index_dir: &Path,
+    counts: &BTreeMap<u64, u64>,
+) -> Result<(), SinkError> {
+    let payload = PersistedRemediations {
+        schema_version: REMEDIATIONS_SCHEMA_VERSION,
+        counts: counts.clone(),
+    };
+    let json = serde_json::to_vec(&payload).map_err(|err| SinkError::Io(err.to_string()))?;
+    let mut tmp = NamedTempFile::new_in(index_dir)?;
+    tmp.write_all(&json)?;
+    persist_temp_file(tmp, &index_dir.join("remediations.json"))?;
+    Ok(())
+}
+
+/// Atomically persists `index/remediations.json` and fsyncs `index_dir`.
+pub(crate) fn write_remediations_atomic(
+    index_dir: &Path,
+    counts: &BTreeMap<u64, u64>,
+) -> Result<(), SinkError> {
+    write_remediations_atomic_no_dir_sync(index_dir, counts)?;
+    sync_dir(index_dir);
+    Ok(())
+}
+
+/// Reads and parses `index/remediations.json`, returning `None` if absent or invalid.
+pub(crate) fn read_remediations_from_dir(index_dir: &Path) -> Option<BTreeMap<u64, u64>> {
+    let bytes = fs::read(index_dir.join("remediations.json")).ok()?;
+    let persisted: PersistedRemediations = serde_json::from_slice(&bytes).ok()?;
+    if persisted.schema_version != REMEDIATIONS_SCHEMA_VERSION {
+        return None;
+    }
+    Some(persisted.counts)
 }
 
 /// Updates `index/manifest.json` after `append_remediation_event` strictly when it exists, is valid,

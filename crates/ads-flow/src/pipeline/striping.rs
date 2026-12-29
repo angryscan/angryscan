@@ -20,7 +20,8 @@ use ads_sink::{
     TelemetryTracker, WorkerResultWriter,
 };
 use ads_types::{
-    LocatorSegment, PluginFaultSummary, ReadPlan, StreamOverlapWindow, align_stream_stripe_window,
+    FindingFlags, LocatorSegment, PluginFaultSummary, ReadPlan, StreamOverlapWindow,
+    align_stream_stripe_window,
 };
 
 use crate::source::{DiscoveredObject, classify_io_error_kind};
@@ -336,10 +337,11 @@ struct BoundaryMergeState {
     pending_stripe_ends: BTreeMap<u64, u64>,
     completed_watermark_idx: u64,
     watermark_byte: u64,
-    flushed_stripe_ends: BTreeMap<u64, (u64, u64)>,
+    flushed_stripe_ends: BTreeMap<u64, (u64, u64, bool)>,
     flushed_watermark_idx: u64,
     flushed_watermark_byte: u64,
     flushed_findings_count: u64,
+    flushed_has_unverified_findings: bool,
     accum: ObjectScanAccum,
     first_error: Option<(ErrorKind, String)>,
 }
@@ -352,9 +354,11 @@ impl BoundaryMergeState {
     ) -> Self {
         let start_watermark = resume_checkpoint.map_or(bom_len, |cp| cp.watermark_byte);
         let prior_findings = resume_checkpoint.map_or(0, |cp| cp.findings_count);
+        let prior_unverified = resume_checkpoint.is_some_and(|cp| cp.has_unverified_findings);
         let accum = ObjectScanAccum {
             scanned_bytes: start_watermark,
             occurrence_count: prior_findings,
+            has_unverified_findings: prior_unverified,
             ..Default::default()
         };
         Self {
@@ -367,6 +371,7 @@ impl BoundaryMergeState {
             flushed_watermark_idx: start_stripe,
             flushed_watermark_byte: start_watermark,
             flushed_findings_count: prior_findings,
+            flushed_has_unverified_findings: prior_unverified,
             accum,
             first_error: None,
         }
@@ -399,19 +404,25 @@ impl BoundaryMergeState {
         stripe_idx: u64,
         core_end_abs: u64,
         emitted_findings: u64,
-    ) -> (u64, u64) {
+        has_unverified: bool,
+    ) -> (u64, u64, bool) {
         if stripe_idx >= self.flushed_watermark_idx {
             self.flushed_stripe_ends
-                .insert(stripe_idx, (core_end_abs, emitted_findings));
-            while let Some((end_byte, count)) =
+                .insert(stripe_idx, (core_end_abs, emitted_findings, has_unverified));
+            while let Some((end_byte, count, stripe_unverified)) =
                 self.flushed_stripe_ends.remove(&self.flushed_watermark_idx)
             {
                 self.flushed_watermark_idx = self.flushed_watermark_idx.saturating_add(1);
                 self.flushed_watermark_byte = self.flushed_watermark_byte.max(end_byte);
                 self.flushed_findings_count = self.flushed_findings_count.saturating_add(count);
+                self.flushed_has_unverified_findings |= stripe_unverified;
             }
         }
-        (self.flushed_watermark_byte, self.flushed_findings_count)
+        (
+            self.flushed_watermark_byte,
+            self.flushed_findings_count,
+            self.flushed_has_unverified_findings,
+        )
     }
 
     fn take_raw_for_findings(
@@ -482,7 +493,7 @@ impl StripedObjectState {
             .boundary_merge
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let _ = merge.record_flushed_stripe(0, flushed_watermark_byte, 0);
+        let _ = merge.record_flushed_stripe(0, flushed_watermark_byte, 0, false);
         for (cand, raw) in candidates {
             merge.raw_slices.insert((cand.start, cand.end), raw);
             merge.boundary_candidates.push(cand);
@@ -512,11 +523,21 @@ impl StripedObjectState {
             .min(total_stripes.saturating_sub(1));
         let stripes_remaining = total_stripes.saturating_sub(start_stripe);
         let start_watermark = resume_checkpoint.map_or(bom_len, |cp| cp.watermark_byte);
-        let active_handle =
-            telemetry.start_active_object_handle(object_id, &object.uri, object.total_bytes, 0);
-        if start_watermark > 0 {
-            active_handle.add_scanned_bytes(start_watermark);
-        }
+        let prior_epoch_bytes = resume_checkpoint.map_or(0, |cp| {
+            if object.total_bytes > 0 {
+                cp.watermark_byte.min(object.total_bytes)
+            } else {
+                cp.watermark_byte
+            }
+        });
+        let active_handle = telemetry.start_resumed_active_object_handle(
+            object_id,
+            &object.uri,
+            object.total_bytes,
+            0,
+            start_watermark,
+            prior_epoch_bytes,
+        );
         if let Some(cp) = resume_checkpoint
             && cp.findings_count > 0
         {
@@ -1739,6 +1760,7 @@ fn maybe_record_periodic_checkpoint(
     state: &Arc<StripedObjectState>,
     flushed_watermark: u64,
     flushed_findings: u64,
+    flushed_has_unverified: bool,
     shared: &PipelineShared<'_>,
 ) -> Result<(), PipelineError> {
     let Some(interval) = shared
@@ -1768,6 +1790,7 @@ fn maybe_record_periodic_checkpoint(
             total_bytes: state.total_len,
             findings_count: flushed_findings,
             epoch: shared.active_epoch,
+            has_unverified_findings: flushed_has_unverified,
         })?;
     *prev_ckpt = flushed_watermark;
     Ok(())
@@ -1815,6 +1838,9 @@ pub(crate) fn process_stripe(
         state.active_handle.add_preliminary_hits(hits);
     }
 
+    let stripe_has_unverified = records
+        .iter()
+        .any(|r| r.flags.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR));
     let max_batch = max_batch_target(&shared.governor);
     let sent_count = match emit_and_flush_stripe_batches(records, plugin_faults, writer, max_batch)
     {
@@ -1827,19 +1853,25 @@ pub(crate) fn process_stripe(
         }
     };
 
-    let (flushed_watermark, flushed_findings) = {
+    let (flushed_watermark, flushed_findings, flushed_has_unverified) = {
         let mut merge = state
             .boundary_merge
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        merge.record_flushed_stripe(stripe_idx, core_end_abs, sent_count)
+        merge.record_flushed_stripe(stripe_idx, core_end_abs, sent_count, stripe_has_unverified)
     };
 
     if !state.is_stalled() {
         state.touch_watchdog();
     }
 
-    maybe_record_periodic_checkpoint(state, flushed_watermark, flushed_findings, shared)?;
+    maybe_record_periodic_checkpoint(
+        state,
+        flushed_watermark,
+        flushed_findings,
+        flushed_has_unverified,
+        shared,
+    )?;
 
     if shared.is_pausing() && !shared.is_cancelling() {
         return abort_stripe_and_maybe_finalize_paused(state, shared, scratch, writer, sent_count);
@@ -1862,6 +1894,7 @@ enum PauseFinalizePlan {
         pairs: Vec<(StreamFinding, String)>,
         watermark_byte: u64,
         prior_flushed_findings: u64,
+        prior_flushed_unverified: bool,
         has_completed_stripes: bool,
     },
 }
@@ -1900,26 +1933,21 @@ fn finalize_paused_striped_object(
                 pairs,
                 watermark_byte: wm,
                 prior_flushed_findings: merge.flushed_findings_count,
+                prior_flushed_unverified: merge.flushed_has_unverified_findings,
                 has_completed_stripes: merge.flushed_watermark_idx > state.start_stripe,
             }
         }
     };
 
-    let (pairs, watermark_byte, prior_flushed_findings, has_completed_stripes) = match plan {
-        PauseFinalizePlan::DelegateToTerminal => {
-            return finalize_striped_object(state, shared, scratch, writer, already_emitted);
-        }
-        PauseFinalizePlan::Checkpoint {
-            pairs,
-            watermark_byte,
-            prior_flushed_findings,
-            has_completed_stripes,
-        } => (
-            pairs,
-            watermark_byte,
-            prior_flushed_findings,
-            has_completed_stripes,
-        ),
+    let PauseFinalizePlan::Checkpoint {
+        pairs,
+        watermark_byte,
+        prior_flushed_findings,
+        prior_flushed_unverified,
+        has_completed_stripes,
+    } = plan
+    else {
+        return finalize_striped_object(state, shared, scratch, writer, already_emitted);
     };
 
     let final_records = if pairs.is_empty() {
@@ -1937,6 +1965,10 @@ fn finalize_paused_striped_object(
     };
     let findings_count = prior_flushed_findings
         .saturating_add(u64::try_from(final_records.len()).unwrap_or(u64::MAX));
+    let has_unverified_findings = prior_flushed_unverified
+        || final_records
+            .iter()
+            .any(|r| r.flags.contains(FindingFlags::UNVERIFIED_PLUGIN_ERROR));
 
     if final_records.is_empty() {
         writer.flush()?;
@@ -1964,6 +1996,7 @@ fn finalize_paused_striped_object(
                 total_bytes: state.total_len,
                 findings_count,
                 epoch: shared.active_epoch,
+                has_unverified_findings,
             })?;
     }
 

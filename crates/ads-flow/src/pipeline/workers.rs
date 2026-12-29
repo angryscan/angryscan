@@ -1020,6 +1020,7 @@ mod tests {
             total_bytes: 12,
             findings_count: 0,
             epoch: 0,
+            has_unverified_findings: false,
         };
         assert!(validate_giant_resume_checkpoint(cp.clone(), 12, 0, 3, 4).is_none());
         assert!(validate_giant_resume_checkpoint(cp, 12, 0, 4, 3).is_some());

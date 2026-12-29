@@ -236,6 +236,19 @@ impl ExtractorRegistry {
         })
     }
 
+    /// Returns a cloned [`ExtractorRegistry`] excluding all OCR-capable extractors
+    /// (`capabilities.supports_ocr == true`).
+    #[must_use]
+    pub fn without_ocr_extractors(&self) -> Self {
+        let extractors = self
+            .extractors
+            .iter()
+            .filter(|(_, entry)| !entry.capabilities.supports_ocr)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Self { extractors }
+    }
+
     /// Returns all matching extractors ordered by:
     /// `ProbeMatch` descending (`ContainerSpecialized > Magic > ExtensionOnly`),
     /// then `(tier, priority, id)` ascending.
@@ -562,5 +575,58 @@ impl fmt::Debug for ExtractorRegistry {
         f.debug_struct("ExtractorRegistry")
             .field("extractors", &ids)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::{ExtractError, ExtractOutcome, ExtractorCapabilities, FormatExtractor};
+    use crate::emitter::AttemptEmitter;
+
+    struct DummyOcrExtractor;
+
+    impl FormatExtractor for DummyOcrExtractor {
+        fn capabilities(&self) -> ExtractorCapabilities {
+            let mut caps =
+                ExtractorCapabilities::new("test.ocr", "pdf", ExtractorTier::PluginNative);
+            caps.priority = 10;
+            caps.supports_ocr = true;
+            caps
+        }
+
+        fn probe(&self, _info: &ProbeInfo<'_>) -> ProbeMatch {
+            ProbeMatch::ExtensionOnly
+        }
+
+        fn extract(
+            &self,
+            _input: &mut ExtractInput<'_>,
+            _ctx: &ExtractContext<'_>,
+            _emitter: &mut AttemptEmitter<'_>,
+        ) -> Result<ExtractOutcome, ExtractError> {
+            Ok(ExtractOutcome::Completed {
+                estimated: false,
+                encoding: None,
+                detected_format: None,
+            })
+        }
+    }
+
+    #[test]
+    fn without_ocr_extractors_removes_only_ocr_capable_entries() {
+        let mut reg = ExtractorRegistry::with_builtin_extractors();
+        let builtin_count = reg.len();
+        assert!(!reg.has_ocr_extractor());
+
+        reg.register(Arc::new(DummyOcrExtractor));
+        assert_eq!(reg.len(), builtin_count + 1);
+        assert!(reg.has_ocr_extractor());
+
+        let filtered = reg.without_ocr_extractors();
+        assert_eq!(filtered.len(), builtin_count);
+        assert!(!filtered.has_ocr_extractor());
+        // Original registry is untouched.
+        assert!(reg.has_ocr_extractor());
     }
 }

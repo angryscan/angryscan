@@ -6,13 +6,18 @@ use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 
 use ads_plugin::native_abi::{
-    ADS_CONNECTOR_OPEN_RANDOM_ACCESS, ADS_CONNECTOR_OPEN_READ, ADS_CONNECTOR_OPEN_RECORD_STREAM,
-    ADS_ENGINE_MATCH_END_ONLY, ADS_ENGINE_RULE_STATUS_END_ONLY, ADS_ENGINE_RULE_STATUS_REJECTED,
-    ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST, ADS_EXPORT_OBJECT_STATUS_AFFECTED,
-    ADS_EXPORT_OBJECT_STATUS_CLEAN, ADS_EXPORT_OBJECT_STATUS_ERRORED,
-    ADS_EXPORT_OBJECT_STATUS_SKIPPED, ADS_PROBE_MATCH_CONTAINER_SPECIALIZED,
-    ADS_PROBE_MATCH_EXTENSION_ONLY, ADS_PROBE_MATCH_MAGIC, ADS_PROBE_MATCH_NONE,
-    ADS_SPAN_SIGNAL_BOOST_ONLY,
+    ADS_CONNECTOR_CAP_LIST_CHILDREN, ADS_CONNECTOR_CAP_MULTI_ROOT, ADS_CONNECTOR_CHILD_KIND_BUCKET,
+    ADS_CONNECTOR_CHILD_KIND_COLLECTION, ADS_CONNECTOR_CHILD_KIND_DATABASE,
+    ADS_CONNECTOR_CHILD_KIND_DIR, ADS_CONNECTOR_CHILD_KIND_FILE, ADS_CONNECTOR_CHILD_KIND_PREFIX,
+    ADS_CONNECTOR_CHILD_KIND_SCHEMA, ADS_CONNECTOR_CHILD_KIND_TABLE,
+    ADS_CONNECTOR_HAS_CHILDREN_FALSE, ADS_CONNECTOR_HAS_CHILDREN_TRUE,
+    ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN, ADS_CONNECTOR_OPEN_RANDOM_ACCESS, ADS_CONNECTOR_OPEN_READ,
+    ADS_CONNECTOR_OPEN_RECORD_STREAM, ADS_ENGINE_MATCH_END_ONLY, ADS_ENGINE_RULE_STATUS_END_ONLY,
+    ADS_ENGINE_RULE_STATUS_REJECTED, ADS_ENGINE_RULE_STATUS_SOM_LEFTMOST,
+    ADS_EXPORT_OBJECT_STATUS_AFFECTED, ADS_EXPORT_OBJECT_STATUS_CLEAN,
+    ADS_EXPORT_OBJECT_STATUS_ERRORED, ADS_EXPORT_OBJECT_STATUS_SKIPPED,
+    ADS_PROBE_MATCH_CONTAINER_SPECIALIZED, ADS_PROBE_MATCH_EXTENSION_ONLY, ADS_PROBE_MATCH_MAGIC,
+    ADS_PROBE_MATCH_NONE, ADS_SPAN_SIGNAL_BOOST_ONLY,
 };
 use ads_types::Severity;
 use ads_validate::Verdict;
@@ -1215,6 +1220,42 @@ pub struct ConnectorCapabilities {
     pub uri_schemes: Vec<String>,
 }
 
+impl ConnectorCapabilities {
+    /// Returns `true` when `ADS_CONNECTOR_CAP_LIST_CHILDREN` is set.
+    #[must_use]
+    pub const fn supports_list_children(&self) -> bool {
+        (self.cap_flags & ADS_CONNECTOR_CAP_LIST_CHILDREN) != 0
+    }
+
+    /// Returns `true` when `ADS_CONNECTOR_CAP_MULTI_ROOT` is set.
+    #[must_use]
+    pub const fn supports_multi_root(&self) -> bool {
+        (self.cap_flags & ADS_CONNECTOR_CAP_MULTI_ROOT) != 0
+    }
+
+    /// Sets or clears `ADS_CONNECTOR_CAP_LIST_CHILDREN`.
+    #[must_use]
+    pub const fn with_list_children(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.cap_flags |= ADS_CONNECTOR_CAP_LIST_CHILDREN;
+        } else {
+            self.cap_flags &= !ADS_CONNECTOR_CAP_LIST_CHILDREN;
+        }
+        self
+    }
+
+    /// Sets or clears `ADS_CONNECTOR_CAP_MULTI_ROOT`.
+    #[must_use]
+    pub const fn with_multi_root(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.cap_flags |= ADS_CONNECTOR_CAP_MULTI_ROOT;
+        } else {
+            self.cap_flags &= !ADS_CONNECTOR_CAP_MULTI_ROOT;
+        }
+        self
+    }
+}
+
 impl Default for ConnectorCapabilities {
     fn default() -> Self {
         Self {
@@ -1225,8 +1266,129 @@ impl Default for ConnectorCapabilities {
     }
 }
 
-/// Discovery parameters passed to [`ConnectorPlugin::discover_v2`].
+/// Hierarchy child entry kind returned by [`ConnectorPlugin::list_children`]
+/// (`ADS_CONNECTOR_CHILD_KIND_*` in `spec/c/ads_plugin.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum ConnectorChildKind {
+    /// Directory (`ADS_CONNECTOR_CHILD_KIND_DIR = 1`).
+    Dir = ADS_CONNECTOR_CHILD_KIND_DIR,
+    /// Object-storage prefix (`ADS_CONNECTOR_CHILD_KIND_PREFIX = 2`).
+    Prefix = ADS_CONNECTOR_CHILD_KIND_PREFIX,
+    /// Object-storage bucket (`ADS_CONNECTOR_CHILD_KIND_BUCKET = 3`).
+    Bucket = ADS_CONNECTOR_CHILD_KIND_BUCKET,
+    /// Database schema (`ADS_CONNECTOR_CHILD_KIND_SCHEMA = 4`).
+    Schema = ADS_CONNECTOR_CHILD_KIND_SCHEMA,
+    /// Database table (`ADS_CONNECTOR_CHILD_KIND_TABLE = 5`).
+    Table = ADS_CONNECTOR_CHILD_KIND_TABLE,
+    /// Document/NoSQL collection (`ADS_CONNECTOR_CHILD_KIND_COLLECTION = 6`).
+    Collection = ADS_CONNECTOR_CHILD_KIND_COLLECTION,
+    /// Leaf file or object (`ADS_CONNECTOR_CHILD_KIND_FILE = 7`).
+    File = ADS_CONNECTOR_CHILD_KIND_FILE,
+    /// Database or catalog (`ADS_CONNECTOR_CHILD_KIND_DATABASE = 8`).
+    Database = ADS_CONNECTOR_CHILD_KIND_DATABASE,
+}
+
+impl ConnectorChildKind {
+    /// Converts a raw `ADS_CONNECTOR_CHILD_KIND_*` `u32` into [`ConnectorChildKind`].
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            ADS_CONNECTOR_CHILD_KIND_DIR => Some(Self::Dir),
+            ADS_CONNECTOR_CHILD_KIND_PREFIX => Some(Self::Prefix),
+            ADS_CONNECTOR_CHILD_KIND_BUCKET => Some(Self::Bucket),
+            ADS_CONNECTOR_CHILD_KIND_SCHEMA => Some(Self::Schema),
+            ADS_CONNECTOR_CHILD_KIND_TABLE => Some(Self::Table),
+            ADS_CONNECTOR_CHILD_KIND_COLLECTION => Some(Self::Collection),
+            ADS_CONNECTOR_CHILD_KIND_FILE => Some(Self::File),
+            ADS_CONNECTOR_CHILD_KIND_DATABASE => Some(Self::Database),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric `ADS_CONNECTOR_CHILD_KIND_*` value.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Hint indicating whether a [`ConnectorChildEntry`] may have nested children
+/// (`ADS_CONNECTOR_HAS_CHILDREN_*` in `spec/c/ads_plugin.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum ConnectorHasChildrenHint {
+    /// Unknown whether the node has children (`ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN = 0`).
+    #[default]
+    Unknown = ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN,
+    /// Node is known to have no children (`ADS_CONNECTOR_HAS_CHILDREN_FALSE = 1`).
+    False = ADS_CONNECTOR_HAS_CHILDREN_FALSE,
+    /// Node is known to have children (`ADS_CONNECTOR_HAS_CHILDREN_TRUE = 2`).
+    True = ADS_CONNECTOR_HAS_CHILDREN_TRUE,
+}
+
+impl ConnectorHasChildrenHint {
+    /// Converts a raw `ADS_CONNECTOR_HAS_CHILDREN_*` `u8` into [`ConnectorHasChildrenHint`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            ADS_CONNECTOR_HAS_CHILDREN_UNKNOWN => Some(Self::Unknown),
+            ADS_CONNECTOR_HAS_CHILDREN_FALSE => Some(Self::False),
+            ADS_CONNECTOR_HAS_CHILDREN_TRUE => Some(Self::True),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric `ADS_CONNECTOR_HAS_CHILDREN_*` value.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Hierarchy listing request passed to [`ConnectorPlugin::list_children`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorListRequest<'a> {
+    /// Optional parent node opaque key (`None` lists top-level roots).
+    pub parent_key: Option<&'a str>,
+    /// Optional prefix filter for child names/keys.
+    pub prefix_filter: Option<&'a str>,
+    /// Optional pagination cursor returned by a previous page (max 4 KiB).
+    pub cursor: Option<&'a str>,
+    /// Maximum entries requested for this page (`1..=1000`; `0` on the wire is normalized to `200`).
+    pub page_size: u32,
+}
+
+/// Single child node entry returned by [`ConnectorPlugin::list_children`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorChildEntry {
+    /// Structural kind of this child node.
+    pub kind: ConnectorChildKind,
+    /// Hint indicating whether this node has children.
+    pub has_children_hint: ConnectorHasChildrenHint,
+    /// Optional approximate child/item count.
+    pub item_count_hint: Option<u64>,
+    /// Optional byte size for file/object entries.
+    pub size_bytes: Option<u64>,
+    /// Opaque key passed back to `list_children` or `discover_v2` (`selected_roots`).
+    pub opaque_key: String,
+    /// Human-readable display name for UI/CLI presentation.
+    pub display_name: String,
+}
+
+/// Single page of hierarchy entries returned by [`ConnectorPlugin::list_children`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectorListPage {
+    /// Entries in this page.
+    pub entries: Vec<ConnectorChildEntry>,
+    /// Optional pagination cursor for fetching the next page.
+    pub next_cursor: Option<String>,
+    /// `true` when additional entries exist beyond this page.
+    pub truncated: bool,
+}
+
+/// Discovery parameters passed to [`ConnectorPlugin::discover_v2`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectorDiscoverContext<'a> {
     /// Read plan kind (`ADS_READ_PLAN_FULL` or `ADS_READ_PLAN_FAST_SCAN`).
     pub read_plan_kind: u32,
@@ -1236,6 +1398,8 @@ pub struct ConnectorDiscoverContext<'a> {
     pub include_globs_json: Option<&'a str>,
     /// Optional JSON array of exclude glob patterns.
     pub exclude_globs_json: Option<&'a str>,
+    /// v1.5: Optional selected root opaque keys restricting discovery scope (empty = full source).
+    pub selected_roots: Vec<String>,
 }
 
 /// Object open options passed to [`ConnectorPlugin::open_object_v2`].
@@ -1489,6 +1653,17 @@ pub trait ConnectorPlugin: NativePlugin {
         _out_opaque_key: &mut MutableSlice<'_>,
     ) -> SdkResult<()> {
         Err(SdkError::unsupported("resolve_uri_to_key is not supported"))
+    }
+
+    /// v1.5: Lists direct children of a container node (or top-level roots when `req.parent_key`
+    /// is `None`).
+    fn list_children(
+        &self,
+        _host: &HostContext<'_>,
+        _req: &ConnectorListRequest<'_>,
+        _cancel: &ConnectorCallCancel<'_>,
+    ) -> SdkResult<ConnectorListPage> {
+        Err(SdkError::unsupported("list_children is not supported"))
     }
 }
 

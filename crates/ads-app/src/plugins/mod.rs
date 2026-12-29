@@ -41,7 +41,7 @@ pub use autoload::{
 };
 pub use connectors::{ConnectorFactory, ConnectorRegistry, OpenedConnection};
 pub use registry_store::TufMetadataStore;
-pub use service::{PluginService, PluginUiFormSpec};
+pub use service::{PluginDependentsReport, PluginService, PluginUiFormSpec};
 #[cfg(feature = "online-registry")]
 pub use tuf_transport::{
     DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_READ_TIMEOUT,

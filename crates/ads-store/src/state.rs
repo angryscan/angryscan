@@ -63,6 +63,7 @@ pub(crate) struct RuntimeState {
     pub(crate) row_id_to_object_id: Vec<u64>,
     pub(crate) plugin_faults: BTreeMap<String, PluginFaultSummary>,
     pub(crate) remediation_events: Vec<RemediationEvent>,
+    pub(crate) remediation_counts: BTreeMap<u64, u64>,
     pub(crate) discovery_stats: Option<DiscoveryStats>,
     pub(crate) next_object_id: u64,
     pub(crate) object_checkpoint_count: u64,
@@ -131,13 +132,27 @@ impl RuntimeState {
                 new_fingerprint,
                 replaced_count,
                 timestamp_ns,
+                mode,
+                detector_keys,
+                value_hmac_count,
+                excluded_count,
+                backup_created,
+                signatures_stripped,
             } => {
+                let entry = self.remediation_counts.entry(object_id).or_insert(0);
+                *entry = entry.saturating_add(1);
                 self.remediation_events.push(RemediationEvent {
                     object_id,
                     source_uri,
                     new_fingerprint,
                     replaced_count,
                     timestamp_ns,
+                    mode,
+                    detector_keys,
+                    value_hmac_count,
+                    excluded_count,
+                    backup_created,
+                    signatures_stripped,
                 });
             }
             WalRecord::ObjectDiscarded {
@@ -159,6 +174,7 @@ impl RuntimeState {
                 occurrence_count,
                 detector_ids,
                 max_severity,
+                has_unverified_findings,
                 occ_refs,
             } => {
                 self.next_object_id = self.next_object_id.max(object_id.saturating_add(1));
@@ -175,6 +191,7 @@ impl RuntimeState {
                             occurrence_count,
                             detector_ids,
                             max_severity,
+                            has_unverified_findings,
                         },
                         occ_refs,
                     },
@@ -673,6 +690,8 @@ pub(crate) struct StoreInner {
     pub(crate) wal_valid_len: u64,
     pub(crate) wal_truncated_bytes: u64,
     pub(crate) persisted_summary: Option<PersistedStoreSummary>,
+    pub(crate) lazy_remediation_counts: BTreeMap<u64, u64>,
+    pub(crate) has_remediations: AtomicBool,
     pub(crate) governor: Arc<MemoryGovernor>,
     pub(crate) telemetry: Arc<TelemetryTracker>,
     pub(crate) encoder_dict: Arc<EncoderDictionary<'static>>,
@@ -841,6 +860,7 @@ impl StoreInner {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn publish_and_persist_index(&self) -> Result<(), SinkError> {
         let wal_mutex = self.ensure_writable()?;
         let _io_guard = self
@@ -867,6 +887,7 @@ impl StoreInner {
             last_frame_offset,
             last_frame_crc32c,
             object_wal_offsets,
+            remediation_counts,
             persisted_summary,
         ) = {
             let mut runtime = self
@@ -922,6 +943,7 @@ impl StoreInner {
                 paused_giant_offsets,
             };
             let object_wal_offsets = runtime.object_wal_offsets.clone();
+            let remediation_counts = runtime.remediation_counts.clone();
             (
                 snap,
                 newly_built,
@@ -929,6 +951,7 @@ impl StoreInner {
                 last_frame_offset,
                 last_frame_crc32c,
                 object_wal_offsets,
+                remediation_counts,
                 persisted_summary,
             )
         };
@@ -943,6 +966,7 @@ impl StoreInner {
             last_frame_offset,
             last_frame_crc32c,
             &object_wal_offsets,
+            &remediation_counts,
             persisted_summary,
         )
     }

@@ -12,8 +12,14 @@ use thiserror::Error;
 pub enum AppErrorCode {
     /// Configuration, workspace layout, pack discovery, or scan index error.
     Config,
+    /// Passphrase key provider is configured but no runtime passphrase was supplied.
+    PassphraseRequired,
+    /// Supplied passphrase did not match the workspace master key metadata.
+    WrongPassphrase,
     /// Scan store or result sink error.
     Sink,
+    /// Target scan is already active in another session or process.
+    ScanAlreadyActive,
     /// Detection plan compilation or execution error.
     Detect,
     /// Streaming pipeline execution error.
@@ -245,11 +251,27 @@ impl AppError {
     #[must_use]
     pub const fn code(&self) -> AppErrorCode {
         match self {
+            Self::Config(ads_config::ConfigError::MissingPassphrase) => {
+                AppErrorCode::PassphraseRequired
+            }
+            Self::Config(ads_config::ConfigError::PlaintextSecretRejected { .. }) => {
+                AppErrorCode::PlaintextSecretRejected
+            }
             Self::Config(_) => AppErrorCode::Config,
+            Self::Sink(ads_sink::SinkError::ScanAlreadyActive { .. })
+            | Self::Pipeline(ads_flow::PipelineError::Sink(
+                ads_sink::SinkError::ScanAlreadyActive { .. },
+            ))
+            | Self::Export(ads_export::ExportError::Sink(
+                ads_sink::SinkError::ScanAlreadyActive { .. },
+            )) => AppErrorCode::ScanAlreadyActive,
             Self::Sink(_) => AppErrorCode::Sink,
             Self::Detect(_) => AppErrorCode::Detect,
             Self::Pipeline(_) => AppErrorCode::Pipeline,
             Self::DataSource(_) => AppErrorCode::DataSource,
+            Self::Key(ads_reveal::KeyProviderError::WrongPassphrase) => {
+                AppErrorCode::WrongPassphrase
+            }
             Self::Key(_) => AppErrorCode::Key,
             Self::Vault(_) => AppErrorCode::Vault,
             Self::Plugin(_) => AppErrorCode::Plugin,
@@ -511,14 +533,28 @@ mod tests {
     fn app_error_code_cases_part1() -> Vec<(AppError, AppErrorCode, &'static str)> {
         vec![
             (
-                AppError::Config(ads_config::ConfigError::MissingPassphrase),
+                AppError::Config(ads_config::ConfigError::InvalidConfig {
+                    reason: String::from("bad config"),
+                }),
                 AppErrorCode::Config,
                 "config",
+            ),
+            (
+                AppError::Config(ads_config::ConfigError::MissingPassphrase),
+                AppErrorCode::PassphraseRequired,
+                "passphrase_required",
             ),
             (
                 AppError::Sink(ads_sink::SinkError::Closed),
                 AppErrorCode::Sink,
                 "sink",
+            ),
+            (
+                AppError::Sink(ads_sink::SinkError::ScanAlreadyActive {
+                    scan_ulid: String::from("01JTESTSCAN000000000000009"),
+                }),
+                AppErrorCode::ScanAlreadyActive,
+                "scan_already_active",
             ),
             (
                 AppError::Detect(ads_detect::DetectError::PlanMismatch {
@@ -539,9 +575,16 @@ mod tests {
                 "data_source",
             ),
             (
-                AppError::Key(ads_reveal::KeyProviderError::WrongPassphrase),
+                AppError::Key(ads_reveal::KeyProviderError::ExplicitKeyUnavailable {
+                    path: PathBuf::from("/tmp/missing.key"),
+                }),
                 AppErrorCode::Key,
                 "key",
+            ),
+            (
+                AppError::Key(ads_reveal::KeyProviderError::WrongPassphrase),
+                AppErrorCode::WrongPassphrase,
+                "wrong_passphrase",
             ),
             (
                 AppError::Vault(SecretVaultError::AuthenticationFailed),
@@ -684,11 +727,11 @@ mod tests {
     }
 
     #[test]
-    fn app_error_code_covers_all_26_variants_and_serializes_snake_case() {
+    fn app_error_code_covers_all_29_variants_and_serializes_snake_case() {
         let mut cases = app_error_code_cases_part1();
         cases.extend(app_error_code_cases_part2());
 
-        assert_eq!(cases.len(), 26);
+        assert_eq!(cases.len(), 29);
         for (err, expected_code, expected_json) in cases {
             assert_eq!(err.code(), expected_code);
             let serialized = serde_json::to_string(&expected_code).expect("serialize code");
@@ -696,6 +739,35 @@ mod tests {
             let parsed: AppErrorCode = serde_json::from_str(&serialized).expect("deserialize code");
             assert_eq!(parsed, expected_code);
         }
+
+        // Nested refinements map cleanly to dedicated machine-readable codes.
+        let cfg_plaintext = AppError::Config(ads_config::ConfigError::PlaintextSecretRejected {
+            field: String::from("auth.password"),
+            reason: String::from("must use SecretRef"),
+        });
+        assert_eq!(cfg_plaintext.code(), AppErrorCode::PlaintextSecretRejected);
+        assert_eq!(
+            cfg_plaintext
+                .to_safe_error()
+                .details
+                .get("field")
+                .map(String::as_str),
+            Some("auth.password")
+        );
+
+        let pipeline_active = AppError::Pipeline(ads_flow::PipelineError::Sink(
+            ads_sink::SinkError::ScanAlreadyActive {
+                scan_ulid: String::from("01JTESTSCAN000000000000010"),
+            },
+        ));
+        assert_eq!(pipeline_active.code(), AppErrorCode::ScanAlreadyActive);
+
+        let export_active = AppError::Export(ads_export::ExportError::Sink(
+            ads_sink::SinkError::ScanAlreadyActive {
+                scan_ulid: String::from("01JTESTSCAN000000000000011"),
+            },
+        ));
+        assert_eq!(export_active.code(), AppErrorCode::ScanAlreadyActive);
     }
 
     #[test]

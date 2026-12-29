@@ -759,6 +759,7 @@ fn cursor_invalid_from_open_and_lazy_next_batch_discards_and_restarts_cleanly() 
                 occurrence_count: 77,
                 detector_ids: Vec::new(),
                 max_severity: None,
+                ..SourceCheckpoint::default()
             },
         );
         rs
@@ -1179,6 +1180,7 @@ fn cursor_invalid_budget_is_shared_across_open_and_next_batch_and_fresh_scan_doe
             occurrence_count: 1,
             detector_ids: Vec::new(),
             max_severity: None,
+            ..SourceCheckpoint::default()
         },
     );
 
@@ -1320,6 +1322,7 @@ fn lazy_cursor_invalid_after_midstream_flush_resets_findings_emitted_report_coun
             occurrence_count: 0,
             detector_ids: Vec::new(),
             max_severity: None,
+            ..SourceCheckpoint::default()
         },
     );
 
@@ -1448,6 +1451,7 @@ fn resume_matches_sanitized_uris_for_completed_and_source_checkpoints() {
             occurrence_count: 2,
             detector_ids: Vec::new(),
             max_severity: None,
+            ..SourceCheckpoint::default()
         },
     );
 
@@ -1583,6 +1587,7 @@ fn resume_and_incremental_match_sanitized_uris_for_giant_baseline_and_discovery_
             total_bytes: giant_bytes.len() as u64,
             findings_count: 0,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         },
     );
     let telem1 = Arc::new(TelemetryTracker::new());
@@ -1708,5 +1713,490 @@ fn resume_and_incremental_match_sanitized_uris_for_giant_baseline_and_discovery_
     assert_eq!(
         rep3.objects_processed, 0,
         "DiscoveryEvent::Error with credentials must be skipped on resume when retry_errors=false"
+    );
+}
+
+#[test]
+#[allow(clippy::items_after_statements, clippy::unnecessary_literal_bound)]
+fn pause_resume_preserves_has_unverified_findings_for_source_and_giant_checkpoints() {
+    use ads_extract::RandomAccessSource;
+    use ads_types::ObjectFlags;
+    use ads_validate::{CustomValidator, Verdict};
+
+    struct AlwaysUnknownValidator;
+    impl CustomValidator for AlwaysUnknownValidator {
+        fn validate_batch(
+            &self,
+            _plugin_id: &str,
+            _detector_key: &str,
+            _candidates: &[&[u8]],
+            out: &mut [Verdict],
+        ) {
+            out.fill(Verdict::Unknown);
+        }
+    }
+
+    // Build a plan with a CustomValidator detector (`UNV-[0-9]{6}`).
+    let sk = SigningKey::from_bytes(&[91u8; 32]);
+    let dicts = InMemoryDictionaryProvider::new();
+    let scoring = ScoringConfig {
+        prior: 0.0,
+        report_threshold: 0.70,
+        pattern_llr: 2.0,
+        field_weights: BTreeMap::new(),
+        context_weights: BTreeMap::new(),
+        left_ctx: 0,
+        right_ctx: 0,
+        full_cell_llr: 0.0,
+        field_token_weights: BTreeMap::new(),
+        peer_detector_weights: BTreeMap::new(),
+        high_recall_threshold: None,
+        external_llr_weight: 1.0,
+    };
+    let boundary = BoundaryRule::symmetric(BoundarySpec::Alnum);
+    let normalizer = Normalizer::Raw;
+    let validators = vec![
+        ValidatorSpec::NotDegenerate,
+        ValidatorSpec::CustomValidator {
+            plugin_id: String::from("val.unv"),
+        },
+    ];
+    let recognizer = RecognizerSpec::Regex;
+    let det = cbor!({
+        "key" => "corp.unv_token",
+        "version" => "1.0.0",
+        "severity" => "high",
+        "category" => "secret",
+        "jurisdiction" => "global",
+        "pattern" => r"UNV-[0-9]{6}",
+        "capabilities_required" => [],
+        "boundary" => ciborium::Value::serialized(&boundary).unwrap(),
+        "normalizer" => ciborium::Value::serialized(&normalizer).unwrap(),
+        "normalizer_version" => 1u64,
+        "validators" => ciborium::Value::serialized(&validators).unwrap(),
+        "recognizer" => ciborium::Value::serialized(&recognizer).unwrap(),
+        "scoring" => ciborium::Value::serialized(&scoring).unwrap(),
+        "mask_default" => ciborium::Value::serialized(&MaskConfig {
+            strategy: MaskStrategy::KeepFirst,
+            keep_first: 4,
+            keep_last: 0,
+            mask_char: '*',
+        }).unwrap()
+    })
+    .unwrap();
+    let payload = cbor!({
+        "pack_id" => "ads.test.unv_resume",
+        "pack_version" => "1.0.0",
+        "min_engine_abi" => 1u64,
+        "detectors" => vec![det],
+        "dictionaries" => ciborium::Value::serialized(&dicts).unwrap(),
+        "locales" => ciborium::Value::serialized(&BTreeMap::<String, String>::new()).unwrap()
+    })
+    .unwrap();
+    let mut cbor_bytes = Vec::new();
+    ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+    let compressed = compress_to_vec(cbor_bytes.as_slice(), CompressionLevel::Fastest);
+    let vk = sk.verifying_key();
+    let key_id = compute_pack_key_id(vk.as_bytes());
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(ADSPACK_MAGIC);
+    header.extend_from_slice(&64u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&key_id);
+    header.extend_from_slice(&(cbor_bytes.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+    let mut sign_input = Vec::with_capacity(header.len() + compressed.len());
+    sign_input.extend_from_slice(&header);
+    sign_input.extend_from_slice(&compressed);
+    let sig = sk.sign(&sign_input);
+    let mut pack_bytes = Vec::with_capacity(sign_input.len() + 64);
+    pack_bytes.extend_from_slice(&header);
+    pack_bytes.extend_from_slice(&sig.to_bytes());
+    pack_bytes.extend_from_slice(&compressed);
+    let mut trust = TrustStore::empty();
+    trust.add_pubkey(vk.as_bytes()).unwrap();
+    let pack = Arc::new(Pack::from_bytes(&pack_bytes, &trust, &PackLoadLimits::default()).unwrap());
+    let plan = Arc::new(DetectionPlan::from_pack(pack, &BTreeSet::new()).unwrap());
+    let validator: Arc<dyn CustomValidator + Send + Sync> = Arc::new(AlwaysUnknownValidator);
+    let registry = Arc::new(ExtractorRegistry::new());
+
+    // ---------------------------------------------------------------------
+    // Part A: SourceCheckpoint pause/resume preserves HAS_UNVERIFIED_FINDINGS
+    // ---------------------------------------------------------------------
+    struct TwoBatchPauseSource {
+        pause_signal: Arc<AtomicBool>,
+        pause_after_first_batch: bool,
+    }
+    struct TwoBatchReader {
+        cursor: Option<String>,
+        step: usize,
+        pause_signal: Arc<AtomicBool>,
+        pause_after_first_batch: bool,
+    }
+    impl RecordBatchReader for TwoBatchReader {
+        fn next_batch(&mut self) -> Result<Option<Vec<OwnedRecordField>>, DataSourceError> {
+            match self.step {
+                0 => {
+                    self.step = 1;
+                    self.cursor = Some(String::from("row:1"));
+                    if self.pause_after_first_batch {
+                        self.pause_signal.store(true, Ordering::Release);
+                    }
+                    Ok(Some(vec![OwnedRecordField {
+                        name: String::from("token"),
+                        value: String::from("UNV-123456"),
+                        locator_segments: Vec::new(),
+                        offset_map: None,
+                    }]))
+                }
+                1 => {
+                    self.step = 2;
+                    self.cursor = Some(String::from("row:2"));
+                    // Clean row after resume: no findings at all.
+                    Ok(Some(vec![OwnedRecordField {
+                        name: String::from("token"),
+                        value: String::from("clean-row-no-secret"),
+                        locator_segments: Vec::new(),
+                        offset_map: None,
+                    }]))
+                }
+                _ => Ok(None),
+            }
+        }
+        fn checkpoint_cursor(&self) -> Option<String> {
+            self.cursor.clone()
+        }
+    }
+    impl DataSource for TwoBatchPauseSource {
+        fn source_id(&self) -> &str {
+            "unv-db"
+        }
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("pg://db/public.unv_table"),
+                source_id: String::from("unv-db"),
+                file_name: Some(String::from("public.unv_table")),
+                extension: None,
+                mime_hint: None,
+                total_bytes: 0,
+                source_fingerprint: None,
+                opaque_key: String::from("public.unv_table"),
+            }));
+            Ok(())
+        }
+        fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            self.open_with_options(object, &OpenObjectOptions::default())
+        }
+        fn open_with_options(
+            &self,
+            _object: &DiscoveredObject,
+            options: &OpenObjectOptions,
+        ) -> Result<OpenedObject, DataSourceError> {
+            let start_step = match options.resume_cursor.as_deref() {
+                None => 0,
+                Some("row:1") => 1,
+                Some(other) => return Err(DataSourceError::CursorInvalid(other.to_owned())),
+            };
+            Ok(OpenedObject::RecordStream(Box::new(TwoBatchReader {
+                cursor: options.resume_cursor.clone(),
+                step: start_step,
+                pause_signal: Arc::clone(&self.pause_signal),
+                pause_after_first_batch: self.pause_after_first_batch,
+            })))
+        }
+    }
+
+    let pause_sig0 = Arc::new(AtomicBool::new(false));
+    let telem0 = Arc::new(TelemetryTracker::new());
+    let sink0 = Arc::new(RecordingSink::new(Arc::clone(&telem0)));
+    let src0 = TwoBatchPauseSource {
+        pause_signal: Arc::clone(&pause_sig0),
+        pause_after_first_batch: true,
+    };
+    let _rep0 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        pause_signal: Some(Arc::clone(&pause_sig0)),
+        custom_validator: Some(Arc::clone(&validator)),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src0,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink0))),
+        telem0,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("epoch 0 pause");
+
+    let recorded_cp = sink0
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|ev| match ev {
+            SinkEvent::SourceCheckpoint(cp) => Some(cp.clone()),
+            _ => None,
+        })
+        .expect("epoch 0 must record SourceCheckpoint");
+    assert!(
+        recorded_cp.has_unverified_findings,
+        "SourceCheckpoint must persist has_unverified_findings = true"
+    );
+
+    let mut resume_state = ResumeState {
+        epoch: 1,
+        next_object_id: recorded_cp.object_id + 1,
+        ..ResumeState::default()
+    };
+    resume_state
+        .source_checkpoints
+        .insert(recorded_cp.source_uri.clone(), recorded_cp);
+
+    let telem1 = Arc::new(TelemetryTracker::new());
+    let sink1 = Arc::new(RecordingSink::new(Arc::clone(&telem1)));
+    let src1 = TwoBatchPauseSource {
+        pause_signal: Arc::new(AtomicBool::new(false)),
+        pause_after_first_batch: false,
+    };
+    let _rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 0,
+        io_threads: 0,
+        epoch: 1,
+        resume_state: Some(resume_state),
+        custom_validator: Some(Arc::clone(&validator)),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &src1,
+        Arc::clone(&plan),
+        Arc::clone(&registry),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&sink1))),
+        telem1,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("epoch 1 resume");
+
+    let summaries1 = sink1.summaries.lock().unwrap();
+    assert_eq!(summaries1.len(), 1);
+    assert!(
+        summaries1[0]
+            .object_flags
+            .contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS),
+        "ObjectFlags::HAS_UNVERIFIED_FINDINGS must be preserved after SourceCheckpoint resume"
+    );
+
+    // ---------------------------------------------------------------------
+    // Part B: GiantFileCheckpoint pause/resume preserves HAS_UNVERIFIED_FINDINGS
+    // ---------------------------------------------------------------------
+    struct PausingGiantRa {
+        data: Vec<u8>,
+        pause_signal: Arc<AtomicBool>,
+        pause_on_first_read: bool,
+        reads: AtomicUsize,
+    }
+    impl RandomAccessSource for PausingGiantRa {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let start = usize::try_from(offset).unwrap_or(self.data.len());
+            if start >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - start);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            if self.pause_on_first_read && self.reads.fetch_add(1, Ordering::AcqRel) >= 1 {
+                self.pause_signal.store(true, Ordering::Release);
+            }
+            Ok(n)
+        }
+    }
+    struct GiantPauseSource {
+        data: Vec<u8>,
+        pause_signal: Arc<AtomicBool>,
+        pause_on_first_read: bool,
+    }
+    impl DataSource for GiantPauseSource {
+        fn source_id(&self) -> &str {
+            "giant-unv"
+        }
+        fn discover(
+            &self,
+            _cancel: &dyn Fn() -> bool,
+            emit: &mut dyn FnMut(DiscoveryEvent) -> bool,
+        ) -> Result<(), DataSourceError> {
+            let _ = emit(DiscoveryEvent::Object(DiscoveredObject {
+                uri: String::from("mem://giant_unv.txt"),
+                source_id: String::from("giant-unv"),
+                file_name: Some(String::from("giant_unv.txt")),
+                extension: Some(String::from("txt")),
+                mime_hint: Some(String::from("text/plain")),
+                total_bytes: self.data.len() as u64,
+                source_fingerprint: None,
+                opaque_key: String::from("giant_unv.txt"),
+            }));
+            Ok(())
+        }
+        fn open(&self, object: &DiscoveredObject) -> Result<OpenedObject, DataSourceError> {
+            self.open_with_options(object, &OpenObjectOptions::default())
+        }
+        fn open_with_options(
+            &self,
+            _object: &DiscoveredObject,
+            _options: &OpenObjectOptions,
+        ) -> Result<OpenedObject, DataSourceError> {
+            Ok(OpenedObject::RandomAccess(Arc::new(PausingGiantRa {
+                data: self.data.clone(),
+                pause_signal: Arc::clone(&self.pause_signal),
+                pause_on_first_read: self.pause_on_first_read,
+                reads: AtomicUsize::new(0),
+            })))
+        }
+    }
+
+    // 3 stripes of 1024 bytes; stripe 0 has UNV-654321, stripes 1..2 are clean spaces.
+    let stripe_size = 1024u64;
+    let mut giant_data = vec![b' '; (stripe_size * 3) as usize];
+    let token = b"UNV-654321";
+    giant_data[64..64 + token.len()].copy_from_slice(token);
+
+    let g_pause0 = Arc::new(AtomicBool::new(false));
+    let g_telem0 = Arc::new(TelemetryTracker::new());
+    let g_sink0 = Arc::new(RecordingSink::new(Arc::clone(&g_telem0)));
+    let giant_cps: Arc<Mutex<Vec<ads_sink::GiantFileCheckpoint>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    struct GiantCaptureSink {
+        inner: RecordingSinkHandle,
+        giant_cps: Arc<Mutex<Vec<ads_sink::GiantFileCheckpoint>>>,
+    }
+    impl ResultSink for GiantCaptureSink {
+        fn open_worker_writer(
+            &self,
+            worker_id: usize,
+        ) -> Result<Box<dyn WorkerResultWriter>, SinkError> {
+            self.inner.open_worker_writer(worker_id)
+        }
+        fn report_plugin_fault(&self, fault: PluginFaultSummary) -> Result<(), SinkError> {
+            self.inner.report_plugin_fault(fault)
+        }
+        fn record_giant_file_checkpoint(
+            &self,
+            checkpoint: &ads_sink::GiantFileCheckpoint,
+        ) -> Result<(), SinkError> {
+            self.giant_cps.lock().unwrap().push(checkpoint.clone());
+            Ok(())
+        }
+        fn record_source_checkpoint(&self, cp: &SourceCheckpoint) -> Result<(), SinkError> {
+            self.inner.record_source_checkpoint(cp)
+        }
+        fn discard_staged_object(&self, object_id: u64) -> Result<(), SinkError> {
+            self.inner.discard_staged_object(object_id)
+        }
+        fn record_state_transition(&self, state: ScanLifecycleState) -> Result<(), SinkError> {
+            self.inner.record_state_transition(state)
+        }
+        fn progress_snapshot(&self) -> ScanProgressSnapshot {
+            self.inner.progress_snapshot()
+        }
+        fn finalize(&self) -> Result<ScanSummary, SinkError> {
+            self.inner.finalize()
+        }
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    let g_src0 = GiantPauseSource {
+        data: giant_data.clone(),
+        pause_signal: Arc::clone(&g_pause0),
+        pause_on_first_read: true,
+    };
+    let _g_rep0 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 2,
+        io_threads: 1,
+        stripe_size_bytes: stripe_size,
+        stripe_split_threshold_bytes: stripe_size,
+        pause_signal: Some(Arc::clone(&g_pause0)),
+        custom_validator: Some(Arc::clone(&validator)),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &g_src0,
+        Arc::clone(&plan),
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        make_governor(),
+        Arc::new(GiantCaptureSink {
+            inner: RecordingSinkHandle(Arc::clone(&g_sink0)),
+            giant_cps: Arc::clone(&giant_cps),
+        }),
+        g_telem0,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("giant epoch 0 pause");
+
+    let g_cp = giant_cps
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("giant epoch 0 must record GiantFileCheckpoint");
+    assert!(
+        g_cp.has_unverified_findings,
+        "GiantFileCheckpoint must persist has_unverified_findings = true"
+    );
+
+    let mut g_resume = ResumeState {
+        epoch: 1,
+        next_object_id: g_cp.object_id + 1,
+        ..ResumeState::default()
+    };
+    g_resume
+        .giant_checkpoints
+        .insert(g_cp.source_uri.clone(), g_cp);
+
+    let g_telem1 = Arc::new(TelemetryTracker::new());
+    let g_sink1 = Arc::new(RecordingSink::new(Arc::clone(&g_telem1)));
+    let g_src1 = GiantPauseSource {
+        data: giant_data,
+        pause_signal: Arc::new(AtomicBool::new(false)),
+        pause_on_first_read: false,
+    };
+    let _g_rep1 = ScanPipeline::new(PipelineConfig {
+        cpu_threads: 2,
+        io_threads: 1,
+        epoch: 1,
+        stripe_size_bytes: stripe_size,
+        stripe_split_threshold_bytes: stripe_size,
+        resume_state: Some(g_resume),
+        custom_validator: Some(validator),
+        ..PipelineConfig::default()
+    })
+    .run(
+        &g_src1,
+        plan,
+        Arc::new(ExtractorRegistry::with_builtin_extractors()),
+        make_governor(),
+        Arc::new(RecordingSinkHandle(Arc::clone(&g_sink1))),
+        g_telem1,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("giant epoch 1 resume");
+
+    let g_summaries1 = g_sink1.summaries.lock().unwrap();
+    assert_eq!(g_summaries1.len(), 1);
+    assert!(
+        g_summaries1[0]
+            .object_flags
+            .contains(ObjectFlags::HAS_UNVERIFIED_FINDINGS),
+        "ObjectFlags::HAS_UNVERIFIED_FINDINGS must be preserved after GiantFileCheckpoint resume"
     );
 }

@@ -18,10 +18,10 @@ use crate::contracts::{
 use crate::emitter::AttemptEmitter;
 use crate::office::{
     ByteCountingReader, CanonicalTextSink, CanonicalTextStreamEmitter, FastScanConfig,
-    MAX_PARAGRAPH_BUFFER_BYTES, MAX_XML_DEPTH, OoxmlKind, emit_zip_embeddings,
-    emit_zip_raster_media, find_zip_entry, has_zip_raster_media, is_supported_zip_entry,
-    natural_entry_cmp, open_office_zip, probe_ooxml_kind, resolve_xml_text_event,
-    select_fast_scan_indices,
+    MAX_PARAGRAPH_BUFFER_BYTES, MAX_XML_DEPTH, OoxmlKind, emit_ooxml_root_flags,
+    emit_zip_embeddings, emit_zip_raster_media, find_zip_entry, has_zip_raster_media,
+    is_supported_zip_entry, natural_entry_cmp, open_office_zip, probe_ooxml_kind,
+    resolve_xml_text_event, select_fast_scan_indices,
 };
 use crate::source::{ExtractInput, ProbeInfo};
 use crate::zip::{ZipArchive, ZipEntryMeta};
@@ -90,6 +90,7 @@ impl FormatExtractor for DocxExtractor {
             .filter(|e| !e.is_dir && e.name.starts_with("word/embeddings/"))
             .collect();
 
+        emit_ooxml_root_flags(archive, quota, ctx, emitter)?;
         emitter.mark_committed()?;
 
         let total_entries = u64::try_from(parts.len() + embeddings.len()).unwrap_or(u64::MAX);
@@ -211,6 +212,7 @@ impl FormatExtractor for PptxExtractor {
             ((0..parts.len()).collect(), false)
         };
 
+        emit_ooxml_root_flags(archive, quota, ctx, emitter)?;
         emitter.mark_committed()?;
 
         let selected_count = u64::try_from(selected_indices.len()).unwrap_or(u64::MAX);

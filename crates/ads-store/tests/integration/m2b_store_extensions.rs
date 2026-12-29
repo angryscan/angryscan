@@ -70,6 +70,8 @@ fn make_config(untrusted_packs_allowed: bool, untrusted_pack_ids: Vec<String>) -
         trigger: ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 
@@ -202,6 +204,12 @@ fn append_remediation_event_concurrent_preserves_meta_and_updates_valid_manifest
                     new_fingerprint: make_fp(tag),
                     replaced_count: tag,
                     timestamp_ns: 2_000_000_000 + tag,
+                    mode: None,
+                    detector_keys: Vec::new(),
+                    value_hmac_count: 0,
+                    excluded_count: 0,
+                    backup_created: false,
+                    signatures_stripped: false,
                 };
                 ScanStore::append_remediation_event(&dir, event).expect("append_remediation_event");
             }
@@ -286,6 +294,12 @@ fn append_remediation_event_truncates_corrupt_tail_with_valid_manifest() {
             new_fingerprint: make_fp(1),
             replaced_count: 1,
             timestamp_ns: 3_000_000_001,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect("append after corrupt tail");
@@ -297,6 +311,7 @@ fn append_remediation_event_truncates_corrupt_tail_with_valid_manifest() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn append_remediation_event_protects_stale_and_corrupt_manifest_and_errors_on_missing_dir() {
     let tmp = TempDir::new().expect("tempdir");
     let store = ScanStore::create(tmp.path(), make_config(false, Vec::new()), make_governor())
@@ -342,6 +357,12 @@ fn append_remediation_event_protects_stale_and_corrupt_manifest_and_errors_on_mi
             new_fingerprint: make_fp(2),
             replaced_count: 2,
             timestamp_ns: 3_000_000_002,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect("append with stale manifest");
@@ -373,6 +394,12 @@ fn append_remediation_event_protects_stale_and_corrupt_manifest_and_errors_on_mi
             new_fingerprint: make_fp(3),
             replaced_count: 3,
             timestamp_ns: 3_000_000_003,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect("append with corrupt manifest");
@@ -394,6 +421,12 @@ fn append_remediation_event_protects_stale_and_corrupt_manifest_and_errors_on_mi
             new_fingerprint: make_fp(99),
             replaced_count: 1,
             timestamp_ns: 1,
+            mode: None,
+            detector_keys: Vec::new(),
+            value_hmac_count: 0,
+            excluded_count: 0,
+            backup_created: false,
+            signatures_stripped: false,
         },
     )
     .expect_err("missing scan dir must fail");
@@ -782,6 +815,7 @@ fn source_checkpoint_persists_in_wal_and_restores_across_resume() {
         occurrence_count: 3,
         detector_ids: vec![DetectorId(0)],
         max_severity: Some(Severity::High),
+        ..SourceCheckpoint::default()
     };
     let cp2 = SourceCheckpoint {
         object_id: 11,
@@ -832,6 +866,7 @@ fn source_checkpoint_persists_in_wal_and_restores_across_resume() {
             occurrence_count: 3,
             detector_ids,
             max_severity: Some(Severity::High),
+            has_unverified_findings: false,
             occ_refs: _,
         } if source_uri == "s3://bucket/a"
             && cursor == "cursor-2"
@@ -1053,6 +1088,7 @@ fn record_and_verify_checkpoints(
                 total_bytes: 10_000_000,
                 findings_count: 4,
                 epoch: 0,
+                ..GiantFileCheckpoint::default()
             })
             .expect("record giant checkpoint");
     }
@@ -1132,6 +1168,12 @@ fn uri_sanitization_strips_credentials_and_preserves_file_uris_everywhere() {
                 new_fingerprint: make_fp(30 + object_id),
                 replaced_count: 1,
                 timestamp_ns: ts,
+                mode: None,
+                detector_keys: Vec::new(),
+                value_hmac_count: 0,
+                excluded_count: 0,
+                backup_created: false,
+                signatures_stripped: false,
             },
         )
         .expect("append remediation event");
@@ -1534,6 +1576,7 @@ fn source_checkpoint_records_occ_refs_and_cleans_up_on_commit_and_discard_includ
         occurrence_count: 1,
         detector_ids: vec![DetectorId(0)],
         max_severity: Some(Severity::High),
+        ..SourceCheckpoint::default()
     };
     let cp20 = SourceCheckpoint {
         object_id: 20,
@@ -1545,6 +1588,7 @@ fn source_checkpoint_records_occ_refs_and_cleans_up_on_commit_and_discard_includ
         occurrence_count: 1,
         detector_ids: vec![DetectorId(0)],
         max_severity: Some(Severity::High),
+        ..SourceCheckpoint::default()
     };
     store.record_source_checkpoint(&cp10).expect("cp10");
     store.record_source_checkpoint(&cp20).expect("cp20");
@@ -1643,6 +1687,7 @@ fn source_checkpoint_crash_recovers_runs_under_discard_gen_and_recounts_distinct
             occurrence_count: 2,
             detector_ids: vec![DetectorId(0)],
             max_severity: Some(Severity::High),
+            ..SourceCheckpoint::default()
         })
         .expect("cp5");
     store
@@ -1656,6 +1701,7 @@ fn source_checkpoint_crash_recovers_runs_under_discard_gen_and_recounts_distinct
             occurrence_count: 1,
             detector_ids: vec![DetectorId(0)],
             max_severity: Some(Severity::High),
+            ..SourceCheckpoint::default()
         })
         .expect("cp6");
 
@@ -1797,6 +1843,7 @@ fn resumed_object_exact_distinct_recount_spills_with_small_threshold_and_cleans_
                 occurrence_count: 180,
                 detector_ids: vec![DetectorId(0)],
                 max_severity: Some(Severity::High),
+                ..SourceCheckpoint::default()
             })
             .expect("record source checkpoint");
         store

@@ -258,6 +258,8 @@ fn run_scan_with_registry(
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     };
 
     let governor = make_governor();
@@ -1276,6 +1278,8 @@ fn pause_and_escalation_discard_clear_pending_tail_without_leaks() {
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     };
     let store2 = Arc::new(
         ScanStore::create_with_telemetry(

@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ads_config::{
-    ConfigError, DEFAULT_PORTABLE_DIR, DEFAULT_SCAN_PROFILE_ID, LoadedPacks, Localizer,
-    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
+    AllowlistConfig, ConfigError, DEFAULT_PORTABLE_DIR, DEFAULT_SCAN_PROFILE_ID, LoadedPacks,
+    Localizer, PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, ScanPackSnapshot,
     ScanProfileConfig, WorkspaceConfig, WorkspaceMode, WorkspacePaths, WorkspaceStore,
 };
 use ads_detect::{
@@ -66,6 +66,16 @@ impl WorkspaceKeyRegistry {
     pub fn contains(&self, key_id: &[u8; 32]) -> bool {
         let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
         guard.contains(key_id)
+    }
+
+    /// Removes and zeroizes all loaded master keys in this registry (affecting [`KeyLookup`]
+    /// callers such as [`crate::RevealContextService`] and [`crate::MaskService`]).
+    ///
+    /// Note that [`Workspace::active_key`] remains live on the [`Workspace`] instance until
+    /// `Workspace` itself is dropped.
+    pub fn clear(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
     }
 }
 
@@ -267,8 +277,11 @@ pub struct LoadedPlanState {
     pub untrusted_pack_ids: Vec<String>,
     /// Non-fatal warnings emitted during pack loading.
     pub warnings: Vec<PackLoadWarning>,
-    /// Active [`ScanProfileConfig`].
+    /// Active [`ScanProfileConfig`] (original profile before rule-group expansion).
     pub profile: ScanProfileConfig,
+    /// Self-contained [`ScanProfileConfig`] snapshot with `enabled_rule_groups` expanded,
+    /// active file-backed `user_dictionaries` inlined into `entries`, and `enabled_rule_groups` cleared.
+    pub materialized_profile: ScanProfileConfig,
     /// Compiled [`PlanOptions`] used to build the active [`DetectionPlan`].
     pub plan_options: PlanOptions,
     /// Effective [`ScanProfile`] (`Balanced` or `HighRecall`).
@@ -307,20 +320,142 @@ pub struct DetectorCatalogEntry {
     pub source_kind: PackSourceKind,
 }
 
-/// Effective status of a [`DetectorCatalogEntry`] under a given [`ScanProfileConfig`].
+/// Localized metadata summary for a loaded `.adspack` container in the active workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstalledPackInfo {
+    /// Canonical pack identifier (`pack.pack_id()`).
+    pub pack_id: String,
+    /// Semantic version string (`pack.pack_version().to_string()`).
+    pub version: String,
+    /// Lowercase 64-character hex Ed25519 signing `key_id`.
+    pub key_id_hex: String,
+    /// Optional localized pack display name from FTL key `"pack-name"`.
+    pub display_name: Option<String>,
+    /// Optional localized pack description from FTL key `"pack-description"`.
+    pub description: Option<String>,
+    /// Optional localized pack publisher from FTL key `"pack-publisher"`.
+    pub publisher: Option<String>,
+    /// Filesystem path from which this `.adspack` was loaded.
+    pub file_path: PathBuf,
+    /// File size in bytes on disk (`0` if unavailable).
+    pub size_bytes: u64,
+    /// Pack origin kind (`builtin` or `external`).
+    pub source_kind: PackSourceKind,
+    /// Whether the pack passed Ed25519 trust verification (`!pack.is_untrusted()`).
+    pub trusted: bool,
+    /// Number of detectors defined in this pack.
+    pub detector_count: usize,
+}
+
+/// Kind of user-defined detection rule (`user_signatures`, `user_regexes`, or `user_dictionaries`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRuleKind {
+    /// Literal user signature (`category = "user_signature"`).
+    Signature,
+    /// Linear regex rule (`category = "user_regex"`).
+    Regex,
+    /// Dictionary rule (`category = "user_dictionary"`).
+    Dictionary,
+}
+
+impl UserRuleKind {
+    /// Returns the canonical category string matched against `ScanProfileConfig::disabled_categories`.
+    #[must_use]
+    pub const fn category_name(self) -> &'static str {
+        match self {
+            Self::Signature => "user_signature",
+            Self::Regex => "user_regex",
+            Self::Dictionary => "user_dictionary",
+        }
+    }
+}
+
+/// Profile-independent metadata for a user-defined rule passed to [`evaluate_user_rule_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRuleStatusInput {
+    /// Rule kind (`Signature`, `Regex`, or `Dictionary`).
+    pub kind: UserRuleKind,
+    /// Canonical rule key.
+    pub key: String,
+    /// Configured severity of the rule.
+    pub severity: ads_types::Severity,
+    /// Whether the rule's own `enabled` flag is `true`.
+    pub enabled: bool,
+}
+
+impl UserRuleStatusInput {
+    /// Constructs a [`UserRuleStatusInput`] from a [`ads_config::UserSignatureConfig`].
+    #[must_use]
+    pub fn from_signature(sig: &ads_config::UserSignatureConfig) -> Self {
+        Self {
+            kind: UserRuleKind::Signature,
+            key: sig.key.clone(),
+            severity: sig.severity,
+            enabled: sig.enabled,
+        }
+    }
+
+    /// Constructs a [`UserRuleStatusInput`] from a [`ads_config::UserRegexConfig`].
+    #[must_use]
+    pub fn from_regex(rule: &ads_config::UserRegexConfig) -> Self {
+        Self {
+            kind: UserRuleKind::Regex,
+            key: rule.key.clone(),
+            severity: rule.severity,
+            enabled: rule.enabled,
+        }
+    }
+
+    /// Constructs a [`UserRuleStatusInput`] from a [`ads_config::UserDictionaryConfig`].
+    #[must_use]
+    pub fn from_dictionary(dict: &ads_config::UserDictionaryConfig) -> Self {
+        Self {
+            kind: UserRuleKind::Dictionary,
+            key: dict.key.clone(),
+            severity: dict.severity,
+            enabled: dict.enabled,
+        }
+    }
+}
+
+/// Effective status of a [`DetectorCatalogEntry`] or [`UserRuleStatusInput`] under a [`ScanProfileConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DetectorProfileStatus {
-    /// Detector is enabled under the profile.
+    /// Detector or user rule is enabled under the profile.
     Enabled,
+    /// User rule has `enabled = false`.
+    DisabledByRuleFlag,
     /// Detector is excluded by `enabled_detectors` or `disabled_detectors`.
     DisabledByDetector,
-    /// Detector is excluded by `enabled_categories` or `disabled_categories`.
+    /// Detector or user rule is excluded by `enabled_categories` or `disabled_categories`.
     DisabledByCategory,
     /// Detector is excluded by `enabled_jurisdictions`.
     DisabledByJurisdiction,
-    /// Detector severity is strictly below `min_severity`.
+    /// Detector or user rule severity is strictly below `min_severity`.
     DisabledByMinSeverity,
+}
+
+/// Evaluates whether a user-defined rule (`user_signatures`, `user_regexes`, or `user_dictionaries`)
+/// is active under `profile`, mirroring [`crate::plan_options_for_sources_in_dir`] and
+/// [`DetectionPlan`] compilation semantics.
+#[must_use]
+pub fn evaluate_user_rule_status(
+    rule: &UserRuleStatusInput,
+    profile: &ScanProfileConfig,
+) -> DetectorProfileStatus {
+    if !rule.enabled {
+        return DetectorProfileStatus::DisabledByRuleFlag;
+    }
+    let category = rule.kind.category_name();
+    if profile.disabled_categories.iter().any(|c| c == category) {
+        return DetectorProfileStatus::DisabledByCategory;
+    }
+    if profile.min_severity.is_some_and(|min| rule.severity < min) {
+        return DetectorProfileStatus::DisabledByMinSeverity;
+    }
+    DetectorProfileStatus::Enabled
 }
 
 /// Evaluates whether a [`DetectorCatalogEntry`] is enabled or why it is disabled under `profile`.
@@ -632,13 +767,22 @@ impl Workspace {
     }
 
     pub(crate) fn build_format_resolver(&self) -> FormatLocatorResolver {
-        FormatLocatorResolver::new().with_delegates(self.locator_delegates.iter().cloned())
+        FormatLocatorResolver::new()
+            .with_stage_dir(self.paths().data_dir().join("tmp"))
+            .with_delegates(self.locator_delegates.iter().cloned())
+            .with_governor(Arc::clone(&self.governor))
     }
 
     /// Returns the underlying [`WorkspaceStore`].
     #[must_use]
     pub const fn store(&self) -> &WorkspaceStore {
         &self.store
+    }
+
+    /// Loads the workspace-level zero-PII [`AllowlistConfig`] (`allowlist.toml`), returning an
+    /// empty allowlist when the file does not exist.
+    pub fn allowlist(&self) -> Result<AllowlistConfig, AppError> {
+        Ok(self.store.load_allowlist()?)
     }
 
     /// Returns the resolved [`WorkspacePaths`].
@@ -729,6 +873,47 @@ impl Workspace {
     #[must_use]
     pub fn packs(&self) -> Arc<Vec<Arc<Pack>>> {
         Arc::clone(&self.state_swap.load().packs)
+    }
+
+    /// Returns localized metadata for all currently loaded `.adspack` containers in deterministic
+    /// order `(pack_id, version, file_path)`.
+    #[must_use]
+    pub fn list_packs(&self, locale: Option<&str>) -> Vec<InstalledPackInfo> {
+        let state = self.state_swap.load();
+        let effective_locale = locale.unwrap_or_else(|| self.localizer.locale());
+        let mut out: Vec<InstalledPackInfo> = state
+            .packs
+            .iter()
+            .enumerate()
+            .map(|(idx, pack)| {
+                let file_path = state.source_paths.get(idx).cloned().unwrap_or_default();
+                let size_bytes = if file_path.as_os_str().is_empty() {
+                    0
+                } else {
+                    std::fs::metadata(&file_path).map_or(0, |m| m.len())
+                };
+                InstalledPackInfo {
+                    pack_id: pack.pack_id().to_owned(),
+                    version: pack.pack_version().to_string(),
+                    key_id_hex: hex::encode(pack.key_id()),
+                    display_name: pack.localize(effective_locale, "pack-name"),
+                    description: pack.localize(effective_locale, "pack-description"),
+                    publisher: pack.localize(effective_locale, "pack-publisher"),
+                    file_path,
+                    size_bytes,
+                    source_kind: PackSourceKind::External,
+                    trusted: !pack.is_untrusted(),
+                    detector_count: pack.detector_count(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.pack_id
+                .cmp(&b.pack_id)
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+        });
+        out
     }
 
     /// Returns the profile-independent catalog of all capability-compatible detectors from
@@ -883,7 +1068,7 @@ impl Workspace {
         let active_analyzer_meta =
             collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
         let state = build_plan_from_shared_packs(
-            Some(self.store.paths().config_dir()),
+            Some(&self.store),
             Arc::clone(&current.packs),
             Some(Arc::clone(&current.full_catalog)),
             current.source_paths.clone(),
@@ -956,6 +1141,32 @@ impl Workspace {
         crate::ExportService::new(self)
     }
 
+    /// Returns a [`crate::SandboxService`] bound to this workspace.
+    #[must_use]
+    pub const fn sandbox(&self) -> crate::SandboxService<'_> {
+        crate::SandboxService::new(self)
+    }
+
+    /// Tests a single custom rule against UTF-8 `text` in an isolated synchronous sandbox
+    /// without mutating workspace state or persisting any files.
+    pub fn test_custom_rule_on_text(
+        &self,
+        rule: &crate::SandboxCustomRule,
+        text: &str,
+    ) -> Result<crate::SandboxRuleTestResult, AppError> {
+        self.sandbox().test_custom_rule_on_text(rule, text)
+    }
+
+    /// Tests an unsaved or existing [`ScanProfileConfig`] against a single local regular file
+    /// in an isolated synchronous sandbox without creating a `ScanStore`.
+    pub fn test_profile_on_file(
+        &self,
+        profile: &ScanProfileConfig,
+        file_path: &std::path::Path,
+    ) -> Result<crate::SandboxFileTestResult, AppError> {
+        self.sandbox().test_profile_on_file(profile, file_path)
+    }
+
     /// Returns a [`crate::ConnectionService`] bound to this workspace's [`WorkspaceStore`].
     #[must_use]
     pub const fn connections(&self) -> crate::ConnectionService<'_> {
@@ -966,6 +1177,66 @@ impl Workspace {
     #[must_use]
     pub fn secret_vault(&self) -> crate::SecretVaultService<'_> {
         crate::SecretVaultService::new(self.store(), self.active_key.clone(), self.key_source)
+    }
+
+    pub(crate) fn build_per_scan_plan_state(
+        &self,
+        profile_override: Option<ScanProfileConfig>,
+        disabled_packs: &[String],
+        allowed_pack_ids: Option<&BTreeSet<String>>,
+        active_analyzers: &[AnalyzerFingerprintMeta],
+        active_validators: &[ActiveValidatorFingerprintMeta],
+    ) -> Result<Arc<LoadedPlanState>, AppError> {
+        let current = self.state_swap.load_full();
+        let profile = profile_override.unwrap_or_else(|| current.profile.clone());
+        let disabled_set: BTreeSet<&str> = disabled_packs.iter().map(String::as_str).collect();
+        let mut filtered_packs = Vec::with_capacity(current.packs.len());
+        let mut filtered_paths = Vec::with_capacity(current.packs.len());
+        let mut filtered_untrusted_ids = Vec::new();
+
+        for (idx, pack) in current.packs.iter().enumerate() {
+            let source_path = current.source_paths.get(idx).cloned().unwrap_or_default();
+            let effective_id = if pack.pack_id().is_empty() {
+                source_path.file_name().map_or_else(
+                    || source_path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            } else {
+                pack.pack_id().to_owned()
+            };
+            if disabled_set.contains(effective_id.as_str()) {
+                continue;
+            }
+            if let Some(allowed) = allowed_pack_ids
+                && !allowed.contains(&effective_id)
+            {
+                continue;
+            }
+            if pack.is_untrusted() {
+                filtered_untrusted_ids.push(effective_id);
+            }
+            filtered_packs.push(Arc::clone(pack));
+            filtered_paths.push(source_path);
+        }
+        filtered_untrusted_ids.sort();
+        filtered_untrusted_ids.dedup();
+
+        let state = build_plan_from_shared_packs(
+            Some(&self.store),
+            Arc::new(filtered_packs),
+            None,
+            filtered_paths,
+            current.origin,
+            current.untrusted_packs_allowed,
+            filtered_untrusted_ids,
+            current.warnings.clone(),
+            &self.host_capabilities,
+            &self.candidate_backends,
+            active_analyzers,
+            active_validators,
+            profile,
+        )?;
+        Ok(Arc::new(state))
     }
 
     pub(crate) fn scan_dir(&self, scan_ulid: &str) -> Result<PathBuf, AppError> {
@@ -1038,7 +1309,7 @@ fn compile_plan_and_state(
     let shared_packs: Arc<Vec<Arc<Pack>>> = Arc::new(packs.into_iter().map(Arc::new).collect());
 
     build_plan_from_shared_packs(
-        Some(store.paths().config_dir()),
+        Some(store),
         shared_packs,
         None,
         source_paths,
@@ -1054,9 +1325,130 @@ fn compile_plan_and_state(
     )
 }
 
+fn check_unique_rule_key(
+    key: &str,
+    active_pack_keys: &BTreeSet<String>,
+    seen_keys: &mut BTreeSet<String>,
+    origin: &str,
+) -> Result<(), AppError> {
+    if active_pack_keys.contains(key) {
+        return Err(AppError::InvalidInput(format!(
+            "rule key '{key}' ({origin}) collides with active pack detector key"
+        )));
+    }
+    if !seen_keys.insert(key.to_owned()) {
+        return Err(AppError::InvalidInput(format!(
+            "duplicate or colliding rule key '{key}' ({origin})"
+        )));
+    }
+    Ok(())
+}
+
+fn materialize_profile_rules(
+    profile: &ScanProfileConfig,
+    store: Option<&WorkspaceStore>,
+    active_pack_keys: &BTreeSet<String>,
+) -> Result<ScanProfileConfig, AppError> {
+    let mut materialized = profile.clone();
+    let mut seen_keys = BTreeSet::new();
+
+    for sig in &materialized.user_signatures {
+        check_unique_rule_key(
+            &sig.key,
+            active_pack_keys,
+            &mut seen_keys,
+            "profile user_signature",
+        )?;
+    }
+    for rule in &materialized.user_regexes {
+        check_unique_rule_key(
+            &rule.key,
+            active_pack_keys,
+            &mut seen_keys,
+            "profile user_regex",
+        )?;
+    }
+    for dict in &materialized.user_dictionaries {
+        check_unique_rule_key(
+            &dict.key,
+            active_pack_keys,
+            &mut seen_keys,
+            "profile user_dictionary",
+        )?;
+    }
+
+    if !materialized.enabled_rule_groups.is_empty() {
+        let Some(ws_store) = store else {
+            return Err(AppError::InvalidInput(String::from(
+                "cannot resolve profile.enabled_rule_groups without a workspace store",
+            )));
+        };
+        let mut seen_groups = BTreeSet::new();
+        let group_ids = std::mem::take(&mut materialized.enabled_rule_groups);
+        for group_id in group_ids {
+            if !seen_groups.insert(group_id.clone()) {
+                return Err(AppError::InvalidInput(format!(
+                    "duplicate rule group '{group_id}' in profile.enabled_rule_groups"
+                )));
+            }
+            let group = ws_store.load_rule_group(&group_id)?;
+            for sig in group.signatures {
+                check_unique_rule_key(
+                    &sig.key,
+                    active_pack_keys,
+                    &mut seen_keys,
+                    &format!("rule group '{group_id}' signature"),
+                )?;
+                materialized.user_signatures.push(sig);
+            }
+            for rule in group.regexes {
+                check_unique_rule_key(
+                    &rule.key,
+                    active_pack_keys,
+                    &mut seen_keys,
+                    &format!("rule group '{group_id}' regex"),
+                )?;
+                materialized.user_regexes.push(rule);
+            }
+            for dict in group.dictionaries {
+                check_unique_rule_key(
+                    &dict.key,
+                    active_pack_keys,
+                    &mut seen_keys,
+                    &format!("rule group '{group_id}' dictionary"),
+                )?;
+                materialized.user_dictionaries.push(dict);
+            }
+        }
+    }
+
+    let config_dir = store.map(|s| s.paths().config_dir());
+    let user_dicts_disabled = materialized
+        .disabled_categories
+        .iter()
+        .any(|c| c == "user_dictionary");
+    for dict in &mut materialized.user_dictionaries {
+        if dict.path.is_some() {
+            if !dict.enabled
+                || user_dicts_disabled
+                || materialized
+                    .min_severity
+                    .is_some_and(|min| dict.severity < min)
+            {
+                continue;
+            }
+            let resolved = ads_config::resolve_user_dictionary_rule(dict, config_dir)?;
+            dict.entries = Some(resolved.entries);
+            dict.path = None;
+        }
+    }
+
+    Ok(materialized)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_plan_from_shared_packs(
-    config_dir: Option<&Path>,
+    store: Option<&WorkspaceStore>,
     shared_packs: Arc<Vec<Arc<Pack>>>,
     cached_full_catalog: Option<Arc<ResolvedCatalog>>,
     source_paths: Vec<PathBuf>,
@@ -1085,9 +1477,21 @@ fn build_plan_from_shared_packs(
         )
     };
 
-    let plan_options =
-        plan_options_for_sources_in_dir(&profile, config_dir, &sources, host_capabilities)?;
-    let scan_profile: ScanProfile = profile.scan_profile.into();
+    let active_pack_keys: BTreeSet<String> = full_catalog
+        .detectors()
+        .iter()
+        .map(|resolved| resolved.detector.key.clone())
+        .collect();
+    let materialized_profile = materialize_profile_rules(&profile, store, &active_pack_keys)?;
+    let config_dir = store.map(|s| s.paths().config_dir());
+
+    let plan_options = plan_options_for_sources_in_dir(
+        &materialized_profile,
+        config_dir,
+        &sources,
+        host_capabilities,
+    )?;
+    let scan_profile: ScanProfile = materialized_profile.scan_profile.into();
     let plan = Arc::new(DetectionPlan::from_sources_with_backends(
         sources,
         host_capabilities,
@@ -1097,7 +1501,7 @@ fn build_plan_from_shared_packs(
     let plan_fingerprint = compute_profile_plan_fingerprint_with_plugins(
         &plan,
         &plan_options,
-        &profile,
+        &materialized_profile,
         active_analyzers,
         active_validators,
     );
@@ -1114,6 +1518,7 @@ fn build_plan_from_shared_packs(
         untrusted_pack_ids,
         warnings,
         profile,
+        materialized_profile,
         plan_options,
         scan_profile,
         plan_fingerprint,

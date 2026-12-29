@@ -3,13 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+mod allowlist_index;
 pub mod connections;
+mod connector_scope;
 pub mod error;
 pub mod export;
 pub mod fingerprint;
 pub mod mask;
 pub mod plugins;
 pub mod reveal;
+pub mod sandbox;
 pub mod sanitize;
 pub mod secrets;
 pub mod session;
@@ -29,30 +32,41 @@ pub use fingerprint::{
     plan_options_from_profile,
 };
 pub use mask::{
-    DEFAULT_MAX_REMOTE_STAGE_BYTES, MaskMode, MaskObjectDisposition, MaskObjectResult,
-    MaskRequestOptions, MaskScanReport, MaskService, plan_batch_output_paths,
-    resolve_single_out_path,
+    DEFAULT_MAX_REMOTE_STAGE_BYTES, MaskDryRunObjectSummary, MaskDryRunSummary, MaskMode,
+    MaskObjectDisposition, MaskObjectResult, MaskPreviewSample, MaskRequestOptions, MaskScanReport,
+    MaskService, plan_batch_output_paths, resolve_single_out_path,
 };
 #[cfg(feature = "online-registry")]
 pub use plugins::HttpTufTransport;
 pub use plugins::{
     BundleInstallReport, BundleModuleSummary, BundleVerificationReport, CompositeCustomValidator,
     ConnectorFactory, ConnectorRegistry, InstalledPluginInfo, LoadedWorkspaceConnectors,
-    LoadedWorkspaceEngines, OpenedConnection, PluginLoadWarning, PluginService, PluginTrustSummary,
-    PluginUiFormSpec, RegistryCatalogModule, RegistryInitReport, RegistryInstallReport,
-    RegistryUpdateReport, TufMetadataStore, autoload_workspace_connectors_keyless,
-    autoload_workspace_engines_keyless, map_compile_warning, open_tuf_transport,
-    parse_registry_file_url, resolve_registry_candidates, try_registry_candidates,
+    LoadedWorkspaceEngines, OpenedConnection, PluginDependentsReport, PluginLoadWarning,
+    PluginService, PluginTrustSummary, PluginUiFormSpec, RegistryCatalogModule, RegistryInitReport,
+    RegistryInstallReport, RegistryUpdateReport, TufMetadataStore,
+    autoload_workspace_connectors_keyless, autoload_workspace_engines_keyless, map_compile_warning,
+    open_tuf_transport, parse_registry_file_url, resolve_registry_candidates,
+    try_registry_candidates,
 };
-pub use reveal::{RevealContextOptions, RevealContextService};
+pub use reveal::{
+    DEFAULT_DISTINCT_REVEAL_MAX_FALLBACK, DEFAULT_REVEAL_BATCH_CAP, DistinctRevealSkipReason,
+    DistinctValueRevealResult, MAX_DISTINCT_REVEAL_FALLBACK, MAX_REVEAL_BATCH_CAP,
+    RevealContextOptions, RevealContextService,
+};
+pub use sandbox::{
+    SANDBOX_FILE_TIMEOUT, SANDBOX_MAX_FILE_BYTES, SANDBOX_MAX_MATCHES, SANDBOX_MAX_PATTERN_BYTES,
+    SANDBOX_MAX_TEXT_BYTES, SandboxCustomRule, SandboxFileFinding, SandboxFileTestOptions,
+    SandboxFileTestResult, SandboxRuleMatch, SandboxRuleTestResult, SandboxService,
+};
 pub use sanitize::sanitize_error_or_detail_text;
 pub use secrets::{
     NonInteractivePromptProvider, SecretPromptProvider, SecretResolver, SecretVaultService,
     WorkspaceKeyHandle, open_workspace_key,
 };
 pub use session::{
-    IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSession,
-    ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions, resume_scan, start_scan,
+    EMA_ALPHA, IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome,
+    ScanSession, ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions,
+    apply_job_options_to_start_options, prepare_scan_from_job, resume_scan, start_scan,
 };
 pub use uri::parse_file_uri_to_path;
 pub use view::{
@@ -61,17 +75,20 @@ pub use view::{
     ScanView, reconcile_interrupted_scans,
 };
 pub use workspace::{
-    DetectorCatalogEntry, DetectorProfileStatus, LoadedPlanState, Workspace, WorkspaceKeyRegistry,
-    WorkspaceOpenOptions, evaluate_detector_status,
+    DetectorCatalogEntry, DetectorProfileStatus, InstalledPackInfo, LoadedPlanState, UserRuleKind,
+    UserRuleStatusInput, Workspace, WorkspaceKeyRegistry, WorkspaceOpenOptions,
+    evaluate_detector_status, evaluate_user_rule_status,
 };
 
 // Re-export commonly used L2 domain contracts so callers (CLI/TUI/Desktop) need minimal boilerplate.
 pub use ads_config::{
-    ConfigError, ConnectionConfig, ExtractorTierSetting, IsolationOverride, JobConfig, Localizer,
-    PackDiscoveryOptions, PackDiscoveryOrigin, PackLoadWarning, PluginRegistryConfig,
-    PluginStateConfig, PluginTrustConfig, SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION,
-    ScanIndexEntry, ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef,
-    TrustConfig, UserDictionaryConfig, UserRegexConfig, WorkspaceConfig, WorkspaceMode,
+    AllowlistConfig, AllowlistValueEntry, ConfigError, ConnectionConfig, ConnectorScopeOverride,
+    CustomRuleGroupConfig, ExtractorTierSetting, IsolationOverride, JobConfig, Localizer,
+    MAX_RULE_GROUPS, MAX_RULES_PER_GROUP, PackDiscoveryOptions, PackDiscoveryOrigin,
+    PackLoadWarning, PluginRegistryConfig, PluginStateConfig, PluginTrustConfig,
+    SCAN_SPEC_FILE_NAME, SCAN_SPEC_SCHEMA_VERSION, ScanIndexEntry, ScanLoadProfile,
+    ScanPackSnapshot, ScanProfileConfig, ScanSpec, ScanSpecSource, SecretRef, TrustConfig,
+    UserDictionaryConfig, UserRegexConfig, UserSignatureConfig, WorkspaceConfig, WorkspaceMode,
     WorkspacePaths, WorkspaceStore, validate_connection_config,
 };
 pub use ads_detect::{
@@ -93,7 +110,10 @@ pub use ads_mask::{MaskConfig, MaskStrategy};
 pub use ads_mem::{AntiBombLimits, MemoryGovernor, MemoryProfile};
 pub use ads_pack::PackSourceKind;
 pub use ads_plugin::{PluginKind, UiFieldDescriptor};
-pub use ads_plugin_runtime::SharedSupervisorAttemptObserver;
+pub use ads_plugin_runtime::{
+    ConnectorChildEntry, ConnectorChildKind, ConnectorHasChildrenHint, ConnectorListPage,
+    ConnectorListRequest, SharedSupervisorAttemptObserver,
+};
 pub use ads_reveal::{
     CompositeSourceLocatorProvider, ContextDisplayMode, InMemoryKeystoreBackend, KeyLookup,
     KeyProviderConfig, KeyProviderError, KeyProviderWarning, KeySource, KeyStore, LedgerMasterKey,
@@ -109,8 +129,10 @@ pub use ads_sink::{
 pub use ads_store::{
     ActiveEngineMeta, CooccurrenceMatrix, CooccurrencePair, DEFAULT_INTERSECTION_SAMPLE_LIMIT,
     DetectorFormatHeatmap, DiffOptions, DistinctIndexSummary, DistinctPartitionMeta, FacetCounts,
-    HeatmapCell, IntersectionResult, ObjectFilter, ObjectPageRequest, ObjectPageResponse,
-    ObjectRow, ObjectSort, ScanDiff, ScanMeta, TreemapNode, TreemapResult,
+    HeatmapCell, IntersectionResult, MAX_TRIAGE_FILE_BYTES, MAX_TRIAGE_NOTE_BYTES, ObjectFilter,
+    ObjectPageRequest, ObjectPageResponse, ObjectRow, ObjectSort, ScanDiff, ScanMeta,
+    ScanTriageData, ScanTriageStore, TRIAGE_SCHEMA_VERSION, TreemapNode, TreemapResult,
+    TriageEntry, TriageLoadResult, TriageLoadWarning, TriageStatus,
 };
 pub use ads_types::{
     DetectorId, Hmac256, IncludeRawValues, Locator, MaskedPreview, PluginFaultSummary, ReadPlan,

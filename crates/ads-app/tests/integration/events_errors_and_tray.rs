@@ -254,7 +254,12 @@ fn scan_event_all_7_variants_and_real_scan_overview_json_round_trip() {
             "started",
         ),
         (
-            ScanEvent::ProgressTick(ScanProgressSnapshot::default()),
+            ScanEvent::ProgressTick {
+                snapshot: ScanProgressSnapshot::default(),
+                bytes_per_sec: 0.0,
+                files_per_sec: 0.0,
+                eta_secs: None,
+            },
             "progress_tick",
         ),
         (
@@ -410,17 +415,31 @@ fn scan_event_failed_from_real_session_sanitizes_secrets_and_pem() {
     assert!(res.is_err(), "failing source must return Err from wait()");
 }
 
-fn all_26_app_error_cases() -> Vec<(AppError, AppErrorCode, &'static str)> {
+fn all_29_app_error_cases() -> Vec<(AppError, AppErrorCode, &'static str)> {
     vec![
         (
-            AppError::Config(ConfigError::MissingPassphrase),
+            AppError::Config(ConfigError::InvalidConfig {
+                reason: String::from("bad config"),
+            }),
             AppErrorCode::Config,
             "config",
+        ),
+        (
+            AppError::Config(ConfigError::MissingPassphrase),
+            AppErrorCode::PassphraseRequired,
+            "passphrase_required",
         ),
         (
             AppError::Sink(ads_sink::SinkError::Closed),
             AppErrorCode::Sink,
             "sink",
+        ),
+        (
+            AppError::Sink(ads_sink::SinkError::ScanAlreadyActive {
+                scan_ulid: String::from("01JTESTSCAN000000000000099"),
+            }),
+            AppErrorCode::ScanAlreadyActive,
+            "scan_already_active",
         ),
         (
             AppError::Detect(ads_detect::DetectError::PlanMismatch {
@@ -441,9 +460,16 @@ fn all_26_app_error_cases() -> Vec<(AppError, AppErrorCode, &'static str)> {
             "data_source",
         ),
         (
-            AppError::Key(ads_reveal::KeyProviderError::WrongPassphrase),
+            AppError::Key(ads_reveal::KeyProviderError::ExplicitKeyUnavailable {
+                path: PathBuf::from("/tmp/missing.key"),
+            }),
             AppErrorCode::Key,
             "key",
+        ),
+        (
+            AppError::Key(ads_reveal::KeyProviderError::WrongPassphrase),
+            AppErrorCode::WrongPassphrase,
+            "wrong_passphrase",
         ),
         (
             AppError::Vault(SecretVaultError::AuthenticationFailed),
@@ -583,7 +609,7 @@ fn all_26_app_error_cases() -> Vec<(AppError, AppErrorCode, &'static str)> {
 }
 
 #[test]
-fn safe_app_error_all_26_codes_allowlist_and_sanitization() {
+fn safe_app_error_all_29_codes_allowlist_and_sanitization() {
     let allowed_detail_keys: BTreeSet<&str> = [
         "scan_ulid",
         "object_id",
@@ -596,8 +622,8 @@ fn safe_app_error_all_26_codes_allowlist_and_sanitization() {
     .into_iter()
     .collect();
 
-    let cases = all_26_app_error_cases();
-    assert_eq!(cases.len(), 26);
+    let cases = all_29_app_error_cases();
+    assert_eq!(cases.len(), 29);
 
     for (err, expected_code, expected_json) in cases {
         assert_eq!(err.code(), expected_code);
@@ -622,7 +648,7 @@ fn safe_app_error_all_26_codes_allowlist_and_sanitization() {
         assert_eq!(round_trip, safe);
     }
 
-    // 1. PlaintextSecretRejected sanitization.
+    // 1. PlaintextSecretRejected sanitization (both top-level and ConfigError).
     let plaintext = AppError::PlaintextSecretRejected {
         field: String::from("db.password"),
         reason: String::from("found Authorization: Bearer raw_tok_999 in field"),
@@ -635,6 +661,17 @@ fn safe_app_error_all_26_codes_allowlist_and_sanitization() {
     );
     assert!(!plaintext.message.contains("raw_tok_999"));
     assert!(plaintext.message.contains("[REDACTED]"));
+
+    let cfg_plaintext = AppError::Config(ConfigError::PlaintextSecretRejected {
+        field: String::from("secrets.api_key"),
+        reason: String::from("must use typed SecretRef"),
+    })
+    .to_safe_error();
+    assert_eq!(cfg_plaintext.code, AppErrorCode::PlaintextSecretRejected);
+    assert_eq!(
+        cfg_plaintext.details.get("field").map(String::as_str),
+        Some("secrets.api_key")
+    );
 
     // 2. CredentialRequired with file:/etc/secret redacts filesystem path in both details and message.
     let cred_file = AppError::CredentialRequired {

@@ -1964,6 +1964,8 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         std::sync::Arc::clone(facade_ws.governor()),
     )
@@ -1990,6 +1992,8 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         std::sync::Arc::clone(facade_ws.governor()),
     )
@@ -2515,6 +2519,8 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         std::sync::Arc::clone(ws.governor()),
     )
@@ -2963,6 +2969,8 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
                 ),
             }],
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         std::sync::Arc::clone(ws.governor()),
     )
@@ -3226,6 +3234,7 @@ fn profile_show_backward_compat_and_keyless_diagnose_with_passphrase_workspace()
             boundary_mode: ads_config::UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: ads_app::MaskConfig::default(),
+            enabled: true,
         }],
         ..ads_app::ScanProfileConfig::default()
     };
@@ -3720,5 +3729,231 @@ estimated_db_mib = 4
     assert_eq!(
         bench_json["engine_diagnostics"]["active_backends"][0]["backend_id"].as_str(),
         Some("vectorscan")
+    );
+}
+
+#[test]
+fn cli_reveal_preserves_canonical_finding_indices_when_allowlist_suppresses_earlier_finding() {
+    let tmp = TempDir::new().unwrap();
+    let tok_fix = build_pack_fixture(tmp.path(), "tok", "ads.tok", TOKEN_YAML, "sec.api_token");
+    let ws = setup_workspace_with_packs(tmp.path(), &[("tok.adspack", &tok_fix)]);
+    let corpus = tmp.path().join("corpus");
+
+    // Two distinct token findings in the same file -> canonical indices 0 and 1.
+    let target_file = corpus.join("two_tokens.txt");
+    write_file(&target_file, b"one TOK-A1B2C3D4\ntwo TOK-Z9Y8X7W6\n");
+
+    let scan_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        corpus.to_str().unwrap(),
+    ]);
+    assert!(
+        scan_out.status.success(),
+        "scan failed: {}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let scan_json: Value = serde_json::from_slice(&scan_out.stdout).unwrap();
+    let scan_ulid = scan_json["scan_ulid"].as_str().unwrap().to_owned();
+
+    // Read raw ScanStore meta & findings to allowlist canonical finding #0.
+    let store = ads_store::ScanStore::open_readonly(ws.join("scans").join(&scan_ulid)).unwrap();
+    let meta = store.meta();
+    let raw_findings = store.read_object_findings(1).unwrap();
+    assert_eq!(raw_findings.len(), 2);
+
+    let ws_store = ads_config::WorkspaceStore::portable(&ws);
+    let mut allowlist = ads_config::AllowlistConfig::default();
+    allowlist
+        .ignored_values
+        .push(ads_config::AllowlistValueEntry {
+            key_id_hex: hex::encode(meta.key_id),
+            value_hmac_hex: hex::encode(raw_findings[0].value_hmac.as_bytes()),
+            detector_key: None,
+            note: Some(String::from("suppress finding 0")),
+            created_at_ns: 1,
+        });
+    ws_store.save_allowlist(&allowlist).unwrap();
+
+    // 1. `reveal --json` without `--finding` suppresses #0, keeps #1 with canonical finding_index = 1.
+    let rev_all = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &scan_ulid,
+        "--object",
+        "1",
+    ]);
+    assert!(
+        rev_all.status.success(),
+        "reveal all failed: {}",
+        String::from_utf8_lossy(&rev_all.stderr)
+    );
+    let rev_all_json: Value = serde_json::from_slice(&rev_all.stdout).unwrap();
+    let findings_arr = rev_all_json["findings"].as_array().unwrap();
+    assert_eq!(findings_arr.len(), 1);
+    assert_eq!(findings_arr[0]["finding_index"].as_u64(), Some(1));
+    assert_eq!(
+        findings_arr[0]["matched_value"].as_str(),
+        Some("TOK-Z9Y8X7W6")
+    );
+
+    // 2. `reveal --finding 1 --json` addresses canonical index 1 (NOT out-of-bounds).
+    let rev_one = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "reveal",
+        "--scan",
+        &scan_ulid,
+        "--object",
+        "1",
+        "--finding",
+        "1",
+    ]);
+    assert!(
+        rev_one.status.success(),
+        "reveal --finding 1 failed: {}",
+        String::from_utf8_lossy(&rev_one.stderr)
+    );
+    let rev_one_json: Value = serde_json::from_slice(&rev_one.stdout).unwrap();
+    assert_eq!(
+        rev_one_json["findings"][0]["finding_index"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        rev_one_json["findings"][0]["matched_value"].as_str(),
+        Some("TOK-Z9Y8X7W6")
+    );
+}
+
+#[test]
+fn cli_scan_job_propagates_extended_job_config_fields_into_scan_meta_and_spec() {
+    let tmp = TempDir::new().unwrap();
+    let inn_fix = build_pack_fixture(tmp.path(), "inn", "ads.inn", INN_YAML, "ru.inn.12");
+    let tok_fix = build_pack_fixture(tmp.path(), "tok", "ads.tok", TOKEN_YAML, "sec.api_token");
+    let ws = setup_workspace_with_packs(
+        tmp.path(),
+        &[("inn.adspack", &inn_fix), ("tok.adspack", &tok_fix)],
+    );
+    let corpus = tmp.path().join("corpus");
+    write_file(
+        &corpus.join("doc.txt"),
+        "ИНН 500100732259\nTOK-A1B2C3D4\n".as_bytes(),
+    );
+
+    let job_path = tmp.path().join("extended-job.toml");
+    write_file(
+        &job_path,
+        format!(
+            "schema_version = 1\nid = \"ext_fields\"\nname = \"Nightly Audit Job\"\ntargets = [\"{}\"]\nread_plan = \"fast_scan\"\nocr = false\narchive_max_depth = 3\nload_profile = \"background\"\ndisabled_packs = [\"ads.tok\"]\n",
+            corpus.display()
+        )
+        .as_bytes(),
+    );
+
+    let out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--job",
+        job_path.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "scan --job failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        json["total_occurrences"].as_u64(),
+        Some(1),
+        "ads.tok pack was disabled via job.disabled_packs"
+    );
+    let scan_ulid = json["scan_ulid"].as_str().unwrap().to_owned();
+
+    let store = ads_store::ScanStore::open_readonly(ws.join("scans").join(&scan_ulid)).unwrap();
+    let meta = store.meta();
+    assert_eq!(meta.display_name.as_deref(), Some("Nightly Audit Job"));
+    assert!(matches!(meta.read_plan, ads_app::ReadPlan::FastScan { .. }));
+
+    let ws_store = ads_config::WorkspaceStore::portable(&ws);
+    let spec = ws_store.load_scan_spec(&scan_ulid).unwrap();
+    assert_eq!(spec.ocr_enabled, Some(false));
+    assert_eq!(
+        spec.load_profile,
+        Some(ads_config::ScanLoadProfile::Background)
+    );
+    assert_eq!(spec.disabled_packs, vec![String::from("ads.tok")]);
+
+    // Explicit CLI flag (`--fast-scan`) takes precedence over `read_plan = "full"` in JobConfig.
+    let full_job_path = tmp.path().join("full-job.toml");
+    write_file(
+        &full_job_path,
+        format!(
+            "schema_version = 1\nid = \"full_job\"\ntargets = [\"{}\"]\nread_plan = \"full\"\n",
+            corpus.display()
+        )
+        .as_bytes(),
+    );
+    let override_out = run_cli(&[
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--json",
+        "scan",
+        "--job",
+        full_job_path.to_str().unwrap(),
+        "--fast-scan",
+    ]);
+    assert!(
+        override_out.status.success(),
+        "scan --job --fast-scan failed: {}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+    let override_json: Value = serde_json::from_slice(&override_out.stdout).unwrap();
+    let override_ulid = override_json["scan_ulid"].as_str().unwrap().to_owned();
+    let override_store =
+        ads_store::ScanStore::open_readonly(ws.join("scans").join(&override_ulid)).unwrap();
+    assert!(matches!(
+        override_store.meta().read_plan,
+        ads_app::ReadPlan::FastScan { .. }
+    ));
+
+    // Template JobConfig without `targets` or `connection_id` works with `--stdin` and applies job options.
+    let stdin_job_path = tmp.path().join("stdin-template-job.toml");
+    write_file(
+        &stdin_job_path,
+        b"schema_version = 1\nid = \"stdin_tpl\"\nname = \"Stdin Template\"\ndisabled_packs = [\"ads.tok\"]\n",
+    );
+    let stdin_out = run_cli_with_stdin(
+        &[
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--json",
+            "scan",
+            "--job",
+            stdin_job_path.to_str().unwrap(),
+            "--stdin",
+        ],
+        "ИНН 500100732259\nTOK-A1B2C3D4\n".as_bytes(),
+    );
+    assert!(
+        stdin_out.status.success(),
+        "scan --job <no-targets> --stdin failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let stdin_json: Value = serde_json::from_slice(&stdin_out.stdout).unwrap();
+    assert_eq!(stdin_json["total_occurrences"].as_u64(), Some(1));
+    let stdin_ulid = stdin_json["scan_ulid"].as_str().unwrap().to_owned();
+    let stdin_store =
+        ads_store::ScanStore::open_readonly(ws.join("scans").join(&stdin_ulid)).unwrap();
+    assert_eq!(
+        stdin_store.meta().display_name.as_deref(),
+        Some("Stdin Template")
     );
 }

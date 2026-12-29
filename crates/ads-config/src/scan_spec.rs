@@ -11,13 +11,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_json_atomic;
 use crate::error::ConfigError;
-use crate::model::ScanProfileConfig;
+use crate::model::{ScanLoadProfile, ScanProfileConfig};
 
 /// Current schema version for `scans/<ulid>/scan_spec.json`.
 pub const SCAN_SPEC_SCHEMA_VERSION: u32 = 1;
 
 /// Canonical filename for the immutable scan specification inside `scans/<ulid>/`.
 pub const SCAN_SPEC_FILE_NAME: &str = "scan_spec.json";
+
+/// Narrowing scope override for connector-backed scans.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorScopeOverride {
+    /// Explicit subset of connector root identifiers to scan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_roots: Vec<String>,
+}
 
 /// Immutable snapshot of the input source configuration captured at scan start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +71,12 @@ pub enum ScanSpecSource {
         /// Redacted connector configuration JSON.
         #[serde(default)]
         config_redacted: serde_json::Value,
+        /// Optional narrowing scope override for connector roots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope_override: Option<ConnectorScopeOverride>,
+        /// Glob patterns excluding objects during connector discovery (e.g. merged `allowlist.ignored_paths`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude_globs: Vec<String>,
     },
 }
 
@@ -113,6 +128,15 @@ pub struct ScanSpec {
     /// Origin trigger that initiated this scan run.
     #[serde(default)]
     pub trigger: ScanTrigger,
+    /// Pack identifiers explicitly disabled for this scan run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_packs: Vec<String>,
+    /// Optional explicit OCR toggle captured for this scan run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_enabled: Option<bool>,
+    /// Optional resource/load profile captured for this scan run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_profile: Option<ScanLoadProfile>,
 }
 
 impl ScanSpec {
@@ -138,6 +162,8 @@ impl ScanSpec {
                 plugin_id,
                 connection_id,
                 config_redacted,
+                scope_override,
+                exclude_globs,
             } => {
                 if let Cow::Owned(sanitized_config) = sanitize_json_value_uris(config_redacted) {
                     let mut sanitized = self.clone();
@@ -145,6 +171,8 @@ impl ScanSpec {
                         plugin_id: plugin_id.clone(),
                         connection_id: connection_id.clone(),
                         config_redacted: sanitized_config,
+                        scope_override: scope_override.clone(),
+                        exclude_globs: exclude_globs.clone(),
                     };
                     return write_json_atomic(path, &sanitized);
                 }
@@ -248,6 +276,8 @@ mod tests {
                 plugin_id: String::from("org.angryscan.postgres"),
                 connection_id: String::from("pg-prod"),
                 config_redacted,
+                scope_override: None,
+                exclude_globs: Vec::new(),
             },
             profile_snapshot: ScanProfileConfig::default(),
             packs_snapshot: Vec::new(),
@@ -259,6 +289,9 @@ mod tests {
             distinct_spill_threshold_bytes: 1_048_576,
             job_id: None,
             trigger: ScanTrigger::Manual,
+            disabled_packs: Vec::new(),
+            ocr_enabled: None,
+            load_profile: None,
         }
     }
 
@@ -294,6 +327,8 @@ mod tests {
                 plugin_id: String::from("org.angryscan.postgres"),
                 connection_id: String::from("pg-prod"),
                 config_redacted: original_config,
+                scope_override: None,
+                exclude_globs: Vec::new(),
             }
         );
 
@@ -333,6 +368,8 @@ mod tests {
                     },
                     "safe": "plain-value"
                 }),
+                scope_override: None,
+                exclude_globs: Vec::new(),
             }
         );
     }
@@ -358,6 +395,8 @@ mod tests {
                 plugin_id: String::from("org.angryscan.postgres"),
                 connection_id: String::from("pg-prod"),
                 config_redacted: clean_config,
+                scope_override: None,
+                exclude_globs: Vec::new(),
             }
         );
     }

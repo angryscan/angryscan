@@ -880,6 +880,7 @@ impl TelemetryCounters {
 pub struct TelemetryTracker {
     counters: TelemetryCounters,
     active_objects: RwLock<BTreeMap<u64, Arc<ActiveObjectAtomics>>>,
+    prior_epoch_resumed_bytes: AtomicU64,
 }
 
 impl TelemetryTracker {
@@ -911,6 +912,42 @@ impl TelemetryTracker {
             .store(true, Ordering::Release);
     }
 
+    /// Registers an active object initialized with `initial_scanned_bytes` and records
+    /// `prior_epoch_bytes` atomically under the active-objects lock so concurrent snapshots
+    /// never observe resumed prior-epoch bytes without their matching offset.
+    #[must_use]
+    pub fn start_resumed_active_object_handle(
+        &self,
+        object_id: u64,
+        uri: impl Into<String>,
+        total_bytes: u64,
+        started_at_ms: u64,
+        initial_scanned_bytes: u64,
+        prior_epoch_bytes: u64,
+    ) -> ActiveObjectHandle {
+        let atomics = Arc::new(ActiveObjectAtomics::new(
+            object_id,
+            uri,
+            total_bytes,
+            started_at_ms,
+        ));
+        if initial_scanned_bytes > 0 {
+            atomics
+                .scanned_bytes
+                .store(initial_scanned_bytes, Ordering::Release);
+        }
+        let mut active = self
+            .active_objects
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if prior_epoch_bytes > 0 {
+            self.prior_epoch_resumed_bytes
+                .fetch_add(prior_epoch_bytes, Ordering::AcqRel);
+        }
+        active.insert(object_id, Arc::clone(&atomics));
+        ActiveObjectHandle { inner: atomics }
+    }
+
     /// Registers an active object and returns a lock-free [`ActiveObjectHandle`] for worker stripes.
     #[must_use]
     pub fn start_active_object_handle(
@@ -920,18 +957,7 @@ impl TelemetryTracker {
         total_bytes: u64,
         started_at_ms: u64,
     ) -> ActiveObjectHandle {
-        let atomics = Arc::new(ActiveObjectAtomics::new(
-            object_id,
-            uri,
-            total_bytes,
-            started_at_ms,
-        ));
-        let mut active = self
-            .active_objects
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        active.insert(object_id, Arc::clone(&atomics));
-        ActiveObjectHandle { inner: atomics }
+        self.start_resumed_active_object_handle(object_id, uri, total_bytes, started_at_ms, 0, 0)
     }
 
     /// Registers an object as actively being scanned.
@@ -1039,9 +1065,10 @@ impl TelemetryTracker {
         active.values().map(|a| a.to_progress()).collect()
     }
 
-    /// Builds a consistent point-in-time [`ScanProgressSnapshot`].
+    /// Builds a consistent point-in-time [`ScanProgressSnapshot`] together with the cumulative
+    /// `prior_epoch_resumed_bytes` already scanned in previous epochs for resumed giant files.
     #[must_use]
-    pub fn snapshot(&self) -> ScanProgressSnapshot {
+    pub fn snapshot_with_prior_epoch_bytes(&self) -> (ScanProgressSnapshot, u64) {
         let active = self
             .active_objects
             .read()
@@ -1049,7 +1076,17 @@ impl TelemetryTracker {
         let stats = self.counters.load_stats();
         let active_objects: Vec<ActiveObjectProgress> =
             active.values().map(|a| a.to_progress()).collect();
+        let prior_epoch_bytes = self.prior_epoch_resumed_bytes.load(Ordering::Acquire);
         drop(active);
-        ScanProgressSnapshot::from_parts(stats, active_objects)
+        (
+            ScanProgressSnapshot::from_parts(stats, active_objects),
+            prior_epoch_bytes,
+        )
+    }
+
+    /// Builds a consistent point-in-time [`ScanProgressSnapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> ScanProgressSnapshot {
+        self.snapshot_with_prior_epoch_bytes().0
     }
 }

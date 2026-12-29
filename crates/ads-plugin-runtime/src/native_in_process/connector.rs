@@ -1,4 +1,4 @@
-//! In-process v1.4 `Connector` plugin instance (`NativeConnectorInstance`), handle (`NativeConnectorHandle`), and FFI trampolines.
+//! In-process v1.4/v1.5 `Connector` plugin instance (`NativeConnectorInstance`), handle (`NativeConnectorHandle`), and FFI trampolines.
 
 use std::ffi::{c_char, c_void};
 use std::fmt;
@@ -14,12 +14,15 @@ use ads_extract::OwnedRecordField;
 use ads_flow::{DiscoveredObject, DiscoveryEvent};
 use ads_mem::MemoryGovernor;
 use ads_plugin::{
-    ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
+    ADS_CONNECTOR_CAPABILITIES_V1_4_STRUCT_SIZE, ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE,
+    ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE, ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE,
+    ADS_CONNECTOR_LIST_CALLBACKS_V1_5_STRUCT_SIZE, ADS_CONNECTOR_LIST_REQ_V1_5_STRUCT_SIZE,
     ADS_CONNECTOR_OBJECT_META_V1_4_STRUCT_SIZE, ADS_CONNECTOR_OPEN_OPTS_V1_4_STRUCT_SIZE,
     ADS_CONNECTOR_WRITE_REQ_V1_4_STRUCT_SIZE, ADS_CONNECTOR_WRITE_RESULT_V1_4_STRUCT_SIZE,
     ADS_ERR_BUFFER_TOO_SMALL, ADS_ERR_CANCELLED, ADS_ERR_INTERNAL_PANIC, ADS_ERR_INVALID_ARGUMENT,
     ADS_ERR_INVALID_STRUCT_SIZE, ADS_ERR_IO, ADS_OK, ADS_READ_PLAN_FAST_SCAN, ADS_READ_PLAN_FULL,
-    ADS_RECORD_ROW_V1_4_STRUCT_SIZE, AdsConnectorCapabilitiesV1_4, AdsConnectorDiscoverCtxV1_4,
+    ADS_RECORD_ROW_V1_4_STRUCT_SIZE, AdsConnectorCapabilitiesV1_4, AdsConnectorChildEntryV1_5,
+    AdsConnectorDiscoverCtxV1_4, AdsConnectorListCallbacksV1_5, AdsConnectorListReqV1_5,
     AdsConnectorObjectMetaV1_4, AdsConnectorOpenOptsV1_4, AdsConnectorOpsV1,
     AdsConnectorWriteReqV1_4, AdsConnectorWriteResultV1_4, AdsDiscoverCallbacksV1,
     AdsDiscoveredObjectV1, AdsHostApiV1, AdsMutableSliceV1, AdsPluginOpsV1, AdsRecordRowV1_4,
@@ -29,9 +32,12 @@ use ads_sink::ErrorKind;
 use ads_types::{ReadPlan, SourceFingerprint};
 
 use crate::adapters::{
-    ConnectorCapabilities, ConnectorDiscoverContext, ConnectorObjectMeta, ConnectorOpError,
-    ConnectorOpenOptions, ConnectorRecordBatch, ConnectorRuntimeBackend, ConnectorRuntimeHandle,
-    ConnectorWriteRequest, ConnectorWriteResult, convert_offset_map, map_skip_reason,
+    ConnectorCapabilities, ConnectorChildEntry, ConnectorChildKind, ConnectorDiscoverContext,
+    ConnectorHasChildrenHint, ConnectorListPage, ConnectorListRequest, ConnectorObjectMeta,
+    ConnectorOpError, ConnectorOpenOptions, ConnectorRecordBatch, ConnectorRuntimeBackend,
+    ConnectorRuntimeHandle, ConnectorWriteRequest, ConnectorWriteResult, MAX_LIST_CURSOR_BYTES,
+    convert_offset_map, map_skip_reason, validate_and_normalize_list_request,
+    validate_and_normalize_selected_roots_with_json,
 };
 use crate::verify::VerifiedInstalledModule;
 
@@ -270,20 +276,39 @@ impl NativeConnectorInstance {
                 ConnectorOpError::InvalidArgument(format!("serialize exclude_globs: {e}"))
             })?)
         };
+        let selected_roots_json = if ctx.selected_roots.is_empty() {
+            None
+        } else {
+            if !self.capabilities.supports_multi_root() {
+                return Err(ConnectorOpError::Unsupported(String::from(
+                    "connector does not advertise MULTI_ROOT capability for selected_roots",
+                )));
+            }
+            let (_, json) = validate_and_normalize_selected_roots_with_json(&ctx.selected_roots)?;
+            Some(json)
+        };
         let (inc_ptr, inc_len) = opt_str_ptr(include_json.as_deref());
         let (exc_ptr, exc_len) = opt_str_ptr(exclude_json.as_deref());
+        let (roots_ptr, roots_len) = opt_str_ptr(selected_roots_json.as_deref());
         let read_plan_kind = match ctx.read_plan {
             ReadPlan::Full => ADS_READ_PLAN_FULL,
             ReadPlan::FastScan { .. } => ADS_READ_PLAN_FAST_SCAN,
         };
+        let struct_size = if selected_roots_json.is_some() {
+            ADS_CONNECTOR_DISCOVER_CTX_V1_5_STRUCT_SIZE
+        } else {
+            ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE
+        };
         let raw_ctx = AdsConnectorDiscoverCtxV1_4 {
-            struct_size: ADS_CONNECTOR_DISCOVER_CTX_V1_4_STRUCT_SIZE,
+            struct_size,
             read_plan_kind,
             max_file_size_bytes: ctx.max_file_size_bytes,
             include_globs_json_utf8: inc_ptr,
             include_globs_json_len: inc_len,
             exclude_globs_json_utf8: exc_ptr,
             exclude_globs_json_len: exc_len,
+            selected_roots_json_utf8: roots_ptr,
+            selected_roots_json_len: roots_len,
         };
 
         let mut cb_state = DiscoverCallbackState {
@@ -649,6 +674,102 @@ impl NativeConnectorInstance {
             ))
         })
     }
+
+    /// Invokes v1.5 `list_children` with stack-borrowed cancellation and bounded page collection.
+    #[allow(unsafe_code)]
+    pub fn list_children(
+        &self,
+        req: &ConnectorListRequest,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<ConnectorListPage, ConnectorOpError> {
+        if !self.capabilities.supports_list_children() {
+            return Err(ConnectorOpError::Unsupported(String::from(
+                "connector does not advertise LIST_CHILDREN capability",
+            )));
+        }
+        let list_fn = self.ops.list_children.ok_or_else(|| {
+            ConnectorOpError::Unsupported(String::from("list_children callback is NULL"))
+        })?;
+
+        let page_size = validate_and_normalize_list_request(req)?;
+        if cancel.is_some_and(|cb| cb()) {
+            return Err(ConnectorOpError::Cancelled);
+        }
+
+        let host_ptr: *const AdsHostApiV1 = Arc::as_ptr(&self.plugin.host_table);
+        let mut cancel_state = cancel.map(|cb| BorrowedCancelCtx { cancel: cb });
+        let (cancel_ctx, check_cancelled): (
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void) -> u8>,
+        ) = match cancel_state.as_mut() {
+            Some(st) => (
+                ptr::from_mut(st).cast::<c_void>(),
+                Some(connector_borrowed_cancel_trampoline),
+            ),
+            None => (ptr::null_mut(), None),
+        };
+
+        let (parent_ptr, parent_len) = opt_str_ptr(req.parent_key.as_deref());
+        let (prefix_ptr, prefix_len) = opt_str_ptr(req.prefix_filter.as_deref());
+        let (cursor_ptr, cursor_len) = opt_str_ptr(req.cursor.as_deref());
+
+        let raw_req = AdsConnectorListReqV1_5 {
+            struct_size: ADS_CONNECTOR_LIST_REQ_V1_5_STRUCT_SIZE,
+            page_size,
+            parent_key_utf8: parent_ptr,
+            parent_key_len: parent_len,
+            prefix_filter_utf8: prefix_ptr,
+            prefix_filter_len: prefix_len,
+            cursor_utf8: cursor_ptr,
+            cursor_len,
+            cancel_ctx,
+            check_cancelled,
+        };
+
+        let mut cb_state = ListChildrenCallbackState {
+            entries: Vec::new(),
+            max_entries: page_size as usize,
+            next_cursor: None,
+            truncated: false,
+            overflowed: false,
+            error: None,
+            cancel,
+        };
+        let raw_cb = AdsConnectorListCallbacksV1_5 {
+            struct_size: ADS_CONNECTOR_LIST_CALLBACKS_V1_5_STRUCT_SIZE,
+            _reserved: 0,
+            ctx: ptr::from_mut(&mut cb_state).cast::<c_void>(),
+            on_entry: Some(list_children_on_entry_cb),
+            on_page_end: Some(list_children_on_page_end_cb),
+        };
+
+        // SAFETY: `raw_req`, `raw_cb`, `cb_state`, and `cancel_state` remain valid for this sync call.
+        let status = catch_unwind(AssertUnwindSafe(|| unsafe {
+            list_fn(
+                self.plugin.state,
+                host_ptr,
+                &raw const raw_req,
+                &raw const raw_cb,
+            )
+        }))
+        .unwrap_or(ADS_ERR_INTERNAL_PANIC);
+
+        if status != ADS_OK {
+            if let Some(err) = cb_state.error.take() {
+                return Err(err);
+            }
+            return Err(ConnectorOpError::from_status(status, "list_children"));
+        }
+        if let Some(err) = cb_state.error.take() {
+            return Err(err);
+        }
+
+        Ok(ConnectorListPage {
+            entries: cb_state.entries,
+            next_cursor: cb_state.next_cursor,
+            truncated: cb_state.truncated,
+        })
+    }
 }
 
 impl ConnectorRuntimeBackend for NativeConnectorInstance {
@@ -704,6 +825,14 @@ impl ConnectorRuntimeBackend for NativeConnectorInstance {
 
     fn resolve_uri_to_key(&self, uri: &str) -> Result<String, ConnectorOpError> {
         Self::resolve_uri_to_key(self, uri)
+    }
+
+    fn list_children(
+        &self,
+        req: &ConnectorListRequest,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<ConnectorListPage, ConnectorOpError> {
+        Self::list_children(self, req, cancel)
     }
 }
 
@@ -1058,6 +1187,164 @@ struct WriteReaderCallbackState<'a> {
     last_error: Option<ConnectorOpError>,
 }
 
+struct ListChildrenCallbackState<'a> {
+    entries: Vec<ConnectorChildEntry>,
+    max_entries: usize,
+    next_cursor: Option<String>,
+    truncated: bool,
+    overflowed: bool,
+    error: Option<ConnectorOpError>,
+    cancel: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn list_children_on_entry_cb(
+    ctx: *mut c_void,
+    raw_entry: *const AdsConnectorChildEntryV1_5,
+) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return 0;
+        }
+        // SAFETY: `ctx` points to live `ListChildrenCallbackState`.
+        let state = unsafe { &mut *ctx.cast::<ListChildrenCallbackState<'_>>() };
+        if state.error.is_some() {
+            return 0;
+        }
+        if let Some(cb) = state.cancel {
+            let cancelled = catch_unwind(AssertUnwindSafe(cb)).unwrap_or(true);
+            if cancelled {
+                state.error = Some(ConnectorOpError::Cancelled);
+                return 0;
+            }
+        }
+        if raw_entry.is_null() {
+            state.error = Some(ConnectorOpError::InvalidArgument(String::from(
+                "list_children on_entry received NULL entry",
+            )));
+            return 0;
+        }
+        // SAFETY: `raw_entry` is non-null; read leading `struct_size` before creating `&`.
+        let struct_size = unsafe { ptr::read_unaligned(raw_entry.cast::<u32>()) };
+        if struct_size < ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE {
+            state.error = Some(ConnectorOpError::InvalidArgument(format!(
+                "list_children entry struct_size {struct_size} < {ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE}"
+            )));
+            return 0;
+        }
+        if state.entries.len() >= state.max_entries {
+            state.truncated = true;
+            state.overflowed = true;
+            state.next_cursor = None;
+            return 0;
+        }
+        // SAFETY: `raw_entry` is non-null with validated `struct_size`; read unaligned in case
+        // the C plugin placed the entry inside a packed or unaligned buffer.
+        let entry = unsafe { ptr::read_unaligned(raw_entry) };
+        let Some(kind) = ConnectorChildKind::from_u32(entry.entry_kind) else {
+            state.error = Some(ConnectorOpError::InvalidArgument(format!(
+                "list_children entry has invalid entry_kind {}",
+                entry.entry_kind
+            )));
+            return 0;
+        };
+        let Some(has_children_hint) = ConnectorHasChildrenHint::from_u8(entry.has_children_hint)
+        else {
+            state.error = Some(ConnectorOpError::InvalidArgument(format!(
+                "list_children entry has invalid has_children_hint {}",
+                entry.has_children_hint
+            )));
+            return 0;
+        };
+        // SAFETY: Strings in `entry` are valid for the duration of `on_entry`.
+        let opaque_key =
+            match unsafe { decode_utf8_required(entry.opaque_key_utf8, entry.opaque_key_len) } {
+                Ok(s) => s,
+                Err(e) => {
+                    state.error = Some(ConnectorOpError::InvalidArgument(format!(
+                        "list_children entry invalid opaque_key UTF-8: {e}"
+                    )));
+                    return 0;
+                }
+            };
+        if opaque_key.is_empty() {
+            state.error = Some(ConnectorOpError::InvalidArgument(String::from(
+                "list_children entry opaque_key must not be empty",
+            )));
+            return 0;
+        }
+        // SAFETY: Same as above.
+        let display_name =
+            match unsafe { decode_utf8_required(entry.display_name_utf8, entry.display_name_len) } {
+                Ok(s) => s,
+                Err(e) => {
+                    state.error = Some(ConnectorOpError::InvalidArgument(format!(
+                        "list_children entry invalid display_name UTF-8: {e}"
+                    )));
+                    return 0;
+                }
+            };
+        if display_name.is_empty() {
+            state.error = Some(ConnectorOpError::InvalidArgument(String::from(
+                "list_children entry display_name must not be empty",
+            )));
+            return 0;
+        }
+
+        state.entries.push(ConnectorChildEntry {
+            kind,
+            has_children_hint,
+            item_count_hint: (entry.has_item_count_hint != 0).then_some(entry.item_count_hint),
+            size_bytes: (entry.has_size_bytes != 0).then_some(entry.size_bytes),
+            opaque_key,
+            display_name,
+        });
+        1
+    }))
+    .unwrap_or(0)
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn list_children_on_page_end_cb(
+    ctx: *mut c_void,
+    next_cursor_utf8: *const c_char,
+    next_cursor_len: usize,
+    truncated: u8,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return;
+        }
+        // SAFETY: `ctx` points to live `ListChildrenCallbackState`.
+        let state = unsafe { &mut *ctx.cast::<ListChildrenCallbackState<'_>>() };
+        if state.error.is_some() {
+            return;
+        }
+        if next_cursor_len > MAX_LIST_CURSOR_BYTES {
+            state.error = Some(ConnectorOpError::InvalidArgument(format!(
+                "list_children next_cursor length {next_cursor_len} exceeds maximum {MAX_LIST_CURSOR_BYTES}"
+            )));
+            return;
+        }
+        // SAFETY: `next_cursor_utf8` is valid for the duration of `on_page_end`.
+        match unsafe { decode_utf8_optional(next_cursor_utf8, next_cursor_len) } {
+            Ok(cursor) => {
+                // If entries were dropped due to page_size overflow, do not retain a cursor that
+                // would skip past the dropped entries on the next page request.
+                if !state.overflowed {
+                    state.next_cursor = cursor.filter(|s| !s.is_empty());
+                }
+                state.truncated |= truncated != 0;
+            }
+            Err(e) => {
+                state.error = Some(ConnectorOpError::InvalidArgument(format!(
+                    "list_children next_cursor invalid UTF-8: {e}"
+                )));
+            }
+        }
+    }));
+}
+
 #[allow(unsafe_code)]
 unsafe extern "C" fn connector_cancel_trampoline(cancel_ctx: *mut c_void) -> u8 {
     catch_unwind(AssertUnwindSafe(|| {
@@ -1327,4 +1614,165 @@ unsafe extern "C" fn write_reader_cancel_cb(reader_ctx: *mut c_void) -> u8 {
         u8::from(state.cancel.is_some_and(|cb| cb()))
     }))
     .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, size_of};
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn list_children_on_entry_handles_unaligned_struct_and_clears_next_cursor_on_overflow() {
+        let key = b"hr/2026";
+        let name = b"2026";
+        let entry = AdsConnectorChildEntryV1_5 {
+            struct_size: ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE,
+            entry_kind: ads_plugin::ADS_CONNECTOR_CHILD_KIND_DIR,
+            has_children_hint: ads_plugin::ADS_CONNECTOR_HAS_CHILDREN_TRUE,
+            has_item_count_hint: 1,
+            has_size_bytes: 1,
+            _reserved0: 0,
+            _reserved1: 0,
+            item_count_hint: 42,
+            size_bytes: 1024,
+            opaque_key_utf8: key.as_ptr().cast::<c_char>(),
+            opaque_key_len: key.len(),
+            display_name_utf8: name.as_ptr().cast::<c_char>(),
+            display_name_len: name.len(),
+        };
+
+        // Place AdsConnectorChildEntryV1_5 at an intentionally unaligned address (+1 byte).
+        let mut raw_buf = vec![
+            0u8;
+            size_of::<AdsConnectorChildEntryV1_5>()
+                + align_of::<AdsConnectorChildEntryV1_5>()
+        ];
+        let base_addr = raw_buf.as_ptr() as usize;
+        let offset =
+            usize::from(base_addr.is_multiple_of(align_of::<AdsConnectorChildEntryV1_5>()));
+        #[allow(clippy::cast_ptr_alignment)]
+        let unaligned_ptr = unsafe {
+            raw_buf
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<AdsConnectorChildEntryV1_5>()
+        };
+        assert_ne!(
+            (unaligned_ptr as usize) % align_of::<AdsConnectorChildEntryV1_5>(),
+            0,
+            "pointer must be unaligned"
+        );
+        unsafe { ptr::write_unaligned(unaligned_ptr, entry) };
+
+        let mut state = ListChildrenCallbackState {
+            entries: Vec::new(),
+            max_entries: 1,
+            next_cursor: None,
+            truncated: false,
+            overflowed: false,
+            cancel: None,
+            error: None,
+        };
+        let ctx = (&raw mut state).cast::<c_void>();
+
+        // 1. First entry succeeds from an unaligned buffer.
+        let keep_going = unsafe { list_children_on_entry_cb(ctx, unaligned_ptr) };
+        assert_eq!(keep_going, 1);
+        assert!(state.error.is_none());
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].opaque_key, "hr/2026");
+        assert_eq!(state.entries[0].display_name, "2026");
+        assert_eq!(state.entries[0].item_count_hint, Some(42));
+        assert_eq!(state.entries[0].size_bytes, Some(1024));
+
+        // 2. Plugin calls on_page_end with a cursor BEFORE overflowing on_entry.
+        let cursor = b"cursor-page-2";
+        unsafe {
+            list_children_on_page_end_cb(ctx, cursor.as_ptr().cast::<c_char>(), cursor.len(), 0);
+        }
+        assert_eq!(state.next_cursor.as_deref(), Some("cursor-page-2"));
+
+        // 3. Overflowing on_entry must clear previously set next_cursor and mark truncated/overflowed.
+        let keep_going_overflow = unsafe { list_children_on_entry_cb(ctx, unaligned_ptr) };
+        assert_eq!(keep_going_overflow, 0);
+        assert!(state.truncated);
+        assert!(state.overflowed);
+        assert_eq!(
+            state.next_cursor, None,
+            "overflowing on_entry must clear any previously recorded next_cursor"
+        );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn list_children_on_entry_rejects_empty_opaque_key_and_display_name() {
+        let non_empty = b"valid";
+        let empty = b"";
+
+        // Empty opaque_key
+        let bad_key_entry = AdsConnectorChildEntryV1_5 {
+            struct_size: ADS_CONNECTOR_CHILD_ENTRY_V1_5_STRUCT_SIZE,
+            entry_kind: ads_plugin::ADS_CONNECTOR_CHILD_KIND_DIR,
+            has_children_hint: ads_plugin::ADS_CONNECTOR_HAS_CHILDREN_TRUE,
+            has_item_count_hint: 0,
+            has_size_bytes: 0,
+            _reserved0: 0,
+            _reserved1: 0,
+            item_count_hint: 0,
+            size_bytes: 0,
+            opaque_key_utf8: empty.as_ptr().cast::<c_char>(),
+            opaque_key_len: 0,
+            display_name_utf8: non_empty.as_ptr().cast::<c_char>(),
+            display_name_len: non_empty.len(),
+        };
+        let mut state = ListChildrenCallbackState {
+            entries: Vec::new(),
+            max_entries: 10,
+            next_cursor: None,
+            truncated: false,
+            overflowed: false,
+            cancel: None,
+            error: None,
+        };
+        let keep_going = unsafe {
+            list_children_on_entry_cb((&raw mut state).cast::<c_void>(), &raw const bad_key_entry)
+        };
+        assert_eq!(keep_going, 0);
+        assert!(matches!(
+            state.error,
+            Some(ConnectorOpError::InvalidArgument(_))
+        ));
+        assert_eq!(state.entries.len(), 0);
+
+        // Empty display_name
+        let bad_name_entry = AdsConnectorChildEntryV1_5 {
+            opaque_key_utf8: non_empty.as_ptr().cast::<c_char>(),
+            opaque_key_len: non_empty.len(),
+            display_name_utf8: empty.as_ptr().cast::<c_char>(),
+            display_name_len: 0,
+            ..bad_key_entry
+        };
+        let mut state2 = ListChildrenCallbackState {
+            entries: Vec::new(),
+            max_entries: 10,
+            next_cursor: None,
+            truncated: false,
+            overflowed: false,
+            cancel: None,
+            error: None,
+        };
+        let keep_going2 = unsafe {
+            list_children_on_entry_cb(
+                (&raw mut state2).cast::<c_void>(),
+                &raw const bad_name_entry,
+            )
+        };
+        assert_eq!(keep_going2, 0);
+        assert!(matches!(
+            state2.error,
+            Some(ConnectorOpError::InvalidArgument(_))
+        ));
+        assert_eq!(state2.entries.len(), 0);
+    }
 }

@@ -17,6 +17,7 @@ use ads_sink::TelemetryTracker;
 use ads_store::ScanStore;
 use ads_validate::CustomValidator;
 
+use crate::allowlist_index::CompiledAllowlist;
 use crate::error::AppError;
 use crate::workspace::Workspace;
 
@@ -46,6 +47,8 @@ pub struct ExportScanOptions<'a> {
     pub custom_validator: Option<&'a dyn CustomValidator>,
     /// Optional cooperative cancellation flag forwarded to `PostScanExportOptions::cancel`.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// When `true`, bypasses workspace `allowlist.toml` `ignored_values` suppression (`false` by default).
+    pub ignore_allowlist: bool,
 }
 
 impl Default for ExportScanOptions<'_> {
@@ -62,6 +65,7 @@ impl Default for ExportScanOptions<'_> {
             tool_version: String::from(env!("CARGO_PKG_VERSION")),
             custom_validator: None,
             cancel: None,
+            ignore_allowlist: false,
         }
     }
 }
@@ -91,6 +95,7 @@ impl fmt::Debug for ExportScanOptions<'_> {
             .field("tool_version", &self.tool_version)
             .field("has_custom_validator", &self.custom_validator.is_some())
             .field("has_cancel", &self.cancel.is_some())
+            .field("ignore_allowlist", &self.ignore_allowlist)
             .finish()
     }
 }
@@ -225,6 +230,28 @@ impl<'a> ExportService<'a> {
             ExportFormatSelector::Plugin(_) => options.format,
         };
 
+        let compiled_allowlist = if options.ignore_allowlist {
+            None
+        } else {
+            let cfg = self.workspace.allowlist()?;
+            if cfg.ignored_values.is_empty() {
+                None
+            } else {
+                let compiled = CompiledAllowlist::for_key_id(&cfg, &store.meta().key_id);
+                (!compiled.is_empty()).then_some(compiled)
+            }
+        };
+        let suppress_pred = |hmac: &ads_types::Hmac256, det_key: Option<&str>| {
+            compiled_allowlist
+                .as_ref()
+                .is_some_and(|compiled| compiled.matches(hmac, det_key))
+        };
+        let suppressed_value_predicate: Option<
+            &ads_export::post_scan::SuppressedValuePredicate<'_>,
+        > = compiled_allowlist
+            .as_ref()
+            .map(|_| &suppress_pred as &ads_export::post_scan::SuppressedValuePredicate<'_>);
+
         let post_opts = PostScanExportOptions {
             format: post_format,
             group_by: options.group_by,
@@ -238,6 +265,7 @@ impl<'a> ExportService<'a> {
             xlsx_max_rows_per_sheet: options.xlsx_max_rows_per_sheet,
             tool_version: options.tool_version.clone(),
             cancel: options.cancel.clone(),
+            suppressed_value_predicate,
         };
 
         run(&store, &post_opts)

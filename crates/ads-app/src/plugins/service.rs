@@ -8,20 +8,25 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ads_config::{
-    ConfigError, IsolationOverride, PluginStateConfig, SecretRef, WorkspaceStore,
+    ConfigError, ConnectionConfig, IsolationOverride, JobConfig, PluginStateConfig, ScanIndex,
+    ScanSpec, ScanSpecSource, SecretRef, WorkspaceStore, expand_tilde,
     validate_plugin_registry_config, validate_safe_id,
 };
+use ads_extract::RandomAccessSource;
+use ads_flow::FsFileReader;
 use ads_pack::{builtin_pubkeys, parse_pubkey_hex};
 use ads_plugin::tuf::{
     MAX_ROOT_BYTES, TargetsMetadata, TufError, TufModuleDescriptor, verify_bootstrap_root,
 };
 use ads_plugin::{
     BundleError, BundleStreamLimits, ExecutionPolicy, NativeTrustOrigin, PluginAbi, PluginError,
-    PluginIsolation, PluginKind, PluginLocales, RegistryTrustStore, UiFieldDescriptor,
-    install_adsbundle_to_modules_dir, select_execution_mode_with_policy,
+    PluginIsolation, PluginKind, PluginLocales, PluginManifest, RegistryTrustStore,
+    UiFieldDescriptor, install_adsbundle_to_modules_dir, select_execution_mode_with_policy,
     verify_adsbundle_file_streaming,
 };
 use ads_plugin_runtime::current_native_target_triple;
+use ads_sink::ScanLifecycleState;
+use ads_store::ScanMeta;
 use semver::Version;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -44,6 +49,23 @@ use super::{
     try_registry_candidates, validate_plugin_config_against_schema,
     verify_installed_module_auto_target, verify_installed_module_auto_target_lazy,
 };
+
+/// Hard byte cap (`4 MiB`) enforced when reading workspace metadata files in
+/// [`PluginService::dependents`].
+const MAX_DEPENDENTS_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Report of workspace resources (connections, jobs, and active/paused scans) referencing a plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct PluginDependentsReport {
+    /// Sorted identifiers of `connections/*.toml` profiles referencing this plugin.
+    pub connection_ids: Vec<String>,
+    /// Sorted identifiers of `jobs/*.toml` templates referencing affected connections or this exporter.
+    pub job_ids: Vec<String>,
+    /// Sorted ULIDs of active or paused scans referencing this plugin (connector, analyzer, or engine).
+    pub active_or_paused_scan_ulids: Vec<String>,
+    /// Sanitized diagnostic messages for skipped/corrupt/oversized/symlinked files (zero secrets).
+    pub diagnostics: Vec<String>,
+}
 
 /// Complete localized UI form specification for an installed plugin, including
 /// sanitized current configuration and any detected plaintext secret field paths.
@@ -338,6 +360,437 @@ impl<'a> PluginService<'a> {
             self.store.save_plugin_state(&state)?;
         }
         Ok(removed)
+    }
+
+    /// Uninstalls a plugin module from `plugins/modules/<id>`, cleans its entries from
+    /// `plugins/state.toml`, and optionally deletes `plugins/config/<id>.toml` when
+    /// `purge_config == true`.
+    ///
+    /// Returns `Ok(true)` if `plugins/modules/<id>` existed and was removed, or `Ok(false)`
+    /// when the module directory was already absent (still cleaning any stale state/config).
+    /// Refuses symlinked module or config paths.
+    pub fn uninstall(&self, id: &str, purge_config: bool) -> Result<bool, AppError> {
+        validate_safe_id(id)?;
+        let module_dir = self.store.paths().plugins_modules_dir().join(id);
+        let module_exists = match fs::symlink_metadata(&module_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::InvalidInput(format!(
+                        "refusing to uninstall symlinked plugin module '{id}'"
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(AppError::InvalidInput(format!(
+                        "plugin module path '{id}' is not a directory"
+                    )));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(AppError::Io(err)),
+        };
+
+        let config_path = if purge_config {
+            let path = self.store.paths().plugin_config_path(id)?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(AppError::InvalidInput(format!(
+                            "refusing to remove symlinked plugin config for '{id}'"
+                        )));
+                    }
+                    Some(path)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(AppError::Io(err)),
+            }
+        } else {
+            None
+        };
+
+        // Clean plugins/state.toml before removing files so an interrupted uninstall never
+        // leaves an enabled/overridden dangling reference.
+        let mut state = self.store.load_plugin_state()?;
+        let enabled_before = state.enabled.len();
+        state.enabled.retain(|existing| existing != id);
+        let disabled_before = state.disabled_extractors.len();
+        state.disabled_extractors.retain(|existing| existing != id);
+        let removed_iso = state.isolation_overrides.remove(id).is_some();
+        let removed_tier = state.extractor_tier_overrides.remove(id).is_some();
+        if state.enabled.len() < enabled_before
+            || state.disabled_extractors.len() < disabled_before
+            || removed_iso
+            || removed_tier
+        {
+            self.store.save_plugin_state(&state)?;
+        }
+
+        if module_exists {
+            fs::remove_dir_all(&module_dir)?;
+        }
+
+        if let Some(path) = config_path {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(AppError::Io(err)),
+            }
+        }
+
+        Ok(module_exists)
+    }
+
+    /// Scans workspace `connections/*.toml`, `jobs/*.toml`, and active/paused scans
+    /// (`scans/index.json`, `scans/<ulid>/meta.json`, `scans/<ulid>/scan_spec.json`) to find
+    /// all resources referencing `plugin_id`.
+    ///
+    /// Resilient by design: enforces `O_NOFOLLOW` symlink rejection and a `4 MiB` per-file byte
+    /// limit; corrupt, oversized, or symlinked files are recorded as sanitized entries in
+    /// `diagnostics` without failing the call or leaking secrets.
+    #[allow(clippy::too_many_lines)]
+    pub fn dependents(&self, plugin_id: &str) -> Result<PluginDependentsReport, AppError> {
+        validate_safe_id(plugin_id)?;
+
+        let mut connection_ids = BTreeSet::new();
+        let mut job_ids = BTreeSet::new();
+        let mut active_or_paused_scan_ulids = BTreeSet::new();
+        let mut diagnostics = Vec::new();
+
+        let exporter_formats = self.resolve_exporter_formats_for_dependents(plugin_id);
+
+        // 1. Scan connections/*.toml
+        let connections_dir = self.store.paths().connections_dir();
+        if connections_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&connections_dir)
+        {
+            let mut paths: Vec<PathBuf> =
+                entries.filter_map(Result::ok).map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                    continue;
+                }
+                let label = file_label(&path);
+                let text = match read_nofollow_bounded_utf8(&path, MAX_DEPENDENTS_FILE_BYTES) {
+                    Ok(t) => t,
+                    Err(reason) => {
+                        diagnostics.push(sanitize_error_or_detail_text(&format!(
+                            "connections/{label}: {reason}"
+                        )));
+                        continue;
+                    }
+                };
+                match toml::from_str::<ConnectionConfig>(&text) {
+                    Ok(conn) => {
+                        if conn.plugin_id == plugin_id {
+                            connection_ids.insert(conn.id);
+                        }
+                    }
+                    Err(err) => {
+                        diagnostics.push(format_toml_parse_diagnostic(
+                            &format!("connections/{label}"),
+                            &err,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2. Scan jobs/*.toml
+        let jobs_dir = self.store.paths().jobs_dir();
+        if jobs_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&jobs_dir)
+        {
+            let mut paths: Vec<PathBuf> =
+                entries.filter_map(Result::ok).map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                    continue;
+                }
+                let label = file_label(&path);
+                let text = match read_nofollow_bounded_utf8(&path, MAX_DEPENDENTS_FILE_BYTES) {
+                    Ok(t) => t,
+                    Err(reason) => {
+                        diagnostics.push(sanitize_error_or_detail_text(&format!(
+                            "jobs/{label}: {reason}"
+                        )));
+                        continue;
+                    }
+                };
+                let job = match toml::from_str::<JobConfig>(&text) {
+                    Ok(j) => j,
+                    Err(err) => {
+                        diagnostics
+                            .push(format_toml_parse_diagnostic(&format!("jobs/{label}"), &err));
+                        continue;
+                    }
+                };
+
+                let mut matched = false;
+                if let Some(cid) = job.connection_id.as_deref() {
+                    if connection_ids.contains(cid) {
+                        matched = true;
+                    } else if looks_like_external_toml_path(cid) {
+                        let ext_path = expand_tilde(cid);
+                        match read_nofollow_bounded_utf8(&ext_path, MAX_DEPENDENTS_FILE_BYTES) {
+                            Ok(ext_text) => match toml::from_str::<ConnectionConfig>(&ext_text) {
+                                Ok(ext_conn) => {
+                                    if ext_conn.plugin_id == plugin_id {
+                                        matched = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    diagnostics.push(format_toml_parse_diagnostic(
+                                        &format!("jobs/{label} external connection"),
+                                        &err,
+                                    ));
+                                }
+                            },
+                            Err(reason) => {
+                                diagnostics.push(sanitize_error_or_detail_text(&format!(
+                                    "jobs/{label} external connection: {reason}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                if !matched
+                    && let Some(fmt) = job.export_format.as_deref()
+                    && exporter_formats
+                        .iter()
+                        .any(|ef| ef.eq_ignore_ascii_case(fmt))
+                {
+                    matched = true;
+                }
+                if matched {
+                    job_ids.insert(job.id);
+                }
+            }
+        }
+
+        // 3. Scan scans/index.json and active/paused scan directories
+        let mut candidate_ulids = BTreeSet::new();
+        let mut index_active_ulids = BTreeSet::new();
+        let mut known_terminal_ulids = BTreeSet::new();
+
+        let index_path = self.store.paths().scan_index_file();
+        if fs::symlink_metadata(&index_path).is_ok() {
+            match read_nofollow_bounded_utf8(&index_path, MAX_DEPENDENTS_FILE_BYTES) {
+                Ok(text) => match serde_json::from_str::<ScanIndex>(&text) {
+                    Ok(index) => {
+                        for entry in index.entries {
+                            if let Err(err) = self.store.paths().scan_dir(&entry.scan_ulid) {
+                                diagnostics.push(sanitize_error_or_detail_text(&format!(
+                                    "scans/index.json: skipping invalid scan_ulid ({err})"
+                                )));
+                                continue;
+                            }
+                            if is_active_or_paused(entry.status) {
+                                index_active_ulids.insert(entry.scan_ulid.clone());
+                                candidate_ulids.insert(entry.scan_ulid);
+                            } else {
+                                known_terminal_ulids.insert(entry.scan_ulid);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        diagnostics.push(format_json_parse_diagnostic("scans/index.json", &err));
+                    }
+                },
+                Err(reason) => {
+                    diagnostics.push(sanitize_error_or_detail_text(&format!(
+                        "scans/index.json: {reason}"
+                    )));
+                }
+            }
+        }
+
+        let scans_dir = self.store.paths().scans_dir();
+        if scans_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&scans_dir)
+        {
+            let mut dir_entries: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_str().map(str::to_owned)?;
+                    Some((name, entry.path()))
+                })
+                .collect();
+            dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (name, path) in dir_entries {
+                if name.starts_with('.') || known_terminal_ulids.contains(&name) {
+                    continue;
+                }
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        diagnostics.push(sanitize_error_or_detail_text(&format!(
+                            "scans/{name}: refusing to follow symbolic link"
+                        )));
+                    }
+                    Ok(meta) if meta.file_type().is_dir() => {
+                        candidate_ulids.insert(name);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        diagnostics.push(sanitize_error_or_detail_text(&format!(
+                            "scans/{name}: metadata failed ({err})"
+                        )));
+                    }
+                }
+            }
+        }
+
+        for ulid in candidate_ulids {
+            let entry_dir = match self.store.paths().scan_dir(&ulid) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    diagnostics.push(sanitize_error_or_detail_text(&format!(
+                        "scans: skipping invalid scan_ulid ({err})"
+                    )));
+                    continue;
+                }
+            };
+            if let Ok(dir_meta) = fs::symlink_metadata(&entry_dir)
+                && dir_meta.file_type().is_symlink()
+            {
+                diagnostics.push(sanitize_error_or_detail_text(&format!(
+                    "scans/{ulid}: refusing to follow symbolic link"
+                )));
+                continue;
+            }
+            let meta_path = entry_dir.join("meta.json");
+            let mut scan_is_active = false;
+            let mut matched = false;
+
+            if fs::symlink_metadata(&meta_path).is_ok() {
+                match read_nofollow_bounded_utf8(&meta_path, MAX_DEPENDENTS_FILE_BYTES) {
+                    Ok(text) => match serde_json::from_str::<ScanMeta>(&text) {
+                        Ok(meta) => {
+                            if !is_active_or_paused(meta.status) {
+                                continue;
+                            }
+                            scan_is_active = true;
+                            if meta
+                                .active_analyzers
+                                .iter()
+                                .any(|a| a.plugin_id == plugin_id)
+                                || meta.active_engines.iter().any(|e| e.plugin_id == plugin_id)
+                            {
+                                matched = true;
+                            }
+                        }
+                        Err(err) => {
+                            diagnostics.push(format_json_parse_diagnostic(
+                                &format!("scans/{ulid}/meta.json"),
+                                &err,
+                            ));
+                            // Still inspect scan_spec.json below when meta.json is corrupt.
+                            scan_is_active = true;
+                        }
+                    },
+                    Err(reason) => {
+                        diagnostics.push(sanitize_error_or_detail_text(&format!(
+                            "scans/{ulid}/meta.json: {reason}"
+                        )));
+                        scan_is_active = true;
+                    }
+                }
+            } else if index_active_ulids.contains(&ulid) {
+                diagnostics.push(format!(
+                    "scans/{ulid}/meta.json: missing for active/paused index entry"
+                ));
+                scan_is_active = true;
+            }
+
+            if !scan_is_active {
+                continue;
+            }
+
+            let spec_path = entry_dir.join(ads_config::SCAN_SPEC_FILE_NAME);
+            if fs::symlink_metadata(&spec_path).is_ok() {
+                match read_nofollow_bounded_utf8(&spec_path, MAX_DEPENDENTS_FILE_BYTES) {
+                    Ok(text) => match serde_json::from_str::<ScanSpec>(&text) {
+                        Ok(spec) => {
+                            if let ScanSpecSource::Connector {
+                                plugin_id: spec_pid,
+                                ..
+                            } = spec.source
+                                && spec_pid == plugin_id
+                            {
+                                matched = true;
+                            }
+                        }
+                        Err(err) => {
+                            diagnostics.push(format_json_parse_diagnostic(
+                                &format!("scans/{ulid}/scan_spec.json"),
+                                &err,
+                            ));
+                        }
+                    },
+                    Err(reason) => {
+                        diagnostics.push(sanitize_error_or_detail_text(&format!(
+                            "scans/{ulid}/scan_spec.json: {reason}"
+                        )));
+                    }
+                }
+            }
+
+            if matched {
+                active_or_paused_scan_ulids.insert(ulid);
+            }
+        }
+
+        Ok(PluginDependentsReport {
+            connection_ids: connection_ids.into_iter().collect(),
+            job_ids: job_ids.into_iter().collect(),
+            active_or_paused_scan_ulids: active_or_paused_scan_ulids.into_iter().collect(),
+            diagnostics,
+        })
+    }
+
+    fn resolve_exporter_formats_for_dependents(self, plugin_id: &str) -> BTreeSet<String> {
+        let mut formats = BTreeSet::new();
+        let manifest_path = self
+            .store
+            .paths()
+            .plugins_modules_dir()
+            .join(plugin_id)
+            .join("manifest.toml");
+        if let Ok(core_ver) = host_core_version()
+            && let Ok(text) = read_nofollow_bounded_utf8(&manifest_path, MAX_DEPENDENTS_FILE_BYTES)
+            && let Ok(manifest) = PluginManifest::from_toml_str(&text, &core_ver)
+        {
+            if manifest.kind != PluginKind::Exporter {
+                return formats;
+            }
+            formats.insert(plugin_id.to_owned());
+            for cap in &manifest.capabilities {
+                if let Some(fmt) = cap
+                    .strip_prefix("exporter:")
+                    .or_else(|| cap.strip_prefix("format:"))
+                    && !fmt.is_empty()
+                {
+                    formats.insert(fmt.to_owned());
+                }
+            }
+            if let Some(stripped) = plugin_id.strip_prefix("ads-exporter-")
+                && !stripped.is_empty()
+            {
+                formats.insert(stripped.to_owned());
+            }
+            return formats;
+        }
+        // Fallback when manifest is absent or plugin is uninstalled: match explicit `ads-exporter-<fmt>`
+        // convention and `plugin_id` (consistent with `infer_format_from_plugin_id`).
+        formats.insert(plugin_id.to_owned());
+        if let Some(stripped) = plugin_id.strip_prefix("ads-exporter-")
+            && !stripped.is_empty()
+        {
+            formats.insert(stripped.to_owned());
+        }
+        formats
     }
 
     /// Updates `isolation_overrides` for an installed plugin in `plugins/state.toml`,
@@ -1150,6 +1603,92 @@ fn sanitize_config_value(
     }
 }
 
+fn file_label(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || String::from("<unknown>"),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+fn looks_like_external_toml_path(raw: &str) -> bool {
+    raw.contains('/')
+        || raw.contains('\\')
+        || raw.starts_with('.')
+        || raw.starts_with('~')
+        || Path::new(raw)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+}
+
+const fn is_active_or_paused(status: ScanLifecycleState) -> bool {
+    matches!(
+        status,
+        ScanLifecycleState::Running
+            | ScanLifecycleState::Paused { .. }
+            | ScanLifecycleState::Interrupted { .. }
+            | ScanLifecycleState::Resumed { .. }
+    )
+}
+
+fn read_nofollow_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let lmeta = fs::symlink_metadata(path).map_err(|err| format!("metadata failed: {err}"))?;
+    if lmeta.file_type().is_symlink() {
+        return Err(String::from("refusing to follow symbolic link"));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(String::from("not a regular file"));
+    }
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if lmeta.len() > max_u64 {
+        return Err(format!("exceeds maximum size of {max_bytes} bytes"));
+    }
+
+    // Opens with `O_NOFOLLOW | O_NONBLOCK` on Unix and re-verifies `file.metadata()?.is_file()`
+    // on the opened descriptor to eliminate symlink / FIFO TOCTOU races without `unsafe`.
+    let reader = FsFileReader::open_nofollow(path).map_err(|err| format!("open failed: {err}"))?;
+    if reader.len() > max_u64 {
+        return Err(format!("exceeds maximum size of {max_bytes} bytes"));
+    }
+
+    let expected = usize::try_from(reader.len()).unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity(expected.min(max_bytes));
+    let mut offset = 0u64;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read_at(offset, &mut chunk)
+            .map_err(|err| format!("read failed: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(n) > max_bytes {
+            return Err(format!("exceeds maximum size of {max_bytes} bytes"));
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        offset = offset.saturating_add(n as u64);
+    }
+    String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))
+}
+
+fn format_toml_parse_diagnostic(label: &str, err: &toml::de::Error) -> String {
+    match err.span() {
+        Some(span) => format!(
+            "{label}: invalid TOML (parse/validation error at byte {})",
+            span.start
+        ),
+        None => format!("{label}: invalid TOML (parse/validation error)"),
+    }
+}
+
+fn format_json_parse_diagnostic(label: &str, err: &serde_json::Error) -> String {
+    format!(
+        "{label}: invalid JSON ({:?} at line {}, column {})",
+        err.classify(),
+        err.line(),
+        err.column()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1445,5 +1984,162 @@ category = "file_object"
         assert_eq!(spec.description.as_deref(), Some("S3 connector"));
         assert_eq!(spec.current_config, json!({}));
         assert_eq!(spec.plaintext_secret_fields, Vec::<String>::new());
+    }
+
+    #[test]
+    fn uninstall_removes_module_cleans_state_and_respects_purge_config() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+
+        let manifest = br#"
+id = "ads-extractor-removable"
+version = "1.0.0"
+kind = "extractor"
+abi = "native-c-abi"
+license = "Apache-2.0"
+requires_core = ">=0.1.0"
+capabilities = ["extract:demo"]
+description = "Removable extractor"
+
+[extractor]
+format_name = "demo"
+is_container = false
+supports_fast_scan = true
+requires_random_access = false
+"#;
+        install_test_plugin(
+            &store,
+            &sk,
+            "ads-extractor-removable",
+            "extractor",
+            manifest,
+            b"{}",
+            b"plugin-name = Removable\n",
+        );
+
+        let mut state = store.load_plugin_state().expect("load state");
+        state.enabled.push(String::from("ads-extractor-removable"));
+        state.enabled.push(String::from("other-plugin"));
+        state.isolation_overrides.insert(
+            String::from("ads-extractor-removable"),
+            IsolationOverride::OutOfProcess,
+        );
+        state
+            .disabled_extractors
+            .push(String::from("ads-extractor-removable"));
+        state.extractor_tier_overrides.insert(
+            String::from("ads-extractor-removable"),
+            ads_config::ExtractorTierSetting::PluginNative,
+        );
+        store.save_plugin_state(&state).expect("save state");
+        store
+            .save_plugin_config_raw("ads-extractor-removable", "threads = 2\n")
+            .expect("save config");
+
+        let service = PluginService::new(&store);
+        // Uninstall without purging config removes module and cleans state.toml, keeps config.
+        assert!(
+            service
+                .uninstall("ads-extractor-removable", false)
+                .expect("uninstall keep config")
+        );
+        assert!(
+            !store
+                .paths()
+                .plugins_modules_dir()
+                .join("ads-extractor-removable")
+                .exists()
+        );
+        let state_after = store.load_plugin_state().expect("state after uninstall");
+        assert_eq!(state_after.enabled, vec![String::from("other-plugin")]);
+        assert!(
+            !state_after
+                .isolation_overrides
+                .contains_key("ads-extractor-removable")
+        );
+        assert_eq!(state_after.disabled_extractors, Vec::<String>::new());
+        assert!(
+            !state_after
+                .extractor_tier_overrides
+                .contains_key("ads-extractor-removable")
+        );
+        assert!(
+            store
+                .load_plugin_config_raw("ads-extractor-removable")
+                .expect("load kept config")
+                .is_some()
+        );
+
+        // Second uninstall with purge_config == true returns Ok(false) (module already absent)
+        // and deletes the leftover config file.
+        assert!(
+            !service
+                .uninstall("ads-extractor-removable", true)
+                .expect("idempotent uninstall purge config")
+        );
+        assert!(
+            store
+                .load_plugin_config_raw("ads-extractor-removable")
+                .expect("load purged config")
+                .is_none()
+        );
+
+        // Invalid plugin ID rejected.
+        assert!(matches!(
+            service.uninstall("../escape", true),
+            Err(AppError::Config(ConfigError::InvalidId { .. }))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_refuses_symlinked_module_dir_or_config_file() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+        let outside_dir = tmp.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        fs::write(outside_dir.join("keep.txt"), b"important").expect("write outside file");
+
+        let link_module = store.paths().plugins_modules_dir().join("evil-mod");
+        symlink(&outside_dir, &link_module).expect("symlink module dir");
+
+        let service = PluginService::new(&store);
+        let err = service
+            .uninstall("evil-mod", false)
+            .expect_err("must reject symlinked module dir");
+        assert!(matches!(err, AppError::InvalidInput(_)));
+        assert!(outside_dir.join("keep.txt").is_file());
+
+        let outside_cfg = tmp.path().join("outside.toml");
+        fs::write(&outside_cfg, b"key = 1\n").expect("write outside cfg");
+        let cfg_dir = store.paths().plugins_module_config_dir();
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        symlink(&outside_cfg, cfg_dir.join("evil-cfg.toml")).expect("symlink cfg");
+
+        let err2 = service
+            .uninstall("evil-cfg", true)
+            .expect_err("must reject symlinked config file");
+        assert!(matches!(err2, AppError::InvalidInput(_)));
+        assert!(outside_cfg.is_file());
+    }
+
+    #[test]
+    fn is_active_or_paused_includes_interrupted_scans() {
+        assert!(is_active_or_paused(ScanLifecycleState::Running));
+        assert!(is_active_or_paused(ScanLifecycleState::Paused { epoch: 0 }));
+        assert!(is_active_or_paused(ScanLifecycleState::Interrupted {
+            epoch: 1
+        }));
+        assert!(is_active_or_paused(ScanLifecycleState::Resumed {
+            epoch: 1
+        }));
+        assert!(!is_active_or_paused(ScanLifecycleState::Completed));
+        assert!(!is_active_or_paused(ScanLifecycleState::Cancelled));
+        assert!(!is_active_or_paused(ScanLifecycleState::Failed));
     }
 }

@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const DEFAULT_EVENT_TICK_INTERVAL: Duration = Duration::from_millis(150);
 
+/// Exponential moving average smoothing factor (`alpha = 0.25`) for live throughput telemetry.
+pub const EMA_ALPHA: f64 = 0.25;
+
 /// Input data source specification for starting a new scan.
 pub enum ScanSource {
     /// Local filesystem discovery via [`FsDataSource`](ads_flow::FsDataSource).
@@ -39,7 +42,12 @@ pub enum ScanSource {
     Connector {
         /// Connection profile identifier or explicit `.toml` file path.
         connection_id: String,
+        /// Optional per-scan narrowing scope override (`selected_roots`).
+        scope_override: Option<ads_config::ConnectorScopeOverride>,
     },
+    /// Retry strictly the `ObjectStatus::Errored` objects from a previous scan
+    /// (requires [`StartScanOptions::retry_errored_from_scan`]).
+    RetryErrored,
 }
 
 impl fmt::Debug for ScanSource {
@@ -52,10 +60,15 @@ impl fmt::Debug for ScanSource {
                 .debug_struct("Custom")
                 .field("targets", targets)
                 .finish_non_exhaustive(),
-            Self::Connector { connection_id } => f
+            Self::Connector {
+                connection_id,
+                scope_override,
+            } => f
                 .debug_struct("Connector")
                 .field("connection_id", connection_id)
+                .field("scope_override", scope_override)
                 .finish(),
+            Self::RetryErrored => f.write_str("RetryErrored"),
         }
     }
 }
@@ -210,6 +223,19 @@ pub struct StartScanOptions {
     pub export_out: Option<PathBuf>,
     /// Whether automatic post-scan export includes 64-character hex `value_hmac` (default `false`).
     pub export_include_value_hmac: bool,
+    /// Optional human-readable display name persisted in `ScanMeta` and `ScanIndexEntry`.
+    pub display_name: Option<String>,
+    /// Per-scan list of `.adspack` identifiers disabled for this scan without mutating [`crate::Workspace`].
+    pub disabled_packs: Vec<String>,
+    /// Optional per-scan OCR toggle (`Some(false)` strips OCR extractors; `Some(true)` requires an active OCR extractor).
+    pub ocr_enabled: Option<bool>,
+    /// Optional resource/concurrency load profile (`Background`, `Normal`, `Max`); explicit `io_threads`/`cpu_threads`/`memory_profile` take precedence.
+    pub load_profile: Option<ads_config::ScanLoadProfile>,
+    /// Optional parent scan ULID whose `ObjectStatus::Errored` objects should be retried (requires [`ScanSource::RetryErrored`]).
+    pub retry_errored_from_scan: Option<String>,
+    /// When `true`, bypasses workspace `allowlist.toml` `ignored_paths` during discovery and
+    /// `ignored_values` during automatic post-scan export (`false` by default).
+    pub ignore_allowlist: bool,
 }
 
 impl Default for StartScanOptions {
@@ -238,6 +264,12 @@ impl Default for StartScanOptions {
             export_format: None,
             export_out: None,
             export_include_value_hmac: false,
+            display_name: None,
+            disabled_packs: Vec::new(),
+            ocr_enabled: None,
+            load_profile: None,
+            retry_errored_from_scan: None,
+            ignore_allowlist: false,
         }
     }
 }
@@ -274,6 +306,12 @@ impl fmt::Debug for StartScanOptions {
             .field("export_format", &self.export_format)
             .field("export_out", &self.export_out)
             .field("export_include_value_hmac", &self.export_include_value_hmac)
+            .field("display_name", &self.display_name)
+            .field("disabled_packs", &self.disabled_packs)
+            .field("ocr_enabled", &self.ocr_enabled)
+            .field("load_profile", &self.load_profile)
+            .field("retry_errored_from_scan", &self.retry_errored_from_scan)
+            .field("ignore_allowlist", &self.ignore_allowlist)
             .finish()
     }
 }
@@ -319,6 +357,14 @@ pub struct ResumeScanOptions {
     pub export_out: Option<PathBuf>,
     /// Whether automatic post-scan export includes 64-character hex `value_hmac` (default `false`).
     pub export_include_value_hmac: bool,
+    /// Optional OCR toggle override on resume (`None` inherits `scan_spec.json`; when `None` and
+    /// `extractor_registry` is explicitly provided, the supplied registry is used as-is without
+    /// applying `spec.ocr_enabled`).
+    pub ocr_enabled: Option<bool>,
+    /// Optional load profile override on resume (`None` inherits `scan_spec.json`); explicit `io_threads`/`cpu_threads`/`memory_profile` take precedence.
+    pub load_profile: Option<ads_config::ScanLoadProfile>,
+    /// When `true`, bypasses workspace `allowlist.toml` `ignored_values` during automatic post-scan export (`false` by default).
+    pub ignore_allowlist: bool,
 }
 
 impl Default for ResumeScanOptions {
@@ -343,6 +389,9 @@ impl Default for ResumeScanOptions {
             export_format: None,
             export_out: None,
             export_include_value_hmac: false,
+            ocr_enabled: None,
+            load_profile: None,
+            ignore_allowlist: false,
         }
     }
 }
@@ -372,6 +421,9 @@ impl fmt::Debug for ResumeScanOptions {
             .field("export_format", &self.export_format)
             .field("export_out", &self.export_out)
             .field("export_include_value_hmac", &self.export_include_value_hmac)
+            .field("ocr_enabled", &self.ocr_enabled)
+            .field("load_profile", &self.load_profile)
+            .field("ignore_allowlist", &self.ignore_allowlist)
             .finish()
     }
 }
@@ -388,7 +440,20 @@ pub enum ScanEvent {
         epoch: u32,
     },
     /// Periodic live telemetry tick emitted without busy-looping.
-    ProgressTick(ScanProgressSnapshot),
+    ProgressTick {
+        /// Point-in-time discovery counters, active objects, and weighted progress.
+        #[serde(flatten)]
+        snapshot: ScanProgressSnapshot,
+        /// Smoothed EMA scan throughput in bytes/sec (clamped finite `>= 0.0`).
+        #[serde(default)]
+        bytes_per_sec: f64,
+        /// Smoothed EMA scan throughput in files/sec (clamped finite `>= 0.0`).
+        #[serde(default)]
+        files_per_sec: f64,
+        /// Estimated remaining time in seconds (`None` when speed is `<= 0.0`, non-finite, or total bytes unknown).
+        #[serde(default)]
+        eta_secs: Option<f64>,
+    },
     /// Emitted when `ScanStore::live_index_snapshot().generation` advances.
     IndexUpdated {
         /// New snapshot generation.
@@ -481,6 +546,27 @@ pub struct ScanTraySummary {
     pub total_findings: u64,
     /// Elapsed wall-clock time in milliseconds (frozen upon terminal event).
     pub elapsed_ms: u64,
+    /// Smoothed EMA scan throughput in bytes/sec (`0.0` for non-finite or negative inputs).
+    #[serde(default)]
+    pub bytes_per_sec: f64,
+    /// Smoothed EMA scan throughput in files/sec (`0.0` for non-finite or negative inputs).
+    #[serde(default)]
+    pub files_per_sec: f64,
+    /// Estimated remaining time in seconds (`None` when speed is `<= 0.0`, non-finite, or total bytes unknown).
+    #[serde(default)]
+    pub eta_secs: Option<f64>,
+}
+
+pub(super) fn sanitize_non_negative_rate(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_eta_secs(eta: Option<f64>) -> Option<f64> {
+    eta.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 impl ScanTraySummary {
@@ -494,6 +580,34 @@ impl ScanTraySummary {
         affected_objects: u64,
         total_findings: u64,
         elapsed_ms: u64,
+    ) -> Self {
+        Self::from_snapshot_with_throughput(
+            scan_ulid,
+            state,
+            snapshot,
+            affected_objects,
+            total_findings,
+            elapsed_ms,
+            0.0,
+            0.0,
+            None,
+        )
+    }
+
+    /// Constructs a privacy-safe [`ScanTraySummary`] with smoothed EMA throughput metrics,
+    /// explicitly clamping non-finite (`NaN`/`Inf`) and negative inputs.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_snapshot_with_throughput(
+        scan_ulid: Option<String>,
+        state: ScanLifecycleState,
+        snapshot: &ScanProgressSnapshot,
+        affected_objects: u64,
+        total_findings: u64,
+        elapsed_ms: u64,
+        bytes_per_sec: f64,
+        files_per_sec: f64,
+        eta_secs: Option<f64>,
     ) -> Self {
         let weighted_progress_pct = if snapshot.byte_progress_ratio.is_finite() {
             (snapshot.byte_progress_ratio * 100.0).clamp(0.0, 100.0)
@@ -518,6 +632,9 @@ impl ScanTraySummary {
             active_objects_count: snapshot.active_objects.len(),
             total_findings,
             elapsed_ms,
+            bytes_per_sec: sanitize_non_negative_rate(bytes_per_sec),
+            files_per_sec: sanitize_non_negative_rate(files_per_sec),
+            eta_secs: sanitize_eta_secs(eta_secs),
         }
     }
 }
@@ -539,7 +656,12 @@ mod tests {
                 "started",
             ),
             (
-                ScanEvent::ProgressTick(ScanProgressSnapshot::default()),
+                ScanEvent::ProgressTick {
+                    snapshot: ScanProgressSnapshot::default(),
+                    bytes_per_sec: 1024.5,
+                    files_per_sec: 3.25,
+                    eta_secs: Some(12.0),
+                },
                 "progress_tick",
             ),
             (

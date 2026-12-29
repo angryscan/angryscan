@@ -75,6 +75,8 @@ fn make_config(spill_threshold_bytes: usize) -> ScanStoreConfig {
         trigger: ads_store::ScanTrigger::default(),
         active_analyzers: Vec::new(),
         active_engines: Vec::new(),
+        display_name: None,
+        retry_of_scan_ulid: None,
     }
 }
 
@@ -354,6 +356,7 @@ fn setup_crash_epoch0_before_watermark(
         total_bytes: 10 * MIB,
         findings_count: 2,
         epoch: 0,
+        ..GiantFileCheckpoint::default()
     };
     store
         .record_giant_file_checkpoint(&giant_cp)
@@ -487,6 +490,7 @@ fn clean_pause_flushes_runs_before_paused_and_merges_across_epochs() {
         total_bytes: 2 * MIB,
         findings_count: 1,
         epoch: 0,
+        ..GiantFileCheckpoint::default()
     };
     store
         .record_giant_file_checkpoint(&cp0)
@@ -640,6 +644,7 @@ fn quota_accounting_multi_detector_hmac_and_multi_epoch_giant_crash_recovery() {
             total_bytes: 3 * MIB,
             findings_count: 2,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         };
         store.record_giant_file_checkpoint(&cp0).expect("cp0");
         store
@@ -722,6 +727,7 @@ fn resume_after_discard_staged_object_preserves_epoch1_findings() {
             total_bytes: 2 * MIB,
             findings_count: 1,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         };
         store.record_giant_file_checkpoint(&cp0).expect("cp0");
         store
@@ -1369,6 +1375,7 @@ fn failed_scan_resume_recovers_runs_rolls_back_pending_giant_and_clears_finished
             total_bytes: 4 * MIB,
             findings_count: 1,
             epoch: 0,
+            ..GiantFileCheckpoint::default()
         })
         .expect("giant cp");
     store

@@ -583,7 +583,7 @@ fn scan_session_events_pause_resume_and_discovery_checkpoint() {
     assert!(
         events
             .iter()
-            .any(|e| matches!(e, ScanEvent::ProgressTick(_))),
+            .any(|e| matches!(e, ScanEvent::ProgressTick { .. })),
         "expected ProgressTick events, got {events:?}"
     );
     assert!(
@@ -1384,6 +1384,7 @@ fn profile_user_signatures_affect_fingerprint_and_hot_reload() {
             boundary_mode: UserSigBoundarySetting::WholeWord,
             case_insensitive: false,
             mask_default: MaskConfig::redact('*'),
+            enabled: true,
         }],
         ..ScanProfileConfig::default()
     };
@@ -1475,16 +1476,16 @@ fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
         ScanLifecycleState::Paused { epoch: 0 }
     );
 
-    // 2. Plan fingerprint mismatch after profile change must fail BEFORE mutating meta/WAL.
-    let other_profile = ScanProfileConfig {
-        id: String::from("other"),
-        disabled_detectors: vec![String::from("test.inn")],
-        ..ScanProfileConfig::default()
-    };
+    // 2. Plan fingerprint mismatch (e.g. mutated scan_spec.profile_snapshot) must fail BEFORE mutating meta/WAL.
+    let orig_spec = ws
+        .store()
+        .load_scan_spec(&scan_ulid)
+        .expect("load scan_spec");
+    let mut tampered_spec = orig_spec.clone();
+    tampered_spec.profile_snapshot.disabled_detectors = vec![String::from("test.inn")];
     ws.store()
-        .save_profile(&other_profile)
-        .expect("save profile");
-    ws.reload_profile("other").expect("reload other");
+        .save_scan_spec(&scan_ulid, &tampered_spec)
+        .expect("save tampered spec");
     let fp_err = resume_scan(&ws, &scan_ulid, ResumeScanOptions::default());
     assert!(matches!(fp_err, Err(AppError::InvalidInput(_))));
     let meta_after_fp = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
@@ -1494,12 +1495,10 @@ fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
         ScanLifecycleState::Paused { epoch: 0 }
     );
 
-    // Restore original profile, open workspace with empty keyring -> missing key check before mutation.
+    // Restore original scan_spec, open workspace with empty keyring -> missing key check before mutation.
     ws.store()
-        .save_profile(&ScanProfileConfig::default())
-        .expect("save default profile");
-    ws.reload_profile(&ScanProfileConfig::default().id)
-        .expect("restore profile");
+        .save_scan_spec(&scan_ulid, &orig_spec)
+        .expect("restore scan_spec");
     let mut no_key_opts = WorkspaceOpenOptions::portable(&ws_dir);
     no_key_opts.pack_discovery.env_packs_dir_override = Some(None);
     no_key_opts.pack_discovery.binary_packs_dir_override = Some(None);
@@ -1571,6 +1570,7 @@ fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             },
             UserSignatureConfig {
                 key: String::from("user.crit"),
@@ -1579,6 +1579,7 @@ fn profile_disabled_categories_and_min_severity_filter_plan_and_fingerprint() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             },
         ],
         ..ScanProfileConfig::default()
@@ -2235,6 +2236,8 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
                 trigger: ScanTrigger::Manual,
                 active_analyzers: Vec::new(),
                 active_engines: Vec::new(),
+                display_name: None,
+                retry_of_scan_ulid: None,
             },
             Arc::clone(ws.governor()),
         )
@@ -2259,6 +2262,9 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
                     distinct_spill_threshold_bytes: 1_048_576,
                     job_id: None,
                     trigger: ScanTrigger::Manual,
+                    disabled_packs: Vec::new(),
+                    ocr_enabled: None,
+                    load_profile: None,
                 },
             )
             .expect("save scan_spec");
@@ -2280,6 +2286,8 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
             plugin_id: String::from("ads.connector.s3"),
             connection_id: String::from("prod"),
             config_redacted: serde_json::json!({"bucket": "test"}),
+            scope_override: None,
+            exclude_globs: Vec::new(),
         },
     );
     assert!(matches!(
@@ -2514,6 +2522,8 @@ fn reconcile_interrupted_scans_rebuilds_index_preserves_targets_and_skips_active
                 trigger: ScanTrigger::Manual,
                 active_analyzers: Vec::new(),
                 active_engines: Vec::new(),
+                display_name: None,
+                retry_of_scan_ulid: None,
             },
             Arc::clone(ws.governor()),
         )
@@ -2549,6 +2559,9 @@ fn reconcile_interrupted_scans_rebuilds_index_preserves_targets_and_skips_active
                 distinct_spill_threshold_bytes: 1_048_576,
                 job_id: None,
                 trigger: ScanTrigger::Manual,
+                disabled_packs: Vec::new(),
+                ocr_enabled: None,
+                load_profile: None,
             },
         )
         .expect("save spec");
@@ -2949,6 +2962,8 @@ fn reconcile_interrupted_scans_syncs_stale_index_entry_when_meta_already_non_act
             trigger: ScanTrigger::Manual,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         Arc::clone(ws.governor()),
     )
@@ -4144,6 +4159,7 @@ fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: true,
                 mask_default: MaskConfig::keep_first(4, '#'),
+                enabled: true,
             },
             UserRegexConfig {
                 key: String::from("user.dept_code"),
@@ -4152,6 +4168,7 @@ fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact('*'),
+                enabled: true,
             },
             UserRegexConfig {
                 key: String::from("user.badge_lbl"),
@@ -4160,6 +4177,7 @@ fn profile_user_regexes_scan_reveal_mask_manifest_and_fingerprint_stability() {
                 boundary_mode: UserSigBoundarySetting::WholeWord,
                 case_insensitive: false,
                 mask_default: MaskConfig::redact_label(),
+                enabled: true,
             },
         ],
         ..ScanProfileConfig::default()
@@ -5243,6 +5261,8 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
             trigger: ads_app::ScanTrigger::Cli,
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         },
         Arc::clone(ws.governor()),
     )

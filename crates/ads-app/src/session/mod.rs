@@ -6,6 +6,7 @@ mod sink;
 mod spec;
 mod types;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ads_config::ScanLoadProfile;
 use ads_detect::AnalyzerBackend;
 use ads_export::{
     ExportFormat, ExportFormatSelector, ExportGroupBy, ExporterRegistry, PostScanExportOptions,
@@ -30,12 +32,13 @@ use ads_types::{IncludeRawValues, ReadPlan, Severity};
 use ads_validate::CustomValidator;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
+use crate::allowlist_index::CompiledAllowlist;
 use crate::error::AppError;
 use crate::fingerprint::{
     ActiveValidatorFingerprintMeta, collect_active_analyzer_fingerprint_meta,
     compute_profile_plan_fingerprint_with_plugins, detector_manifest_from_plan,
 };
-use crate::view::OpenedScan;
+use crate::view::{OpenedScan, workspace_store_allowlist_loader};
 use crate::workspace::Workspace;
 
 use events::{
@@ -43,17 +46,19 @@ use events::{
     run_event_observer,
 };
 use sink::{CoordinatedSink, StoreCreateParams, build_sinks};
-pub(crate) use spec::labels_from_spec;
 use spec::{
     StartScanSpecArgs, index_entry_from_meta, persist_start_scan_metadata,
-    resolve_resume_runtime_overrides, resolve_resume_source, resolve_scan_source_with_spec,
-    resolve_start_run_options,
+    resolve_resume_runtime_overrides, resolve_resume_source, resolve_retry_errored_source,
+    resolve_scan_source_with_spec, resolve_start_run_options, validate_optional_display_name,
+    validate_retryable_spec_source,
 };
+pub use spec::{apply_job_options_to_start_options, prepare_scan_from_job};
+pub(crate) use spec::{labels_from_spec, read_plan_for_profile};
 use types::DEFAULT_EVENT_TICK_INTERVAL;
 
 pub use types::{
-    IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome, ScanSource,
-    ScanTraySummary, StallTimeoutOverride, StartScanOptions,
+    EMA_ALPHA, IncrementalMode, ResumeScanOptions, ScanEvent, ScanOutputTarget, ScanRunOutcome,
+    ScanSource, ScanTraySummary, StallTimeoutOverride, StartScanOptions,
 };
 
 /// Active reactive scan session running [`ScanPipeline`] on a dedicated coordinator OS thread.
@@ -67,6 +72,7 @@ pub struct ScanSession {
     scan_ulid: Option<String>,
     scan_dir: Option<PathBuf>,
     store: Option<Arc<ads_store::ScanStore>>,
+    workspace_store: ads_config::WorkspaceStore,
     targets: Vec<String>,
     started_instant: Instant,
     finished_elapsed_ms: Arc<AtomicU64>,
@@ -143,6 +149,9 @@ impl ScanSession {
             scan_ulid.clone(),
             self.targets.clone(),
             Arc::clone(store),
+            Some(workspace_store_allowlist_loader(
+                self.workspace_store.clone(),
+            )),
         ))
     }
 
@@ -173,9 +182,9 @@ impl ScanSession {
     ///   already return `true` while `tray_summary().state` is still `Running` or `Resumed`.
     #[must_use]
     pub fn tray_summary(&self) -> ScanTraySummary {
-        let state = {
+        let (state, bytes_per_sec, files_per_sec, eta_secs) = {
             let guard = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-            match &guard.terminal_event {
+            let state = match &guard.terminal_event {
                 Some(ScanEvent::Completed { .. }) => ScanLifecycleState::Completed,
                 Some(ScanEvent::Paused { epoch, .. }) => {
                     ScanLifecycleState::Paused { epoch: *epoch }
@@ -186,7 +195,13 @@ impl ScanSession {
                     epoch: self.epoch(),
                 },
                 _ => ScanLifecycleState::Running,
-            }
+            };
+            (
+                state,
+                guard.last_bytes_per_sec,
+                guard.last_files_per_sec,
+                guard.last_eta_secs,
+            )
         };
         let snapshot = self.telemetry.snapshot();
         let (affected_objects, total_findings) = self.store.as_ref().map_or((0, 0), |store| {
@@ -194,13 +209,16 @@ impl ScanSession {
             (summary.affected_objects, summary.total_occurrences)
         });
         let elapsed_ms = self.elapsed_ms();
-        ScanTraySummary::from_snapshot(
+        ScanTraySummary::from_snapshot_with_throughput(
             self.scan_ulid.clone(),
             state,
             &snapshot,
             affected_objects,
             total_findings,
             elapsed_ms,
+            bytes_per_sec,
+            files_per_sec,
+            eta_secs,
         )
     }
 
@@ -316,10 +334,124 @@ impl RuntimeScanOverrides {
     }
 }
 
+fn resolve_thread_counts_for_cores(
+    plan: ads_mem::MemoryPlan,
+    load_profile: Option<ScanLoadProfile>,
+    io_threads_override: Option<usize>,
+    cpu_threads_override: Option<usize>,
+    available_cores: usize,
+) -> (usize, usize) {
+    let cores = available_cores.max(1);
+    let (default_io, default_cpu) = match load_profile {
+        None | Some(ScanLoadProfile::Normal) => (plan.io_threads, plan.cpu_threads),
+        Some(ScanLoadProfile::Background) => (1, cores.clamp(1, 2)),
+        Some(ScanLoadProfile::Max) => (plan.io_threads.max(cores), plan.cpu_threads.max(cores)),
+    };
+    (
+        io_threads_override.unwrap_or(default_io),
+        cpu_threads_override.unwrap_or(default_cpu),
+    )
+}
+
+fn resolve_thread_counts(
+    governor: &MemoryGovernor,
+    load_profile: Option<ScanLoadProfile>,
+    io_threads_override: Option<usize>,
+    cpu_threads_override: Option<usize>,
+) -> (usize, usize) {
+    let available_cores =
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    resolve_thread_counts_for_cores(
+        *governor.plan(),
+        load_profile,
+        io_threads_override,
+        cpu_threads_override,
+        available_cores,
+    )
+}
+
+fn apply_ocr_override(
+    overrides: &mut RuntimeScanOverrides,
+    ocr_enabled: Option<bool>,
+) -> Result<(), AppError> {
+    match ocr_enabled {
+        None => Ok(()),
+        Some(false) => {
+            let filtered = match overrides.extractor_registry.as_deref() {
+                Some(existing) => existing.without_ocr_extractors(),
+                None => ExtractorRegistry::with_builtin_extractors().without_ocr_extractors(),
+            };
+            overrides.extractor_registry = Some(Arc::new(filtered));
+            Ok(())
+        }
+        Some(true) => {
+            let has_ocr = match (
+                overrides.extractor_registry.as_deref(),
+                overrides.attempt_observer.as_deref(),
+            ) {
+                (Some(reg), Some(obs)) => reg.has_active_ocr_extractor(obs),
+                (Some(reg), None) => reg.has_ocr_extractor(),
+                (None, Some(obs)) => {
+                    ExtractorRegistry::with_builtin_extractors().has_active_ocr_extractor(obs)
+                }
+                (None, None) => ExtractorRegistry::with_builtin_extractors().has_ocr_extractor(),
+            };
+            if !has_ocr {
+                return Err(AppError::PluginNotFound {
+                    id: String::from("ocr"),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn detector_manifest_has_pack_detectors(manifest: &[ads_store::DetectorManifestEntry]) -> bool {
+    manifest.iter().any(|entry| {
+        entry.jurisdiction.is_some()
+            || !matches!(
+                entry.category.as_str(),
+                "user_signature" | "user_regex" | "user_dictionary"
+            )
+    })
+}
+
+fn allowed_pack_ids_for_spec(
+    spec: &ads_config::ScanSpec,
+    detector_manifest: &[ads_store::DetectorManifestEntry],
+) -> Option<BTreeSet<String>> {
+    if !spec.packs_snapshot.is_empty() {
+        return Some(spec.packs_snapshot.iter().map(|p| p.id.clone()).collect());
+    }
+    if !detector_manifest_has_pack_detectors(detector_manifest) {
+        return Some(BTreeSet::new());
+    }
+    None
+}
+
+fn collect_errored_uris_from_store(store: &ads_store::ScanStore) -> Vec<(String, u64)> {
+    let snapshot = store.live_index_snapshot();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (_, seg) in snapshot.iter_segments() {
+        if let Some(bm) = seg.by_status.get(&ads_sink::ObjectStatus::Errored) {
+            for local_row in bm {
+                if let Some(row) = seg.row(local_row as usize)
+                    && seen.insert(row.uri.to_owned())
+                {
+                    out.push((row.uri.to_owned(), row.size));
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pipeline_config(
     memory_profile: MemoryProfile,
     governor: &MemoryGovernor,
+    load_profile: Option<ScanLoadProfile>,
     scan_profile: ads_detect::ScanProfile,
     read_plan: ReadPlan,
     include_raw_bool: bool,
@@ -346,9 +478,15 @@ fn build_pipeline_config(
         Some(radius_chars) => ContextStorePolicy::SanitizedAllFindings { radius_chars },
         None => ContextStorePolicy::Off,
     };
+    let (io_threads, cpu_threads) = resolve_thread_counts(
+        governor,
+        load_profile,
+        io_threads_override,
+        cpu_threads_override,
+    );
     let cfg = PipelineConfig {
-        io_threads: io_threads_override.unwrap_or_else(|| governor.plan().io_threads),
-        cpu_threads: cpu_threads_override.unwrap_or_else(|| governor.plan().cpu_threads),
+        io_threads,
+        cpu_threads,
         memory_profile,
         scan_profile,
         read_plan,
@@ -379,20 +517,27 @@ pub fn start_scan(
     source: ScanSource,
     mut options: StartScanOptions,
 ) -> Result<ScanSession, AppError> {
-    let plan_state = workspace.plan_state();
+    validate_optional_display_name("display_name", options.display_name.as_deref())?;
+
+    let retry_parent_ulid = options.retry_errored_from_scan.take();
+    match (&retry_parent_ulid, &source) {
+        (Some(_), ScanSource::RetryErrored) => {}
+        (Some(_), _) => {
+            return Err(AppError::InvalidInput(String::from(
+                "retry_errored_from_scan is mutually exclusive with a manual ScanSource; pass ScanSource::RetryErrored",
+            )));
+        }
+        (None, ScanSource::RetryErrored) => {
+            return Err(AppError::InvalidInput(String::from(
+                "ScanSource::RetryErrored requires options.retry_errored_from_scan to be set",
+            )));
+        }
+        (None, _) => {}
+    }
+
     let has_store = !matches!(options.output, ScanOutputTarget::Streaming { .. });
-    let auto_export = build_auto_export_spec(
-        workspace,
-        &plan_state.packs,
-        has_store,
-        options.export_format.take(),
-        options.export_out.take(),
-        options.export_include_value_hmac,
-    )?;
-    let plan = Arc::clone(&plan_state.plan);
-    let profile = &plan_state.profile;
     let has_session_custom_validator_override = options.custom_validator.is_some();
-    let overrides = RuntimeScanOverrides::resolve(
+    let mut overrides = RuntimeScanOverrides::resolve(
         workspace,
         options.analyzer_backends.take(),
         options.custom_validator.take(),
@@ -406,6 +551,109 @@ pub fn start_scan(
         } else {
             workspace.active_validators()
         };
+
+    let (
+        plan_state,
+        resolved_source,
+        effective_disabled_packs,
+        effective_ocr_enabled,
+        effective_load_profile,
+        retry_of_scan_ulid,
+        retry_parent_spec,
+    ) = if let Some(parent_ulid) = retry_parent_ulid {
+        let parent_dir = workspace.scan_dir(&parent_ulid)?;
+        let parent_spec = workspace
+            .store()
+            .try_load_scan_spec(&parent_ulid)?
+            .ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "cannot retry errored objects from scan '{parent_ulid}': missing scan_spec.json"
+                ))
+            })?;
+        validate_retryable_spec_source(&parent_ulid, &parent_spec.source)?;
+        let parent_store = ads_store::ScanStore::open_readonly(&parent_dir)?;
+        let errored_items = collect_errored_uris_from_store(&parent_store);
+        if errored_items.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "cannot retry errored objects from scan '{parent_ulid}': no errored objects to retry"
+            )));
+        }
+
+        let effective_disabled_packs = if options.disabled_packs.is_empty() {
+            parent_spec.disabled_packs.clone()
+        } else {
+            options.disabled_packs.clone()
+        };
+        let effective_ocr_enabled = options.ocr_enabled.or(parent_spec.ocr_enabled);
+        let effective_load_profile = options.load_profile.or(parent_spec.load_profile);
+        let parent_meta = parent_store.meta();
+        let allowed_pack_ids =
+            allowed_pack_ids_for_spec(&parent_spec, &parent_meta.detector_manifest);
+
+        let plan_state = workspace.build_per_scan_plan_state(
+            Some(parent_spec.profile_snapshot.clone()),
+            &effective_disabled_packs,
+            allowed_pack_ids.as_ref(),
+            &active_analyzer_fp,
+            active_validator_fp,
+        )?;
+        let resolved_source =
+            resolve_retry_errored_source(workspace, &parent_ulid, &parent_spec, &errored_items)?;
+        (
+            plan_state,
+            resolved_source,
+            effective_disabled_packs,
+            effective_ocr_enabled,
+            effective_load_profile,
+            Some(parent_ulid),
+            Some(parent_spec),
+        )
+    } else {
+        let effective_disabled_packs = options.disabled_packs.clone();
+        let effective_ocr_enabled = options.ocr_enabled;
+        let effective_load_profile = options.load_profile;
+        let plan_state = if effective_disabled_packs.is_empty() {
+            workspace.plan_state()
+        } else {
+            workspace.build_per_scan_plan_state(
+                None,
+                &effective_disabled_packs,
+                None,
+                &active_analyzer_fp,
+                active_validator_fp,
+            )?
+        };
+        let allowlist_ignored_paths = if options.ignore_allowlist {
+            Vec::new()
+        } else {
+            workspace.store().load_allowlist()?.ignored_paths
+        };
+        let resolved_source =
+            resolve_scan_source_with_spec(workspace, source, has_store, &allowlist_ignored_paths)?;
+        (
+            plan_state,
+            resolved_source,
+            effective_disabled_packs,
+            effective_ocr_enabled,
+            effective_load_profile,
+            None,
+            None,
+        )
+    };
+
+    apply_ocr_override(&mut overrides, effective_ocr_enabled)?;
+
+    let auto_export = build_auto_export_spec(
+        workspace,
+        &plan_state.packs,
+        has_store,
+        options.export_format.take(),
+        options.export_out.take(),
+        options.export_include_value_hmac,
+        options.ignore_allowlist,
+    )?;
+    let plan = Arc::clone(&plan_state.plan);
+    let profile = &plan_state.materialized_profile;
     let active_analyzers_store: Vec<ads_store::ActiveAnalyzerMeta> = active_analyzer_fp
         .iter()
         .map(|meta| ads_store::ActiveAnalyzerMeta {
@@ -426,11 +674,21 @@ pub fn start_scan(
     let (memory_profile, governor) =
         build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
     let (read_plan, include_raw_bool, context_radius, object_stall_timeout) =
-        resolve_start_run_options(&options, profile);
+        resolve_start_run_options(&options, retry_parent_spec.as_ref(), profile);
+    let effective_stall_timeout_override = match options.object_stall_timeout {
+        StallTimeoutOverride::Inherit
+            if retry_parent_spec
+                .as_ref()
+                .and_then(|s| s.object_stall_timeout_secs)
+                == Some(0) =>
+        {
+            StallTimeoutOverride::Disable
+        }
+        other => other,
+    };
 
     let incremental_baseline =
         resolve_incremental_baseline(workspace, &options.incremental, plan_fingerprint)?;
-    let resolved_source = resolve_scan_source_with_spec(workspace, source, has_store)?;
     let boxed_source = resolved_source.source;
     let target_labels = resolved_source.target_labels;
     let spec_source = resolved_source.spec_source;
@@ -461,6 +719,8 @@ pub fn start_scan(
             trigger: options.trigger.clone(),
             active_analyzers: active_analyzers_store,
             active_engines: crate::workspace::active_engine_metas_from_plan(&plan),
+            display_name: options.display_name,
+            retry_of_scan_ulid,
         },
     )?;
 
@@ -474,11 +734,14 @@ pub fn start_scan(
                 read_plan,
                 include_raw_values: include_raw_bool,
                 store_context_radius: context_radius,
-                object_stall_timeout_override: options.object_stall_timeout,
+                object_stall_timeout_override: effective_stall_timeout_override,
                 object_stall_timeout,
                 job_id: options.job_id,
                 trigger: options.trigger,
                 target_labels: target_labels.clone(),
+                disabled_packs: effective_disabled_packs,
+                ocr_enabled: effective_ocr_enabled,
+                load_profile: effective_load_profile,
             },
         )?;
     }
@@ -488,6 +751,7 @@ pub fn start_scan(
     let (pipeline_config, extractor_registry) = build_pipeline_config(
         memory_profile,
         &governor,
+        effective_load_profile,
         plan_state.scan_profile,
         read_plan,
         include_raw_bool,
@@ -536,19 +800,12 @@ pub fn resume_scan(
     mut options: ResumeScanOptions,
 ) -> Result<ScanSession, AppError> {
     let scan_dir = workspace.scan_dir(scan_ulid)?;
-    let plan_state = workspace.plan_state();
-    let auto_export = build_auto_export_spec(
-        workspace,
-        &plan_state.packs,
-        true,
-        options.export_format.take(),
-        options.export_out.take(),
-        options.export_include_value_hmac,
-    )?;
-    let plan = Arc::clone(&plan_state.plan);
-    let profile = &plan_state.profile;
+    let pre_meta = ads_store::ScanMeta::read(&scan_dir)?;
+    let scan_spec = workspace.store().try_load_scan_spec(scan_ulid)?;
+
     let has_session_custom_validator_override = options.custom_validator.is_some();
-    let overrides = RuntimeScanOverrides::resolve(
+    let has_explicit_extractor_registry = options.extractor_registry.is_some();
+    let mut overrides = RuntimeScanOverrides::resolve(
         workspace,
         options.analyzer_backends.take(),
         options.custom_validator.take(),
@@ -562,6 +819,39 @@ pub fn resume_scan(
         } else {
             workspace.active_validators()
         };
+
+    let (plan_state, effective_load_profile) = if let Some(ref spec) = scan_spec {
+        let allowed_pack_ids = allowed_pack_ids_for_spec(spec, &pre_meta.detector_manifest);
+        let rebuilt = workspace.build_per_scan_plan_state(
+            Some(spec.profile_snapshot.clone()),
+            &spec.disabled_packs,
+            allowed_pack_ids.as_ref(),
+            &active_analyzer_fp,
+            active_validator_fp,
+        )?;
+        let effective_ocr = options.ocr_enabled.or(spec.ocr_enabled);
+        if options.ocr_enabled.is_some() || !has_explicit_extractor_registry {
+            apply_ocr_override(&mut overrides, effective_ocr)?;
+        }
+        (rebuilt, options.load_profile.or(spec.load_profile))
+    } else {
+        if options.ocr_enabled.is_some() || !has_explicit_extractor_registry {
+            apply_ocr_override(&mut overrides, options.ocr_enabled)?;
+        }
+        (workspace.plan_state(), options.load_profile)
+    };
+
+    let auto_export = build_auto_export_spec(
+        workspace,
+        &plan_state.packs,
+        true,
+        options.export_format.take(),
+        options.export_out.take(),
+        options.export_include_value_hmac,
+        options.ignore_allowlist,
+    )?;
+    let plan = Arc::clone(&plan_state.plan);
+    let profile = &plan_state.materialized_profile;
     let effective_plan_fingerprint = compute_profile_plan_fingerprint_with_plugins(
         &plan,
         &plan_state.plan_options,
@@ -570,7 +860,6 @@ pub fn resume_scan(
         active_validator_fp,
     );
 
-    let pre_meta = ads_store::ScanMeta::read(&scan_dir)?;
     if pre_meta.plan_fingerprint != effective_plan_fingerprint {
         return Err(AppError::InvalidInput(format!(
             "cannot resume scan '{scan_ulid}': workspace plan fingerprint changed since pause"
@@ -586,20 +875,54 @@ pub fn resume_scan(
             ))
         })?;
 
-    let scan_spec = workspace.store().try_load_scan_spec(scan_ulid)?;
     let stored_labels = workspace
         .store()
         .get_scan(scan_ulid)?
         .map(|e| e.targets)
         .unwrap_or_default();
-    let (boxed_source, effective_labels) = resolve_resume_source(
-        workspace,
-        scan_ulid,
-        &mut options,
-        scan_spec.as_ref(),
-        stored_labels,
-        &pre_meta.targets,
-    )?;
+    let has_explicit_source_override = options.custom_source.is_some()
+        || options.fs_discovery_override.is_some()
+        || options.targets_override.is_some();
+    let (boxed_source, effective_labels) = if !has_explicit_source_override
+        && let Some(ref parent_ulid) = pre_meta.retry_of_scan_ulid
+    {
+        let parent_dir = workspace.scan_dir(parent_ulid)?;
+        let parent_spec = workspace
+            .store()
+            .try_load_scan_spec(parent_ulid)?
+            .ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "cannot resume retry scan '{scan_ulid}': parent scan '{parent_ulid}' missing scan_spec.json"
+                ))
+            })?;
+        validate_retryable_spec_source(parent_ulid, &parent_spec.source)?;
+        let parent_store = ads_store::ScanStore::open_readonly(&parent_dir)?;
+        let errored_items = collect_errored_uris_from_store(&parent_store);
+        if errored_items.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "cannot resume retry scan '{scan_ulid}': parent scan '{parent_ulid}' has no errored objects"
+            )));
+        }
+        let resolved =
+            resolve_retry_errored_source(workspace, parent_ulid, &parent_spec, &errored_items)?;
+        let labels = if !stored_labels.is_empty() {
+            stored_labels
+        } else if !pre_meta.targets.is_empty() {
+            pre_meta.targets.clone()
+        } else {
+            resolved.target_labels
+        };
+        (resolved.source, labels)
+    } else {
+        resolve_resume_source(
+            workspace,
+            scan_ulid,
+            &mut options,
+            scan_spec.as_ref(),
+            stored_labels,
+            &pre_meta.targets,
+        )?
+    };
 
     let (memory_profile, governor) =
         build_governor(workspace, options.memory_profile, options.anti_bomb_limits);
@@ -626,6 +949,7 @@ pub fn resume_scan(
     let (pipeline_config, extractor_registry) = build_pipeline_config(
         memory_profile,
         &governor,
+        effective_load_profile,
         plan_state.scan_profile,
         meta.read_plan,
         meta.include_raw_values,
@@ -666,6 +990,8 @@ struct AutoExportSpec {
     format: String,
     out_path: PathBuf,
     include_value_hmac: bool,
+    ignore_allowlist: bool,
+    workspace_store: ads_config::WorkspaceStore,
     exporter_registry: Arc<ExporterRegistry>,
     localizer: ads_config::Localizer,
     shared_packs: Arc<Vec<Arc<ads_pack::Pack>>>,
@@ -688,10 +1014,12 @@ struct SpawnSessionArgs {
     auto_export: Option<AutoExportSpec>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
     let scan_ulid = args.store.as_ref().map(|s| s.meta().scan_ulid);
     let scan_dir = args.store.as_ref().map(|s| s.scan_dir().to_path_buf());
     let session_store = args.store.clone();
+    let session_workspace_store = args.workspace_store.clone();
     let session_targets = args
         .target_labels
         .iter()
@@ -711,6 +1039,9 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
         senders: Vec::new(),
         started_instant,
         finished_elapsed_ms: Arc::clone(&finished_elapsed_ms),
+        last_bytes_per_sec: 0.0,
+        last_files_per_sec: 0.0,
+        last_eta_secs: None,
     }));
 
     let (done_tx, done_rx) = bounded::<ScanEvent>(1);
@@ -772,6 +1103,7 @@ fn spawn_session(args: SpawnSessionArgs) -> ScanSession {
         scan_ulid,
         scan_dir,
         store: session_store,
+        workspace_store: session_workspace_store,
         targets: session_targets,
         started_instant,
         finished_elapsed_ms,
@@ -1000,6 +1332,7 @@ fn build_auto_export_spec(
     export_format: Option<String>,
     export_out: Option<PathBuf>,
     include_value_hmac: bool,
+    ignore_allowlist: bool,
 ) -> Result<Option<AutoExportSpec>, AppError> {
     let (format, out_path) = match (export_format, export_out) {
         (None, None) => return Ok(None),
@@ -1037,6 +1370,8 @@ fn build_auto_export_spec(
         format,
         out_path,
         include_value_hmac,
+        ignore_allowlist,
+        workspace_store: workspace.store().clone(),
         exporter_registry: Arc::clone(registry),
         localizer: workspace.localizer().clone(),
         shared_packs: Arc::clone(shared_packs),
@@ -1053,6 +1388,26 @@ fn run_auto_export(
         ExportFormatSelector::Builtin(builtin) => *builtin,
         ExportFormatSelector::Plugin(_) => ExportFormat::Jsonl,
     };
+    let compiled_allowlist = if spec.ignore_allowlist {
+        None
+    } else {
+        let cfg = spec.workspace_store.load_allowlist()?;
+        if cfg.ignored_values.is_empty() {
+            None
+        } else {
+            let compiled = CompiledAllowlist::for_key_id(&cfg, &store.meta().key_id);
+            (!compiled.is_empty()).then_some(compiled)
+        }
+    };
+    let suppress_pred = |hmac: &ads_types::Hmac256, det_key: Option<&str>| {
+        compiled_allowlist
+            .as_ref()
+            .is_some_and(|compiled| compiled.matches(hmac, det_key))
+    };
+    let suppressed_value_predicate: Option<&ads_export::post_scan::SuppressedValuePredicate<'_>> =
+        compiled_allowlist
+            .as_ref()
+            .map(|_| &suppress_pred as &ads_export::post_scan::SuppressedValuePredicate<'_>);
     let post_opts = PostScanExportOptions {
         format: post_format,
         group_by: ExportGroupBy::Occurrence,
@@ -1066,6 +1421,7 @@ fn run_auto_export(
         xlsx_max_rows_per_sheet: XLSX_MAX_ROWS_PER_SHEET,
         tool_version: String::from(env!("CARGO_PKG_VERSION")),
         cancel: Some(Arc::clone(cancel_flag)),
+        suppressed_value_predicate,
     };
     let readonly = ads_store::ScanStore::open_readonly(store.scan_dir())?;
     spec.exporter_registry
@@ -1213,6 +1569,8 @@ mod tests {
             trigger: ads_sink::ScanTrigger::default(),
             active_analyzers: Vec::new(),
             active_engines: Vec::new(),
+            display_name: None,
+            retry_of_scan_ulid: None,
         }
     }
 
@@ -1225,6 +1583,7 @@ mod tests {
         build_pipeline_config(
             MemoryProfile::Balanced,
             governor,
+            None,
             plan_state.scan_profile,
             ReadPlan::Full,
             false,
@@ -1798,5 +2157,76 @@ mod tests {
         release_tx.send(()).expect("release scan");
         let outcome = session.wait().expect("wait completed");
         assert_eq!(outcome.final_state, ScanLifecycleState::Completed);
+    }
+
+    #[test]
+    fn resolve_thread_counts_for_cores_applies_load_profile_and_explicit_override_precedence() {
+        let plan =
+            ads_mem::MemoryPlan::compute(MemoryProfile::Balanced, 16 * 1024 * 1024 * 1024, None, 8);
+        // Normal / None uses MemoryGovernor plan defaults
+        assert_eq!(
+            resolve_thread_counts_for_cores(plan, None, None, None, 8),
+            (plan.io_threads, plan.cpu_threads)
+        );
+        assert_eq!(
+            resolve_thread_counts_for_cores(plan, Some(ScanLoadProfile::Normal), None, None, 8),
+            (plan.io_threads, plan.cpu_threads)
+        );
+        // Background: io_threads = 1, cpu_threads in 1..=2
+        assert_eq!(
+            resolve_thread_counts_for_cores(plan, Some(ScanLoadProfile::Background), None, None, 8),
+            (1, 2)
+        );
+        assert_eq!(
+            resolve_thread_counts_for_cores(plan, Some(ScanLoadProfile::Background), None, None, 1),
+            (1, 1)
+        );
+        // Max: uses full available_parallelism (at least plan defaults)
+        assert_eq!(
+            resolve_thread_counts_for_cores(plan, Some(ScanLoadProfile::Max), None, None, 8),
+            (plan.io_threads.max(8), 8)
+        );
+        // Explicit io_threads / cpu_threads strictly override load_profile
+        assert_eq!(
+            resolve_thread_counts_for_cores(
+                plan,
+                Some(ScanLoadProfile::Background),
+                Some(6),
+                Some(4),
+                8
+            ),
+            (6, 4)
+        );
+        assert_eq!(
+            resolve_thread_counts_for_cores(plan, Some(ScanLoadProfile::Max), Some(2), Some(1), 8),
+            (2, 1)
+        );
+    }
+
+    #[test]
+    fn detector_manifest_has_pack_detectors_treats_jurisdiction_as_pack_detector() {
+        let make_entry =
+            |category: &str, jurisdiction: Option<&str>| ads_store::DetectorManifestEntry {
+                detector_id: ads_types::DetectorId(1),
+                key: String::from("test.det"),
+                category: String::from(category),
+                severity: ads_types::Severity::Medium,
+                jurisdiction: jurisdiction.map(String::from),
+                normalizer: ads_types::Normalizer::default(),
+                normalizer_version: 1,
+            };
+
+        assert!(!detector_manifest_has_pack_detectors(&[
+            make_entry("user_signature", None),
+            make_entry("user_regex", None),
+            make_entry("user_dictionary", None),
+        ]));
+        assert!(detector_manifest_has_pack_detectors(&[make_entry(
+            "user_signature",
+            Some("RU")
+        )]));
+        assert!(detector_manifest_has_pack_detectors(&[make_entry(
+            "pii", None
+        )]));
     }
 }

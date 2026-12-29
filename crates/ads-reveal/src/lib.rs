@@ -40,9 +40,9 @@ pub use masker::{
     windows_dacl_security_info,
 };
 pub use resolver::{
-    DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver, ResolveLocatorRequest,
-    ResolveOutcome, ResolvedContextMeta, ResolvedLocatorSpan, resolve_with_source_provider,
-    uri_name_hint_path,
+    DEFAULT_CONTEXT_RADIUS_CHARS, FlatFileLocatorResolver, LocatorResolver,
+    REVEAL_CANCELLED_MESSAGE, ResolveLocatorRequest, ResolveOutcome, ResolvedContextMeta,
+    ResolvedLocatorSpan, resolve_with_source_provider, uri_name_hint_path,
 };
 pub use reveal::{
     ObjectRevealOutcome, ObjectRevealRequest, OnDemandReveal, RevealOptions, RevealOutcome,

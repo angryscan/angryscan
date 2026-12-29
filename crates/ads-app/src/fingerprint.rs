@@ -47,7 +47,7 @@ fn build_plan_options_base(
         profile
             .user_signatures
             .iter()
-            .filter(|sig| profile.min_severity.is_none_or(|min| sig.severity >= min))
+            .filter(|sig| sig.enabled && profile.min_severity.is_none_or(|min| sig.severity >= min))
             .map(UserSignatureConfig::to_user_signature)
             .collect()
     };
@@ -61,7 +61,9 @@ fn build_plan_options_base(
         profile
             .user_regexes
             .iter()
-            .filter(|rule| profile.min_severity.is_none_or(|min| rule.severity >= min))
+            .filter(|rule| {
+                rule.enabled && profile.min_severity.is_none_or(|min| rule.severity >= min)
+            })
             .map(UserRegexConfig::to_user_regex_rule)
             .collect()
     };
@@ -77,9 +79,10 @@ fn build_plan_options_base(
 }
 
 /// Converts a [`ScanProfileConfig`] into [`PlanOptions`] for [`DetectionPlan`] compilation,
-/// filtering `user_signatures` by `disabled_categories` (`"user_signature"`) and `min_severity`,
-/// `user_regexes` by `disabled_categories` (`"user_regex"`) and `min_severity`, and inline
-/// `user_dictionaries` by `disabled_categories` (`"user_dictionary"`) and `min_severity`.
+/// filtering `user_signatures` by `enabled = false`, `disabled_categories` (`"user_signature"`),
+/// and `min_severity`; `user_regexes` by `enabled = false`, `disabled_categories` (`"user_regex"`),
+/// and `min_severity`; and inline `user_dictionaries` by `enabled = false`, `disabled_categories`
+/// (`"user_dictionary"`), and `min_severity`.
 ///
 /// Note: pack detector exclusions for `disabled_categories` and `min_severity`, as well as
 /// path-backed `user_dictionaries`, require [`plan_options_for_sources_in_dir`].
@@ -96,7 +99,9 @@ pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
             .user_dictionaries
             .iter()
             .filter(|dict| {
-                dict.path.is_none() && profile.min_severity.is_none_or(|min| dict.severity >= min)
+                dict.enabled
+                    && dict.path.is_none()
+                    && profile.min_severity.is_none_or(|min| dict.severity >= min)
             })
             .filter_map(|dict| {
                 dict.entries.as_ref().map(|entries| UserDictionaryRule {
@@ -117,8 +122,9 @@ pub fn plan_options_from_profile(profile: &ScanProfileConfig) -> PlanOptions {
 /// and `profile.min_severity` into `PlanOptions.exclude_keys` for winning pack detectors and
 /// loading any active file-backed `user_dictionaries` relative to `config_dir`.
 ///
-/// Dictionaries excluded by `disabled_categories = ["user_dictionary"]` or `min_severity` are
-/// skipped before touching the filesystem.
+/// User rules (`user_signatures`, `user_regexes`, and `user_dictionaries`) with `enabled = false`,
+/// or excluded by `disabled_categories` / `min_severity`, are filtered out (and skipped before
+/// touching the filesystem for file-backed `user_dictionaries`).
 pub fn plan_options_for_sources_in_dir(
     profile: &ScanProfileConfig,
     config_dir: Option<&Path>,
@@ -132,7 +138,7 @@ pub fn plan_options_for_sources_in_dir(
     let mut resolved_dicts = Vec::new();
     if !user_dicts_disabled {
         for dict in &profile.user_dictionaries {
-            if profile.min_severity.is_some_and(|min| dict.severity < min) {
+            if !dict.enabled || profile.min_severity.is_some_and(|min| dict.severity < min) {
                 continue;
             }
             resolved_dicts.push(resolve_user_dictionary_rule(dict, config_dir)?);

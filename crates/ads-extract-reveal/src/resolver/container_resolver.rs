@@ -1,6 +1,7 @@
 //! Recursive container/archive unwrapping and leaf format dispatch for [`super::FormatLocatorResolver`].
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use ads_reveal::{
@@ -29,9 +30,9 @@ use ads_extract::zip::ZipArchive;
 
 use super::csv_resolver::{CsvTarget, resolve_csv_from_source};
 use super::office_pdf_resolver::{
-    OoxmlTextPartKind, resolve_odf_part_range, resolve_ods_cell, resolve_ooxml_text_part,
-    resolve_pdf_page_from_source, resolve_rtf_range_from_source, resolve_xlsx_aux_part,
-    resolve_xlsx_cell,
+    BatchXlsxSst, OoxmlTextPartKind, resolve_odf_part_range, resolve_ods_cell,
+    resolve_ooxml_text_part, resolve_pdf_page_from_source, resolve_rtf_range_from_source,
+    resolve_xlsx_aux_part, resolve_xlsx_cell, resolve_xlsx_cell_with_batch_sst,
 };
 use super::structured::{
     resolve_html_file_range_from_source, resolve_html_structured_from_source,
@@ -180,6 +181,20 @@ fn advance_to_child_entry(
     )
 }
 
+/// Strictly batch-scoped ZIP/OOXML cache reused across findings within a single file group
+/// during [`super::FormatLocatorResolver::resolve_batch`] and immediately zeroized + dropped
+/// when the group finishes.
+pub(crate) struct BatchZipCache {
+    pub(crate) archive: ZipArchive,
+    pub(crate) xlsx_sst: Option<Result<BatchXlsxSst, String>>,
+}
+
+pub(crate) struct BatchResolveContext<'a> {
+    pub(crate) zip_slot: &'a mut Option<BatchZipCache>,
+    pub(crate) stage_dir: Option<&'a Path>,
+    pub(crate) cancel: &'a dyn Fn() -> bool,
+}
+
 pub(crate) fn resolve_segments_recursive(
     source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
@@ -187,6 +202,38 @@ pub(crate) fn resolve_segments_recursive(
     archive_chain: Vec<String>,
     ctx: &ExtractContext<'_>,
     env: ResolveEnv<'_>,
+) -> ResolveOutcome {
+    resolve_segments_recursive_inner(source, name_hint, segments, archive_chain, ctx, env, None)
+}
+
+pub(crate) fn resolve_segments_recursive_with_batch(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    segments: &[LocatorSegment],
+    archive_chain: Vec<String>,
+    ctx: &ExtractContext<'_>,
+    env: ResolveEnv<'_>,
+    batch: BatchResolveContext<'_>,
+) -> ResolveOutcome {
+    resolve_segments_recursive_inner(
+        source,
+        name_hint,
+        segments,
+        archive_chain,
+        ctx,
+        env,
+        Some(batch),
+    )
+}
+
+fn resolve_segments_recursive_inner(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    segments: &[LocatorSegment],
+    archive_chain: Vec<String>,
+    ctx: &ExtractContext<'_>,
+    env: ResolveEnv<'_>,
+    batch: Option<BatchResolveContext<'_>>,
 ) -> ResolveOutcome {
     for seg in segments {
         if let LocatorSegment::ArchiveEntry { path } = seg
@@ -221,12 +268,14 @@ pub(crate) fn resolve_segments_recursive(
             archive_chain,
             ctx,
             env,
+            batch,
         );
     }
 
     resolve_leaf_segments(source, name_hint, segments, archive_path, ctx, env)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_archive_entry_step(
     source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
@@ -235,6 +284,7 @@ fn resolve_archive_entry_step(
     archive_chain: Vec<String>,
     ctx: &ExtractContext<'_>,
     env: ResolveEnv<'_>,
+    batch: Option<BatchResolveContext<'_>>,
 ) -> ResolveOutcome {
     let (head, _, _) = match read_probe_head_tail(&**source) {
         Ok(res) => res,
@@ -263,6 +313,7 @@ fn resolve_archive_entry_step(
                 &quota,
                 ctx,
                 env,
+                batch,
             );
         }
 
@@ -308,9 +359,16 @@ fn resolve_archive_entry_step(
     advance_to_child_entry(&child, entry_path, segments, archive_chain, ctx, env)
 }
 
+struct BatchSstHandle<'a> {
+    sst_slot: &'a mut Option<Result<BatchXlsxSst, String>>,
+    stage_dir: Option<&'a Path>,
+    cancel: &'a dyn Fn() -> bool,
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_resolve_ooxml_zip_leaf(
     archive: &ZipArchive,
+    batch_sst: Option<BatchSstHandle<'_>>,
     ext: Option<&str>,
     segments: &[LocatorSegment],
     archive_path: Option<&str>,
@@ -426,6 +484,25 @@ fn try_resolve_ooxml_zip_leaf(
                 ],
                 utf8_span,
             ) => {
+                if let Some(handle) = batch_sst {
+                    return Some(resolve_xlsx_cell_with_batch_sst(
+                        archive,
+                        handle.sst_slot,
+                        handle.stage_dir,
+                        handle.cancel,
+                        path,
+                        sheet,
+                        *row,
+                        *col,
+                        utf8_span,
+                        arch_owned(),
+                        quota,
+                        ctx,
+                        req,
+                        rule,
+                        master_key,
+                    ));
+                }
                 return Some(resolve_xlsx_cell(
                     archive,
                     path,
@@ -548,7 +625,36 @@ fn try_resolve_odf_zip_leaf(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_zip_or_office_step(
+fn open_zip_or_delegate_error(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    entry_path: &str,
+    segments: &[LocatorSegment],
+    archive_chain: Vec<String>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    env: ResolveEnv<'_>,
+) -> Result<ZipArchive, Box<ResolveOutcome>> {
+    ZipArchive::open_with_cancel(Arc::clone(source), quota.limits, ctx.cancel).map_err(|e| {
+        if !matches!(e, ExtractError::Cancelled | ExtractError::Quota(_))
+            && let Some(delegated) =
+                try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
+        {
+            return Box::new(match delegated {
+                Ok(child) => {
+                    advance_to_child_entry(&child, entry_path, segments, archive_chain, ctx, env)
+                }
+                Err(d_err) => ResolveOutcome::IoError(d_err.to_string()),
+            });
+        }
+        Box::new(ResolveOutcome::IoError(e.to_string()))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_opened_zip_archive(
+    archive: &ZipArchive,
+    batch_sst: Option<BatchSstHandle<'_>>,
     source: &Arc<dyn RandomAccessSource>,
     name_hint: Option<&str>,
     entry_path: &str,
@@ -558,34 +664,12 @@ fn resolve_zip_or_office_step(
     ctx: &ExtractContext<'_>,
     env: ResolveEnv<'_>,
 ) -> ResolveOutcome {
-    let archive = match ZipArchive::open_with_cancel(Arc::clone(source), quota.limits, ctx.cancel) {
-        Ok(a) => a,
-        Err(e) => {
-            if !matches!(e, ExtractError::Cancelled | ExtractError::Quota(_))
-                && let Some(delegated) =
-                    try_delegates_archive_entry(env.delegates, source, name_hint, entry_path, ctx)
-            {
-                return match delegated {
-                    Ok(child) => advance_to_child_entry(
-                        &child,
-                        entry_path,
-                        segments,
-                        archive_chain,
-                        ctx,
-                        env,
-                    ),
-                    Err(d_err) => ResolveOutcome::IoError(d_err.to_string()),
-                };
-            }
-            return ResolveOutcome::IoError(e.to_string());
-        }
-    };
-
     let archive_path = (!archive_chain.is_empty()).then(|| archive_chain.join("/"));
     let ext = ext_lower(name_hint);
 
     if let Some(outcome) = try_resolve_ooxml_zip_leaf(
-        &archive,
+        archive,
+        batch_sst,
         ext.as_deref(),
         segments,
         archive_path.as_deref(),
@@ -599,7 +683,7 @@ fn resolve_zip_or_office_step(
     }
 
     if let Some(outcome) = try_resolve_odf_zip_leaf(
-        &archive,
+        archive,
         name_hint,
         segments,
         archive_path.as_deref(),
@@ -615,7 +699,86 @@ fn resolve_zip_or_office_step(
     unwrap_zip_entry_and_recurse(
         source,
         name_hint,
+        archive,
+        entry_path,
+        segments,
+        archive_chain,
+        quota,
+        ctx,
+        env,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_zip_or_office_step(
+    source: &Arc<dyn RandomAccessSource>,
+    name_hint: Option<&str>,
+    entry_path: &str,
+    segments: &[LocatorSegment],
+    archive_chain: Vec<String>,
+    quota: &ContainerQuotaState,
+    ctx: &ExtractContext<'_>,
+    env: ResolveEnv<'_>,
+    batch: Option<BatchResolveContext<'_>>,
+) -> ResolveOutcome {
+    if let Some(batch_ctx) = batch {
+        if batch_ctx.zip_slot.is_none() {
+            let archive = match open_zip_or_delegate_error(
+                source,
+                name_hint,
+                entry_path,
+                segments,
+                archive_chain.clone(),
+                quota,
+                ctx,
+                env,
+            ) {
+                Ok(a) => a,
+                Err(outcome) => return *outcome,
+            };
+            *batch_ctx.zip_slot = Some(BatchZipCache {
+                archive,
+                xlsx_sst: None,
+            });
+        }
+        let cache = batch_ctx.zip_slot.as_mut().expect("initialized above");
+        return dispatch_opened_zip_archive(
+            &cache.archive,
+            Some(BatchSstHandle {
+                sst_slot: &mut cache.xlsx_sst,
+                stage_dir: batch_ctx.stage_dir,
+                cancel: batch_ctx.cancel,
+            }),
+            source,
+            name_hint,
+            entry_path,
+            segments,
+            archive_chain,
+            quota,
+            ctx,
+            env,
+        );
+    }
+
+    let archive = match open_zip_or_delegate_error(
+        source,
+        name_hint,
+        entry_path,
+        segments,
+        archive_chain.clone(),
+        quota,
+        ctx,
+        env,
+    ) {
+        Ok(a) => a,
+        Err(outcome) => return *outcome,
+    };
+
+    dispatch_opened_zip_archive(
         &archive,
+        None,
+        source,
+        name_hint,
         entry_path,
         segments,
         archive_chain,

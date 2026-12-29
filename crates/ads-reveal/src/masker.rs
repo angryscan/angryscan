@@ -10,6 +10,7 @@ use std::time::Duration;
 use ads_mask::{MaskConfig, mask_str, mask_str_with_label};
 use ads_types::{FindingFlags, Hmac256, Locator, ObjectFlags, SourceFingerprint};
 use ads_validate::CustomValidator;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -143,7 +144,7 @@ impl TruncatedMaskTarget {
 }
 
 /// Non-fatal warning emitted alongside [`MaskOutcome::Masked`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum MaskWarning {
     /// `--backup-ext` created a backup copy (local file or remote backup URI) that still contains unmasked raw PII.
     BackupContainsRawPii {
@@ -236,7 +237,7 @@ impl fmt::Debug for MaskOptions<'_> {
 }
 
 /// Outcome of an atomic [`TransactionalMasker`] operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum MaskOutcome {
     /// All items passed verification and were atomically masked and committed.
     Masked {
@@ -310,6 +311,10 @@ pub enum MaskOutcome {
     UnsupportedEncryptedContainer,
     /// Target spreadsheet cell contains a formula (`<f>`).
     UnsupportedFormulaCell,
+    /// Object has [`ObjectFlags::LOCATORS_TRUNCATED`] and HMAC-based masking (`value_hmacs`)
+    /// was requested; aborted fail-closed because incomplete locators cannot guarantee
+    /// complete masking across the object.
+    AbortedTruncatedForHmac,
     /// Filesystem I/O failure.
     IoError(String),
 }
