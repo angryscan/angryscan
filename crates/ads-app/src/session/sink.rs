@@ -66,7 +66,7 @@ pub(super) fn build_sinks(
         } => {
             let cfg = StreamingExportConfig {
                 format,
-                localizer: workspace.localizer().clone(),
+                localizer: (*workspace.localizer()).clone(),
                 include_raw_values: params.include_raw_bool,
                 include_value_hmac,
                 excel_bom,
@@ -94,7 +94,7 @@ pub(super) fn build_sinks(
             let include_raw = store.meta().include_raw_values;
             let cfg = StreamingExportConfig {
                 format,
-                localizer: workspace.localizer().clone(),
+                localizer: (*workspace.localizer()).clone(),
                 include_raw_values: include_raw,
                 include_value_hmac,
                 excel_bom,

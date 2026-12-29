@@ -1950,7 +1950,7 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
         ads_store::ScanStoreConfig {
             scan_ulid: Some(String::from(crashed_ulid)),
             started_at_ns: 1_700_000_000,
-            key_id: *facade_ws.active_key_id(),
+            key_id: facade_ws.active_key_id_opt().expect("active key"),
             plan_fingerprint: facade_ws.plan_fingerprint(),
             read_plan: ads_app::ReadPlan::Full,
             scan_profile: facade_ws.active_profile().id,
@@ -1978,7 +1978,7 @@ fn scans_lightweight_without_passphrase_and_reconciles_crashed_running() {
         ads_store::ScanStoreConfig {
             scan_ulid: Some(String::from(failed_ulid)),
             started_at_ns: 1_700_000_001,
-            key_id: *facade_ws.active_key_id(),
+            key_id: facade_ws.active_key_id_opt().expect("active key"),
             plan_fingerprint: facade_ws.plan_fingerprint(),
             read_plan: ads_app::ReadPlan::Full,
             scan_profile: facade_ws.active_profile().id,
@@ -2488,7 +2488,7 @@ fn cli_reveal_and_mask_handle_mixed_file_and_postgres_scan_without_invalid_file_
     fs::write(&a_path, a_text.as_bytes()).unwrap();
 
     let ws = open_portable_isolated(&ws_dir);
-    let key = ws.active_key();
+    let key = ws.try_active_key().expect("active key");
     let key_id = *key.key_id();
     let plan = ws.plan();
     let det_id = plan.find_detector("card.pan").unwrap_or(DetectorId(0));
@@ -2931,7 +2931,7 @@ fn cli_reveal_multi_target_projects_ml_ledger_and_handles_unverifiable_and_fail_
     let ws = open_portable_isolated(&ws_dir);
     let plan = ws.plan();
     let det_id = plan.find_detector("card.pan").unwrap();
-    let key = ws.active_key();
+    let key = ws.try_active_key().expect("active key");
 
     let pan_hmac = key.compute_value_hmac("card.pan", NORMALIZER_VERSION_V1, b"4276380012345679");
     let john_hmac = key.compute_value_hmac(

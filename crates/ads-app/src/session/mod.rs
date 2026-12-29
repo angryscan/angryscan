@@ -517,6 +517,7 @@ pub fn start_scan(
     source: ScanSource,
     mut options: StartScanOptions,
 ) -> Result<ScanSession, AppError> {
+    let active_key = workspace.try_active_key()?;
     validate_optional_display_name("display_name", options.display_name.as_deref())?;
 
     let retry_parent_ulid = options.retry_errored_from_scan.take();
@@ -694,7 +695,7 @@ pub fn start_scan(
     let spec_source = resolved_source.spec_source;
 
     let telemetry = Arc::new(TelemetryTracker::new());
-    let master_key = workspace.active_key();
+    let master_key = &active_key;
     let (store, streaming_sink) = build_sinks(
         workspace,
         options.output,
@@ -799,6 +800,7 @@ pub fn resume_scan(
     scan_ulid: &str,
     mut options: ResumeScanOptions,
 ) -> Result<ScanSession, AppError> {
+    let _active_key = workspace.try_active_key()?;
     let scan_dir = workspace.scan_dir(scan_ulid)?;
     let pre_meta = ads_store::ScanMeta::read(&scan_dir)?;
     let scan_spec = workspace.store().try_load_scan_spec(scan_ulid)?;
@@ -1294,7 +1296,7 @@ fn resolve_incremental_baseline(
             Ok(Some(store.export_incremental_baseline()))
         }
         IncrementalMode::LatestCompleted => {
-            let active_key_id = *workspace.active_key_id();
+            let active_key_id = *workspace.try_active_key()?.key_id();
             for entry in workspace.store().list_scans()? {
                 if entry.status != ScanLifecycleState::Completed {
                     continue;
@@ -1373,7 +1375,7 @@ fn build_auto_export_spec(
         ignore_allowlist,
         workspace_store: workspace.store().clone(),
         exporter_registry: Arc::clone(registry),
-        localizer: workspace.localizer().clone(),
+        localizer: (*workspace.localizer()).clone(),
         shared_packs: Arc::clone(shared_packs),
     }))
 }
@@ -1555,7 +1557,7 @@ mod tests {
         StoreCreateParams {
             scan_ulid: Some(String::from(scan_ulid)),
             started_at_ns: 1,
-            key_id: *ws.active_key().key_id(),
+            key_id: *ws.try_active_key().expect("active key").key_id(),
             plan_fingerprint: plan_state.plan_fingerprint,
             read_plan: ReadPlan::Full,
             scan_profile_id: plan_state.profile.id.clone(),
@@ -1589,7 +1591,7 @@ mod tests {
             false,
             None,
             None,
-            *ws.active_key().as_bytes(),
+            *ws.try_active_key().expect("active key").as_bytes(),
             pause_flag,
             0,
             None,
@@ -1998,7 +2000,7 @@ mod tests {
             meta.status = ScanLifecycleState::Paused { epoch: 0 };
             ads_store::ScanMeta::write_atomic(&scan_dir, &meta).expect("write paused meta");
         }
-        let saved_key = ws_quiet.active_key().clone();
+        let saved_key = ws_quiet.try_active_key().expect("active key");
         drop(ws_quiet);
 
         // Simulate resuming on a host/workspace configured with MaxServer memory_profile.

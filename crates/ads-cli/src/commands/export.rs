@@ -95,7 +95,7 @@ fn execute_export_in_workspace(
                 format: selector.as_str().to_owned(),
                 available: registry.available_formats(),
             }),
-            localizer,
+            localizer.as_ref(),
         ));
     };
 
@@ -130,7 +130,7 @@ fn execute_export_in_workspace(
     if let Some(out_path) = &args.out {
         export_svc
             .export_scan_to_path(&args.scan_ulid, out_path, &options)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+            .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?;
         if !global.quiet && !global.json {
             eprintln!(
                 "exported {} ({selector}) -> {}",
@@ -142,7 +142,7 @@ fn execute_export_in_workspace(
         let writer = BufWriter::new(io::stdout());
         export_svc
             .export_scan_to_writer(&args.scan_ulid, writer, &options)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+            .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?;
     }
 
     Ok(ExitCode::SUCCESS)

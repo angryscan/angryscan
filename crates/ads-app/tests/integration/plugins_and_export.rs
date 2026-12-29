@@ -1910,7 +1910,8 @@ fn workspace_open_options_connector_factories_injects_mock_and_resolves_secrets(
     let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
         .expect("open workspace with mock factory");
 
-    ws.secret_vault()
+    ws.try_secret_vault()
+        .expect("secret vault")
         .set("mock_tok", "top-secret-token-value")
         .expect("set secret");
 
@@ -1924,7 +1925,8 @@ fn workspace_open_options_connector_factories_injects_mock_and_resolves_secrets(
     .expect("conn");
     ws.connections().create(&conn).expect("create conn");
 
-    let resolver = ads_app::SecretResolver::new().with_vault(ws.secret_vault());
+    let resolver =
+        ads_app::SecretResolver::new().with_vault(ws.try_secret_vault().expect("secret vault"));
     let opened = ws
         .connector_registry()
         .open_connection(&ws.connections(), "mock-conn", &resolver)

@@ -255,7 +255,7 @@ impl<'a> ExportService<'a> {
         let post_opts = PostScanExportOptions {
             format: post_format,
             group_by: options.group_by,
-            localizer: self.workspace.localizer().clone(),
+            localizer: (*self.workspace.localizer()).clone(),
             packs: &[],
             shared_packs: plan_state.packs.as_slice(),
             excel_bom: options.excel_bom,
@@ -283,7 +283,7 @@ impl<'a> ExportService<'a> {
         let plan_state = self.workspace.plan_state();
         let config = StreamingExportConfig {
             format: options.format,
-            localizer: self.workspace.localizer().clone(),
+            localizer: (*self.workspace.localizer()).clone(),
             include_raw_values: options.include_raw_values,
             include_value_hmac: options.include_value_hmac,
             excel_bom: options.excel_bom,
@@ -309,8 +309,10 @@ impl<'a> ExportService<'a> {
         telemetry: Arc<TelemetryTracker>,
         options: &StreamingSinkOptions,
     ) -> Result<StreamingExportSink, AppError> {
-        let stream_format =
-            StreamExportFormat::try_from_with_localizer(format, self.workspace.localizer())?;
+        let stream_format = StreamExportFormat::try_from_with_localizer(
+            format,
+            self.workspace.localizer().as_ref(),
+        )?;
         let mut effective = options.clone();
         effective.format = stream_format;
         self.create_streaming_sink(writer, governor, telemetry, &effective)

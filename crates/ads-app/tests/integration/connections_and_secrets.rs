@@ -740,7 +740,7 @@ fn connection_service_resolves_runtime_config_zeroizes_and_masks_debug() {
     let ws = open_empty_workspace(&tmp.path().join("ws_conn_resolve"));
     let schema = recursive_connector_schema();
 
-    let vault = ws.secret_vault();
+    let vault = ws.try_secret_vault().expect("secret vault");
     let api_secret = "api-secret-999-xyz";
     let proxy_secret = "proxy-pass-888-uvw";
     vault.set("conn_api_key", api_secret).expect("set vault");
@@ -771,7 +771,7 @@ fn connection_service_resolves_runtime_config_zeroizes_and_masks_debug() {
         .expect("validate_against_schema passes");
 
     let secret_resolver = SecretResolver::new()
-        .with_vault(ws.secret_vault())
+        .with_vault(ws.try_secret_vault().expect("secret vault"))
         .with_env_lookup(move |k| {
             if k == "PROXY_PASS" {
                 Some(proxy_secret.to_owned())
@@ -811,7 +811,8 @@ fn connection_service_resolves_runtime_config_zeroizes_and_masks_debug() {
     let vault_debug = format!("{vault:?}");
     let resolved_debug = format!("{resolved_cfg:?}");
     let ws_debug = format!("{ws:?}");
-    let active_key_bytes = ws.active_key().as_bytes();
+    let active_key = ws.try_active_key().expect("active key");
+    let active_key_bytes = active_key.as_bytes();
     assert_zero_leak_key_debug(&vault_debug, active_key_bytes, true);
     assert_zero_leak_key_debug(&resolved_debug, active_key_bytes, true);
     assert_zero_leak_key_debug(&ws_debug, active_key_bytes, false);

@@ -554,7 +554,7 @@ pub(super) fn resolve_retry_errored_source(
                     connection_id, conn.plugin_id, plugin_id
                 )));
             }
-            let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
+            let secret_resolver = SecretResolver::new().with_vault(workspace.try_secret_vault()?);
             let opened = workspace.connector_registry().open_loaded_connection(
                 &connections,
                 conn,
@@ -754,7 +754,7 @@ pub(super) fn resolve_scan_source_with_spec(
             }
             _ => Vec::new(),
         };
-        let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
+        let secret_resolver = SecretResolver::new().with_vault(workspace.try_secret_vault()?);
         let opened = workspace.connector_registry().open_loaded_connection(
             &connections,
             conn,
@@ -945,7 +945,7 @@ fn resolve_resume_source_from_spec(
                 }
                 _ => Vec::new(),
             };
-            let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
+            let secret_resolver = SecretResolver::new().with_vault(workspace.try_secret_vault()?);
             let opened = workspace.connector_registry().open_loaded_connection(
                 &connections,
                 conn,

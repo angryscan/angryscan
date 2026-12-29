@@ -186,25 +186,25 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
         &args.scan,
         args.object,
         args.uri.as_deref(),
-        localizer,
+        localizer.as_ref(),
     )?;
     let owned_targets: Vec<(usize, FindingRecord)> = if let Some(idx) = args.finding {
         let mut raw_findings = view
             .object_findings_with_allowlist(&args.scan, object_id, true)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+            .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?;
         if idx >= raw_findings.len() {
             return Err(localize_and_emit_app_hint(
                 AppError::InvalidInput(format!(
                     "finding index {idx} out of bounds (object {object_id} has {} findings)",
                     raw_findings.len()
                 )),
-                localizer,
+                localizer.as_ref(),
             ));
         }
         vec![(idx, raw_findings.swap_remove(idx))]
     } else {
         view.object_findings_with_canonical_indices(&args.scan, object_id, false)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?
+            .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?
     };
     let targets: Vec<(usize, &FindingRecord)> =
         owned_targets.iter().map(|(idx, rec)| (*idx, rec)).collect();
@@ -217,7 +217,7 @@ pub fn execute_reveal(global: &GlobalArgs, args: &RevealArgs) -> CmdResult {
             let target_records: Vec<&FindingRecord> = chunk.iter().map(|&(_, f)| f).collect();
             let outcomes = reveal_svc
                 .reveal_findings_in_scan(&args.scan, object_id, &target_records, &options)
-                .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+                .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?;
             for (&(idx, finding), outcome) in chunk.iter().zip(outcomes) {
                 if !matches!(outcome, RevealContextOutcome::Revealed { .. }) {
                     had_failure = true;

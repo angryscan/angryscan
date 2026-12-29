@@ -71,8 +71,8 @@ impl WorkspaceKeyRegistry {
     /// Removes and zeroizes all loaded master keys in this registry (affecting [`KeyLookup`]
     /// callers such as [`crate::RevealContextService`] and [`crate::MaskService`]).
     ///
-    /// Note that [`Workspace::active_key`] remains live on the [`Workspace`] instance until
-    /// `Workspace` itself is dropped.
+    /// To also clear and zeroize the active workspace master key (for `Passphrase` workspaces),
+    /// call [`Workspace::lock_keys`].
     pub fn clear(&self) {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         guard.clear();
@@ -509,17 +509,23 @@ impl LoadedPlanState {
     }
 }
 
+struct ActiveKeyState {
+    master_key: LedgerMasterKey,
+    key_source: KeySource,
+    key_warning: Option<KeyProviderWarning>,
+}
+
 /// Central L2 workspace facade holding configuration, localization, keys, and a hot-reloadable
 /// `Arc<ArcSwap<DetectionPlan>>`.
 pub struct Workspace {
     store: WorkspaceStore,
-    config: WorkspaceConfig,
+    config_swap: ArcSwap<WorkspaceConfig>,
     governor: Arc<MemoryGovernor>,
-    localizer: Localizer,
+    localizer_swap: ArcSwap<Localizer>,
+    locale_override: Option<String>,
     keys: WorkspaceKeyRegistry,
-    active_key: LedgerMasterKey,
-    key_source: KeySource,
-    key_warning: Option<KeyProviderWarning>,
+    key_state: RwLock<Option<ActiveKeyState>>,
+    key_op_lock: Mutex<()>,
     host_capabilities: BTreeSet<String>,
     candidate_backends: Arc<[Arc<dyn CandidateBackend>]>,
     analyzer_backends: Arc<[Arc<dyn AnalyzerBackend>]>,
@@ -542,11 +548,23 @@ pub struct Workspace {
 impl fmt::Debug for Workspace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state_swap.load();
+        let localizer = self.localizer();
+        let (unlocked, key_source, key_warning) = {
+            let guard = self
+                .key_state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            match guard.as_ref() {
+                Some(ks) => (true, Some(ks.key_source), ks.key_warning),
+                None => (false, None, None),
+            }
+        };
         f.debug_struct("Workspace")
             .field("paths", self.store.paths())
-            .field("locale", &self.localizer.locale())
-            .field("key_source", &self.key_source)
-            .field("key_warning", &self.key_warning)
+            .field("locale", &localizer.locale())
+            .field("unlocked", &unlocked)
+            .field("key_source", &key_source)
+            .field("key_warning", &key_warning)
             .field("packs_count", &state.packs.len())
             .field("candidate_backends_count", &self.candidate_backends.len())
             .field("analyzer_backends_count", &self.analyzer_backends.len())
@@ -589,27 +607,52 @@ impl Workspace {
 
     /// Opens a workspace, loading config, localization, master key, scan profile, `.adspack`s,
     /// and compiling the initial [`DetectionPlan`].
-    #[allow(clippy::too_many_lines)]
     pub fn open(options: WorkspaceOpenOptions) -> Result<Self, AppError> {
+        Self::open_inner(options, true)
+    }
+
+    /// Opens a workspace in a locked state without loading or deriving the master key.
+    ///
+    /// Loads `config.toml` (or defaults), [`Localizer`], [`MemoryGovernor`], plugins, `.adspack`s,
+    /// and compiles the initial [`DetectionPlan`] with [`Self::is_unlocked`] returning `false` and
+    /// an empty [`WorkspaceKeyRegistry`]. Call [`Self::unlock_keys`] to unlock key material later
+    /// without reloading packs or plugins.
+    pub fn open_locked(options: WorkspaceOpenOptions) -> Result<Self, AppError> {
+        Self::open_inner(options, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn open_inner(options: WorkspaceOpenOptions, load_key: bool) -> Result<Self, AppError> {
         let store = WorkspaceStore::from_mode(options.mode);
         if options.init_dirs {
             store.init_dirs()?;
         }
 
-        let key_handle = crate::open_workspace_key(
-            &store,
-            options.passphrase.as_deref().map(String::as_str),
-            options.keystore_backend.as_deref(),
-        )?;
-        let config = key_handle.config;
+        let (config, initial_key_state) = if load_key {
+            let key_handle = crate::open_workspace_key(
+                &store,
+                options.passphrase.as_deref().map(String::as_str),
+                options.keystore_backend.as_deref(),
+            )?;
+            (
+                key_handle.config,
+                Some(ActiveKeyState {
+                    master_key: key_handle.master_key,
+                    key_source: key_handle.key_source,
+                    key_warning: key_handle.key_warning,
+                }),
+            )
+        } else {
+            (store.load_or_default_config()?, None)
+        };
+
         let effective_locale = options.locale_override.as_deref().unwrap_or(&config.locale);
         let localizer = Localizer::new(effective_locale);
-        let master_key = key_handle.master_key;
-        let key_source = key_handle.key_source;
-        let key_warning = key_handle.key_warning;
 
         let keys = WorkspaceKeyRegistry::new();
-        keys.insert(master_key.clone());
+        if let Some(ref key_state) = initial_key_state {
+            keys.insert(key_state.master_key.clone());
+        }
 
         let profile = load_effective_profile(
             &store,
@@ -673,13 +716,13 @@ impl Workspace {
 
         Ok(Self {
             store,
-            config,
+            config_swap: ArcSwap::from_pointee(config),
             governor,
-            localizer,
+            localizer_swap: ArcSwap::from_pointee(localizer),
+            locale_override: options.locale_override,
             keys,
-            active_key: master_key,
-            key_source,
-            key_warning,
+            key_state: RwLock::new(initial_key_state),
+            key_op_lock: Mutex::new(()),
             host_capabilities: options.host_capabilities,
             candidate_backends,
             analyzer_backends,
@@ -791,10 +834,10 @@ impl Workspace {
         self.store.paths()
     }
 
-    /// Returns the loaded [`WorkspaceConfig`].
+    /// Returns an `Arc` clone of the currently active [`WorkspaceConfig`].
     #[must_use]
-    pub const fn config(&self) -> &WorkspaceConfig {
-        &self.config
+    pub fn config(&self) -> Arc<WorkspaceConfig> {
+        self.config_swap.load_full()
     }
 
     /// Returns the workspace [`MemoryGovernor`].
@@ -803,10 +846,10 @@ impl Workspace {
         &self.governor
     }
 
-    /// Returns the active [`Localizer`].
+    /// Returns an `Arc` clone of the currently active [`Localizer`].
     #[must_use]
-    pub const fn localizer(&self) -> &Localizer {
-        &self.localizer
+    pub fn localizer(&self) -> Arc<Localizer> {
+        self.localizer_swap.load_full()
     }
 
     /// Returns the thread-safe [`WorkspaceKeyRegistry`] (`impl KeyLookup`).
@@ -820,28 +863,138 @@ impl Workspace {
         self.keys.insert(key);
     }
 
-    /// Returns the active [`LedgerMasterKey`] for new scans.
+    /// Returns `true` when the workspace master key is currently unlocked and loaded in memory.
     #[must_use]
-    pub const fn active_key(&self) -> &LedgerMasterKey {
-        &self.active_key
+    pub fn is_unlocked(&self) -> bool {
+        self.key_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
-    /// Returns the 32-byte `key_id` of the active master key.
-    #[must_use]
-    pub const fn active_key_id(&self) -> &[u8; 32] {
-        self.active_key.key_id()
+    /// Returns the active [`LedgerMasterKey`] for new scans, or
+    /// `Err(AppError::Config(ConfigError::MissingPassphrase))` when the workspace is locked.
+    pub fn try_active_key(&self) -> Result<LedgerMasterKey, AppError> {
+        let guard = self
+            .key_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|state| state.master_key.clone())
+            .ok_or(AppError::Config(ConfigError::MissingPassphrase))
     }
 
-    /// Returns the [`KeySource`] that supplied the active master key.
+    /// Returns the 32-byte `key_id` of the active master key when unlocked, or `None` when locked.
     #[must_use]
-    pub const fn key_source(&self) -> KeySource {
-        self.key_source
+    pub fn active_key_id_opt(&self) -> Option<[u8; 32]> {
+        let guard = self
+            .key_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map(|state| *state.master_key.key_id())
+    }
+
+    /// Returns the [`KeySource`] that supplied the active master key when unlocked, or `None` when locked.
+    #[must_use]
+    pub fn key_source_opt(&self) -> Option<KeySource> {
+        let guard = self
+            .key_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map(|state| state.key_source)
     }
 
     /// Returns the optional [`KeyProviderWarning`] emitted on key initialization.
     #[must_use]
-    pub const fn key_warning(&self) -> Option<KeyProviderWarning> {
-        self.key_warning
+    pub fn key_warning(&self) -> Option<KeyProviderWarning> {
+        let guard = self
+            .key_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().and_then(|state| state.key_warning)
+    }
+
+    /// Zeroizes and clears the active [`LedgerMasterKey`] and [`WorkspaceKeyRegistry`] without
+    /// unloading packs, plugins, or interrupting active [`crate::ScanSession`]s.
+    ///
+    /// Idempotent for `Passphrase` workspaces; returns [`AppError::InvalidInput`] for `Auto` and
+    /// `KeyFile` workspaces.
+    pub fn lock_keys(&self) -> Result<(), AppError> {
+        let _op_guard = self
+            .key_op_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let config = self.config();
+        if !matches!(
+            config.key_provider,
+            ads_config::KeyProviderSetting::Passphrase { .. }
+        ) {
+            return Err(AppError::InvalidInput(String::from(
+                "lock_keys is only supported for passphrase-protected workspaces",
+            )));
+        }
+        {
+            let mut guard = self
+                .key_state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = None;
+        }
+        self.keys.clear();
+        Ok(())
+    }
+
+    /// Unlocks or refreshes the workspace master key and [`WorkspaceKeyRegistry`] without
+    /// recompiling `.adspack` plans or reloading plugins, atomically updating `config()` and
+    /// `localizer()` (preserving `locale_override`).
+    pub fn unlock_keys(
+        &self,
+        passphrase: Option<&str>,
+        keystore: Option<&dyn OsKeystoreBackend>,
+    ) -> Result<KeySource, AppError> {
+        let _op_guard = self
+            .key_op_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key_handle = crate::open_workspace_key(&self.store, passphrase, keystore)?;
+        let effective_locale = self
+            .locale_override
+            .as_deref()
+            .unwrap_or(&key_handle.config.locale);
+        let next_localizer = Localizer::new(effective_locale);
+        let key_source = key_handle.key_source;
+        self.keys.insert(key_handle.master_key.clone());
+        {
+            let mut guard = self
+                .key_state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(ActiveKeyState {
+                master_key: key_handle.master_key,
+                key_source,
+                key_warning: key_handle.key_warning,
+            });
+        }
+        self.config_swap.store(Arc::new(key_handle.config));
+        self.localizer_swap.store(Arc::new(next_localizer));
+        Ok(key_source)
+    }
+
+    /// Reloads `config.toml` from disk and atomically updates [`Self::config`] and
+    /// [`Self::localizer`] (preserving `locale_override`) without reloading packs or plugins.
+    pub fn reload_config(&self) -> Result<Arc<WorkspaceConfig>, AppError> {
+        let _op_guard = self
+            .key_op_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let config = self.store.load_or_default_config()?;
+        let effective_locale = self.locale_override.as_deref().unwrap_or(&config.locale);
+        let next_localizer = Localizer::new(effective_locale);
+        let next_config = Arc::new(config);
+        self.config_swap.store(Arc::clone(&next_config));
+        self.localizer_swap.store(Arc::new(next_localizer));
+        Ok(next_config)
     }
 
     /// Returns the shared [`Arc<ArcSwap<DetectionPlan>>`] handle for lock-free hot-reload access.
@@ -880,7 +1033,8 @@ impl Workspace {
     #[must_use]
     pub fn list_packs(&self, locale: Option<&str>) -> Vec<InstalledPackInfo> {
         let state = self.state_swap.load();
-        let effective_locale = locale.unwrap_or_else(|| self.localizer.locale());
+        let localizer = self.localizer();
+        let effective_locale = locale.unwrap_or_else(|| localizer.locale());
         let mut out: Vec<InstalledPackInfo> = state
             .packs
             .iter()
@@ -922,7 +1076,8 @@ impl Workspace {
     #[must_use]
     pub fn detector_catalog(&self, locale: Option<&str>) -> Vec<DetectorCatalogEntry> {
         let state = self.state_swap.load();
-        let effective_locale = locale.unwrap_or_else(|| self.localizer.locale());
+        let localizer = self.localizer();
+        let effective_locale = locale.unwrap_or_else(|| localizer.locale());
         let mut entries: Vec<DetectorCatalogEntry> = state
             .full_catalog
             .detectors()
@@ -1173,10 +1328,21 @@ impl Workspace {
         crate::ConnectionService::new(self.store())
     }
 
-    /// Returns a [`crate::SecretVaultService`] bound to this workspace's [`WorkspaceStore`] and active master key.
-    #[must_use]
-    pub fn secret_vault(&self) -> crate::SecretVaultService<'_> {
-        crate::SecretVaultService::new(self.store(), self.active_key.clone(), self.key_source)
+    /// Returns a [`crate::SecretVaultService`] bound to this workspace's [`WorkspaceStore`] and
+    /// active master key, or `Err(AppError::Config(ConfigError::MissingPassphrase))` when locked.
+    pub fn try_secret_vault(&self) -> Result<crate::SecretVaultService<'_>, AppError> {
+        let guard = self
+            .key_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let state = guard
+            .as_ref()
+            .ok_or(AppError::Config(ConfigError::MissingPassphrase))?;
+        Ok(crate::SecretVaultService::new(
+            self.store(),
+            state.master_key.clone(),
+            state.key_source,
+        ))
     }
 
     pub(crate) fn build_per_scan_plan_state(
@@ -1864,5 +2030,153 @@ mod tests {
         let catalog_reloaded = ws.detector_catalog(None);
         let keys: Vec<&str> = catalog_reloaded.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(keys, vec!["a.card_pan", "ru.inn_12", "z.secret_token"]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn open_locked_unlock_lock_and_reload_config_lifecycle() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+
+        let cfg = WorkspaceConfig {
+            locale: String::from("en"),
+            key_provider: ads_config::KeyProviderSetting::Passphrase { meta_path: None },
+            ..WorkspaceConfig::default()
+        };
+        store.save_config(&cfg).expect("save passphrase config");
+
+        // Initialize key_meta.json with a known passphrase first.
+        let initial_handle = crate::open_workspace_key(&store, Some("correct-horse"), None)
+            .expect("init passphrase key");
+        let expected_key_id = *initial_handle.master_key.key_id();
+
+        // 1. open_locked loads config, localizer, and plan without unlocking keys.
+        let mut opts = WorkspaceOpenOptions::portable(tmp.path());
+        opts.locale_override = Some(String::from("ru"));
+        let ws = Workspace::open_locked(opts).expect("open_locked");
+
+        assert!(!ws.is_unlocked());
+        assert_eq!(ws.active_key_id_opt(), None);
+        assert_eq!(ws.key_source_opt(), None);
+        assert_eq!(ws.key_warning(), None);
+        assert!(!ws.key_registry().contains(&expected_key_id));
+        assert_eq!(ws.localizer().locale(), "ru");
+
+        let err_key = ws.try_active_key().expect_err("locked active key");
+        assert_eq!(err_key.code(), crate::AppErrorCode::PassphraseRequired);
+        let err_vault = ws.try_secret_vault().expect_err("locked secret vault");
+        assert_eq!(err_vault.code(), crate::AppErrorCode::PassphraseRequired);
+
+        let dbg_locked = format!("{ws:?}");
+        assert!(dbg_locked.contains("unlocked: false"));
+
+        let plan_before = ws.plan();
+        let state_before = ws.plan_state();
+
+        // 2. Wrong passphrase fails with WrongPassphrase and keeps workspace locked.
+        let wrong_err = ws
+            .unlock_keys(Some("wrong-pass"), None)
+            .expect_err("wrong passphrase");
+        assert_eq!(wrong_err.code(), crate::AppErrorCode::WrongPassphrase);
+        assert!(!ws.is_unlocked());
+
+        // 3. Correct passphrase unlocks key and registry without recompiling plan, preserving locale_override.
+        let source = ws
+            .unlock_keys(Some("correct-horse"), None)
+            .expect("unlock with correct passphrase");
+        assert_eq!(source, KeySource::ExplicitPassphrase);
+        assert!(ws.is_unlocked());
+        assert_eq!(ws.active_key_id_opt(), Some(expected_key_id));
+        assert_eq!(ws.key_source_opt(), Some(KeySource::ExplicitPassphrase));
+        assert!(ws.key_registry().contains(&expected_key_id));
+        assert_eq!(
+            *ws.try_active_key().expect("unlocked key").key_id(),
+            expected_key_id
+        );
+        assert!(ws.try_secret_vault().is_ok());
+        assert!(Arc::ptr_eq(&plan_before, &ws.plan()));
+        assert!(Arc::ptr_eq(&state_before, &ws.plan_state()));
+        assert_eq!(ws.localizer().locale(), "ru");
+
+        let dbg_unlocked = format!("{ws:?}");
+        assert!(dbg_unlocked.contains("unlocked: true"));
+
+        // 4. lock_keys clears active key & registry, is idempotent, and preserves plan Arc.
+        ws.lock_keys().expect("first lock_keys");
+        assert!(!ws.is_unlocked());
+        assert_eq!(ws.active_key_id_opt(), None);
+        assert!(!ws.key_registry().contains(&expected_key_id));
+        assert!(Arc::ptr_eq(&plan_before, &ws.plan()));
+        assert!(Arc::ptr_eq(&state_before, &ws.plan_state()));
+        ws.lock_keys().expect("second lock_keys is idempotent");
+
+        // 5. reload_config updates config atomically and preserves locale_override.
+        let mut updated_cfg = store.load_or_default_config().expect("load cfg");
+        updated_cfg.locale = String::from("en");
+        updated_cfg.memory_profile = ads_config::MemoryProfileSetting::MaxServer;
+        store.save_config(&updated_cfg).expect("save updated cfg");
+
+        let reloaded = ws.reload_config().expect("reload_config");
+        assert_eq!(
+            reloaded.memory_profile,
+            ads_config::MemoryProfileSetting::MaxServer
+        );
+        assert_eq!(
+            ws.config().memory_profile,
+            ads_config::MemoryProfileSetting::MaxServer
+        );
+        // locale_override ("ru") is preserved even though config.locale is "en".
+        assert_eq!(ws.localizer().locale(), "ru");
+        assert!(Arc::ptr_eq(&plan_before, &ws.plan()));
+        assert!(Arc::ptr_eq(&state_before, &ws.plan_state()));
+    }
+
+    #[test]
+    fn reload_config_updates_localizer_when_no_locale_override() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = WorkspaceStore::portable(tmp.path());
+        store.init_dirs().expect("init dirs");
+
+        let mut cfg = WorkspaceConfig {
+            locale: String::from("en"),
+            ..WorkspaceConfig::default()
+        };
+        store.save_config(&cfg).expect("save initial config");
+
+        let ws = Workspace::open_locked(WorkspaceOpenOptions::portable(tmp.path()))
+            .expect("open_locked");
+        assert_eq!(ws.localizer().locale(), "en");
+
+        cfg.locale = String::from("ru");
+        store.save_config(&cfg).expect("save ru config");
+        ws.reload_config().expect("reload_config");
+        assert_eq!(ws.localizer().locale(), "ru");
+    }
+
+    #[test]
+    fn lock_keys_rejects_auto_and_key_file_providers() {
+        let tmp_auto = TempDir::new().expect("tempdir auto");
+        let mut opts_auto = WorkspaceOpenOptions::portable(tmp_auto.path());
+        opts_auto.init_dirs = true;
+        opts_auto.keystore_backend = Some(Box::new(InMemoryKeystoreBackend::new()));
+        let ws_auto = Workspace::open(opts_auto).expect("open auto workspace");
+        let err_auto = ws_auto.lock_keys().expect_err("lock_keys on Auto");
+        assert_eq!(err_auto.code(), crate::AppErrorCode::InvalidInput);
+        assert!(ws_auto.is_unlocked());
+
+        let tmp_kf = TempDir::new().expect("tempdir keyfile");
+        let store_kf = WorkspaceStore::portable(tmp_kf.path());
+        store_kf.init_dirs().expect("init dirs");
+        let key_file = tmp_kf.path().join("master.key");
+        let cfg_kf = WorkspaceConfig {
+            key_provider: ads_config::KeyProviderSetting::KeyFile { path: key_file },
+            ..WorkspaceConfig::default()
+        };
+        store_kf.save_config(&cfg_kf).expect("save keyfile config");
+        let ws_kf = Workspace::open_locked(WorkspaceOpenOptions::portable(tmp_kf.path()))
+            .expect("open_locked keyfile");
+        let err_kf = ws_kf.lock_keys().expect_err("lock_keys on KeyFile");
+        assert_eq!(err_kf.code(), crate::AppErrorCode::InvalidInput);
     }
 }

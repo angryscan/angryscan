@@ -462,7 +462,7 @@ fn value_hmacs_mask_everywhere_and_fail_closed_on_incomplete_and_truncated() {
 
     // 3. Synthetic Paused scan -> value_hmacs rejected with Err(AppError::InvalidInput)
     let paused_ulid = "01TEST00000000000000000001";
-    let key_id = *ws.active_key_id();
+    let key_id = ws.active_key_id_opt().expect("active key");
     let cfg = ScanStoreConfig {
         scan_ulid: Some(paused_ulid.to_owned()),
         started_at_ns: 1,
@@ -1176,7 +1176,7 @@ fn honest_dry_run_detects_signed_stale_unverified_truncated_and_remote_without_d
     let syn_file = tmp.path().join("syn.txt");
     fs::write(&syn_file, format!("card={raw_card}\n")).unwrap();
     let syn_uri = format!("file://{}", syn_file.display());
-    let key_id = *ws.active_key_id();
+    let key_id = ws.active_key_id_opt().expect("active key");
     let syn_cfg = ScanStoreConfig {
         scan_ulid: Some(syn_ulid.to_owned()),
         started_at_ns: 1,

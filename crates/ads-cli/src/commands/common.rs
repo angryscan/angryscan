@@ -235,7 +235,7 @@ pub fn emit_plugin_warnings(workspace: &Workspace) {
 pub fn emit_pack_warnings(workspace: &Workspace) {
     let localizer = workspace.localizer();
     for warning in workspace.pack_warnings() {
-        eprintln!("{}", warning.format_localized(localizer));
+        eprintln!("{}", warning.format_localized(localizer.as_ref()));
     }
 }
 

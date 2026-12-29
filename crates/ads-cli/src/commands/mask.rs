@@ -176,15 +176,15 @@ pub fn execute_mask(global: &GlobalArgs, args: &MaskArgs) -> CmdResult {
     let report = if args.object.len() == 1 && args.uri.is_empty() {
         let obj_res = mask_svc
             .mask_object_in_scan(&args.scan, args.object[0], &options)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+            .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?;
         single_result_to_report(&args.scan, options.mode, obj_res)
     } else {
         mask_svc
             .mask_scan(&args.scan, &options)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?
+            .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?
     };
 
-    emit_mask_stderr_diagnostics(&report, localizer);
+    emit_mask_stderr_diagnostics(&report, localizer.as_ref());
 
     if global.json {
         print_mask_json(&report)?;

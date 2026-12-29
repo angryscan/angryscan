@@ -2222,7 +2222,7 @@ fn resume_scan_rejects_non_resumable_sources_and_supports_legacy_missing_scan_sp
             ads_store::ScanStoreConfig {
                 scan_ulid: Some(ulid.to_owned()),
                 started_at_ns: 1_700_000_000,
-                key_id: *ws.active_key_id(),
+                key_id: ws.active_key_id_opt().expect("active key"),
                 plan_fingerprint: ws.plan_fingerprint(),
                 read_plan: ads_app::ReadPlan::Full,
                 scan_profile: ws.active_profile().id,
@@ -2508,7 +2508,7 @@ fn reconcile_interrupted_scans_rebuilds_index_preserves_targets_and_skips_active
             ads_store::ScanStoreConfig {
                 scan_ulid: Some(ulid.to_owned()),
                 started_at_ns: 1_700_000_000,
-                key_id: *ws.active_key_id(),
+                key_id: ws.active_key_id_opt().expect("active key"),
                 plan_fingerprint: ws.plan_fingerprint(),
                 read_plan: ads_app::ReadPlan::Full,
                 scan_profile: ws.active_profile().id,
@@ -2948,7 +2948,7 @@ fn reconcile_interrupted_scans_syncs_stale_index_entry_when_meta_already_non_act
         ads_store::ScanStoreConfig {
             scan_ulid: Some(String::from("01ARZ3NDEKTSV4RRFFQ69RECON8")),
             started_at_ns: 1_700_000_000,
-            key_id: *ws.active_key_id(),
+            key_id: ws.active_key_id_opt().expect("active key"),
             plan_fingerprint: ws.plan_fingerprint(),
             read_plan: ads_app::ReadPlan::Full,
             scan_profile: ws.active_profile().id,
@@ -3142,7 +3142,10 @@ fn bench_key_file_toml_config_opens_workspace_without_keystore() {
     opts.pack_discovery.binary_packs_dir_override = Some(None);
     let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
         .expect("open workspace with explicit key_file");
-    assert_eq!(ws.key_source(), ads_app::KeySource::ExplicitKeyFile);
+    assert_eq!(
+        ws.key_source_opt(),
+        Some(ads_app::KeySource::ExplicitKeyFile)
+    );
 }
 
 #[test]
@@ -5194,7 +5197,7 @@ fn non_fs_source_providers_locator_delegates_custom_validator_and_mixed_mask_sca
     assert_eq!(ws.source_locator_providers().len(), 1);
     assert_eq!(ws.locator_delegates().len(), 1);
 
-    let key = ws.active_key();
+    let key = ws.try_active_key().expect("active key");
     let key_id = *key.key_id();
     let plan = ws.plan();
     let det_id = plan
