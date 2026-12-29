@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ads_config::{
@@ -273,8 +273,11 @@ pub struct LoadedPlanState {
     pub untrusted_pack_ids: Vec<String>,
     /// Non-fatal warnings emitted during pack loading.
     pub warnings: Vec<PackLoadWarning>,
-    /// Active [`ScanProfileConfig`].
+    /// Active [`ScanProfileConfig`] (original profile before rule-group expansion).
     pub profile: ScanProfileConfig,
+    /// Self-contained [`ScanProfileConfig`] snapshot with `enabled_rule_groups` expanded,
+    /// active file-backed `user_dictionaries` inlined into `entries`, and `enabled_rule_groups` cleared.
+    pub materialized_profile: ScanProfileConfig,
     /// Compiled [`PlanOptions`] used to build the active [`DetectionPlan`].
     pub plan_options: PlanOptions,
     /// Effective [`ScanProfile`] (`Balanced` or `HighRecall`).
@@ -1055,7 +1058,7 @@ impl Workspace {
         let active_analyzer_meta =
             collect_active_analyzer_fingerprint_meta(&self.analyzer_backends);
         let state = build_plan_from_shared_packs(
-            Some(self.store.paths().config_dir()),
+            Some(&self.store),
             Arc::clone(&current.packs),
             Some(Arc::clone(&current.full_catalog)),
             current.source_paths.clone(),
@@ -1140,6 +1143,66 @@ impl Workspace {
         crate::SecretVaultService::new(self.store(), self.active_key.clone(), self.key_source)
     }
 
+    pub(crate) fn build_per_scan_plan_state(
+        &self,
+        profile_override: Option<ScanProfileConfig>,
+        disabled_packs: &[String],
+        allowed_pack_ids: Option<&BTreeSet<String>>,
+        active_analyzers: &[AnalyzerFingerprintMeta],
+        active_validators: &[ActiveValidatorFingerprintMeta],
+    ) -> Result<Arc<LoadedPlanState>, AppError> {
+        let current = self.state_swap.load_full();
+        let profile = profile_override.unwrap_or_else(|| current.profile.clone());
+        let disabled_set: BTreeSet<&str> = disabled_packs.iter().map(String::as_str).collect();
+        let mut filtered_packs = Vec::with_capacity(current.packs.len());
+        let mut filtered_paths = Vec::with_capacity(current.packs.len());
+        let mut filtered_untrusted_ids = Vec::new();
+
+        for (idx, pack) in current.packs.iter().enumerate() {
+            let source_path = current.source_paths.get(idx).cloned().unwrap_or_default();
+            let effective_id = if pack.pack_id().is_empty() {
+                source_path.file_name().map_or_else(
+                    || source_path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            } else {
+                pack.pack_id().to_owned()
+            };
+            if disabled_set.contains(effective_id.as_str()) {
+                continue;
+            }
+            if let Some(allowed) = allowed_pack_ids
+                && !allowed.contains(&effective_id)
+            {
+                continue;
+            }
+            if pack.is_untrusted() {
+                filtered_untrusted_ids.push(effective_id);
+            }
+            filtered_packs.push(Arc::clone(pack));
+            filtered_paths.push(source_path);
+        }
+        filtered_untrusted_ids.sort();
+        filtered_untrusted_ids.dedup();
+
+        let state = build_plan_from_shared_packs(
+            Some(&self.store),
+            Arc::new(filtered_packs),
+            None,
+            filtered_paths,
+            current.origin,
+            current.untrusted_packs_allowed,
+            filtered_untrusted_ids,
+            current.warnings.clone(),
+            &self.host_capabilities,
+            &self.candidate_backends,
+            active_analyzers,
+            active_validators,
+            profile,
+        )?;
+        Ok(Arc::new(state))
+    }
+
     pub(crate) fn scan_dir(&self, scan_ulid: &str) -> Result<PathBuf, AppError> {
         let dir = self.store.paths().scan_dir(scan_ulid)?;
         if !dir.join("meta.json").is_file() {
@@ -1210,7 +1273,7 @@ fn compile_plan_and_state(
     let shared_packs: Arc<Vec<Arc<Pack>>> = Arc::new(packs.into_iter().map(Arc::new).collect());
 
     build_plan_from_shared_packs(
-        Some(store.paths().config_dir()),
+        Some(store),
         shared_packs,
         None,
         source_paths,
@@ -1226,9 +1289,130 @@ fn compile_plan_and_state(
     )
 }
 
+fn check_unique_rule_key(
+    key: &str,
+    active_pack_keys: &BTreeSet<String>,
+    seen_keys: &mut BTreeSet<String>,
+    origin: &str,
+) -> Result<(), AppError> {
+    if active_pack_keys.contains(key) {
+        return Err(AppError::InvalidInput(format!(
+            "rule key '{key}' ({origin}) collides with active pack detector key"
+        )));
+    }
+    if !seen_keys.insert(key.to_owned()) {
+        return Err(AppError::InvalidInput(format!(
+            "duplicate or colliding rule key '{key}' ({origin})"
+        )));
+    }
+    Ok(())
+}
+
+fn materialize_profile_rules(
+    profile: &ScanProfileConfig,
+    store: Option<&WorkspaceStore>,
+    active_pack_keys: &BTreeSet<String>,
+) -> Result<ScanProfileConfig, AppError> {
+    let mut materialized = profile.clone();
+    let mut seen_keys = BTreeSet::new();
+
+    for sig in &materialized.user_signatures {
+        check_unique_rule_key(
+            &sig.key,
+            active_pack_keys,
+            &mut seen_keys,
+            "profile user_signature",
+        )?;
+    }
+    for rule in &materialized.user_regexes {
+        check_unique_rule_key(
+            &rule.key,
+            active_pack_keys,
+            &mut seen_keys,
+            "profile user_regex",
+        )?;
+    }
+    for dict in &materialized.user_dictionaries {
+        check_unique_rule_key(
+            &dict.key,
+            active_pack_keys,
+            &mut seen_keys,
+            "profile user_dictionary",
+        )?;
+    }
+
+    if !materialized.enabled_rule_groups.is_empty() {
+        let Some(ws_store) = store else {
+            return Err(AppError::InvalidInput(String::from(
+                "cannot resolve profile.enabled_rule_groups without a workspace store",
+            )));
+        };
+        let mut seen_groups = BTreeSet::new();
+        let group_ids = std::mem::take(&mut materialized.enabled_rule_groups);
+        for group_id in group_ids {
+            if !seen_groups.insert(group_id.clone()) {
+                return Err(AppError::InvalidInput(format!(
+                    "duplicate rule group '{group_id}' in profile.enabled_rule_groups"
+                )));
+            }
+            let group = ws_store.load_rule_group(&group_id)?;
+            for sig in group.signatures {
+                check_unique_rule_key(
+                    &sig.key,
+                    active_pack_keys,
+                    &mut seen_keys,
+                    &format!("rule group '{group_id}' signature"),
+                )?;
+                materialized.user_signatures.push(sig);
+            }
+            for rule in group.regexes {
+                check_unique_rule_key(
+                    &rule.key,
+                    active_pack_keys,
+                    &mut seen_keys,
+                    &format!("rule group '{group_id}' regex"),
+                )?;
+                materialized.user_regexes.push(rule);
+            }
+            for dict in group.dictionaries {
+                check_unique_rule_key(
+                    &dict.key,
+                    active_pack_keys,
+                    &mut seen_keys,
+                    &format!("rule group '{group_id}' dictionary"),
+                )?;
+                materialized.user_dictionaries.push(dict);
+            }
+        }
+    }
+
+    let config_dir = store.map(|s| s.paths().config_dir());
+    let user_dicts_disabled = materialized
+        .disabled_categories
+        .iter()
+        .any(|c| c == "user_dictionary");
+    for dict in &mut materialized.user_dictionaries {
+        if dict.path.is_some() {
+            if !dict.enabled
+                || user_dicts_disabled
+                || materialized
+                    .min_severity
+                    .is_some_and(|min| dict.severity < min)
+            {
+                continue;
+            }
+            let resolved = ads_config::resolve_user_dictionary_rule(dict, config_dir)?;
+            dict.entries = Some(resolved.entries);
+            dict.path = None;
+        }
+    }
+
+    Ok(materialized)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_plan_from_shared_packs(
-    config_dir: Option<&Path>,
+    store: Option<&WorkspaceStore>,
     shared_packs: Arc<Vec<Arc<Pack>>>,
     cached_full_catalog: Option<Arc<ResolvedCatalog>>,
     source_paths: Vec<PathBuf>,
@@ -1257,9 +1441,21 @@ fn build_plan_from_shared_packs(
         )
     };
 
-    let plan_options =
-        plan_options_for_sources_in_dir(&profile, config_dir, &sources, host_capabilities)?;
-    let scan_profile: ScanProfile = profile.scan_profile.into();
+    let active_pack_keys: BTreeSet<String> = full_catalog
+        .detectors()
+        .iter()
+        .map(|resolved| resolved.detector.key.clone())
+        .collect();
+    let materialized_profile = materialize_profile_rules(&profile, store, &active_pack_keys)?;
+    let config_dir = store.map(|s| s.paths().config_dir());
+
+    let plan_options = plan_options_for_sources_in_dir(
+        &materialized_profile,
+        config_dir,
+        &sources,
+        host_capabilities,
+    )?;
+    let scan_profile: ScanProfile = materialized_profile.scan_profile.into();
     let plan = Arc::new(DetectionPlan::from_sources_with_backends(
         sources,
         host_capabilities,
@@ -1269,7 +1465,7 @@ fn build_plan_from_shared_packs(
     let plan_fingerprint = compute_profile_plan_fingerprint_with_plugins(
         &plan,
         &plan_options,
-        &profile,
+        &materialized_profile,
         active_analyzers,
         active_validators,
     );
@@ -1286,6 +1482,7 @@ fn build_plan_from_shared_packs(
         untrusted_pack_ids,
         warnings,
         profile,
+        materialized_profile,
         plan_options,
         scan_profile,
         plan_fingerprint,

@@ -1476,16 +1476,16 @@ fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
         ScanLifecycleState::Paused { epoch: 0 }
     );
 
-    // 2. Plan fingerprint mismatch after profile change must fail BEFORE mutating meta/WAL.
-    let other_profile = ScanProfileConfig {
-        id: String::from("other"),
-        disabled_detectors: vec![String::from("test.inn")],
-        ..ScanProfileConfig::default()
-    };
+    // 2. Plan fingerprint mismatch (e.g. mutated scan_spec.profile_snapshot) must fail BEFORE mutating meta/WAL.
+    let orig_spec = ws
+        .store()
+        .load_scan_spec(&scan_ulid)
+        .expect("load scan_spec");
+    let mut tampered_spec = orig_spec.clone();
+    tampered_spec.profile_snapshot.disabled_detectors = vec![String::from("test.inn")];
     ws.store()
-        .save_profile(&other_profile)
-        .expect("save profile");
-    ws.reload_profile("other").expect("reload other");
+        .save_scan_spec(&scan_ulid, &tampered_spec)
+        .expect("save tampered spec");
     let fp_err = resume_scan(&ws, &scan_ulid, ResumeScanOptions::default());
     assert!(matches!(fp_err, Err(AppError::InvalidInput(_))));
     let meta_after_fp = ads_store::ScanMeta::read(&scan_dir).expect("read meta");
@@ -1495,12 +1495,10 @@ fn resume_scan_preflight_blocks_errors_without_mutating_paused_state() {
         ScanLifecycleState::Paused { epoch: 0 }
     );
 
-    // Restore original profile, open workspace with empty keyring -> missing key check before mutation.
+    // Restore original scan_spec, open workspace with empty keyring -> missing key check before mutation.
     ws.store()
-        .save_profile(&ScanProfileConfig::default())
-        .expect("save default profile");
-    ws.reload_profile(&ScanProfileConfig::default().id)
-        .expect("restore profile");
+        .save_scan_spec(&scan_ulid, &orig_spec)
+        .expect("restore scan_spec");
     let mut no_key_opts = WorkspaceOpenOptions::portable(&ws_dir);
     no_key_opts.pack_discovery.env_packs_dir_override = Some(None);
     no_key_opts.pack_discovery.binary_packs_dir_override = Some(None);

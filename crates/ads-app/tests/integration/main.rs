@@ -11,6 +11,7 @@ mod opened_scan_and_live_session;
 mod plugin_registry_service;
 mod plugins_and_export;
 mod remote_connector_ops;
+mod rule_groups_options_and_retry;
 mod tuf_registry_store_and_transport;
 mod user_dictionaries;
 mod validator_autoload;

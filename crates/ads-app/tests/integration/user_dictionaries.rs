@@ -194,9 +194,21 @@ fn plan_fingerprint_invalidation_and_excluded_dictionary_skip_disk() {
         "adding a word to the dictionary file must invalidate plan_fingerprint"
     );
 
-    // Resuming the previous scan with the mutated dictionary must fail due to plan_fingerprint mismatch.
+    // scan_spec.json materialized the file dictionary inline (path == None) so resume_scan
+    // uses the snapshot rather than the mutated disk file; removing scan_spec.json falls back
+    // to the live workspace plan and fails due to plan_fingerprint mismatch.
+    let spec = ws
+        .store()
+        .load_scan_spec(&scan_ulid)
+        .expect("load scan_spec");
+    assert_eq!(spec.profile_snapshot.user_dictionaries.len(), 1);
+    assert_eq!(spec.profile_snapshot.user_dictionaries[0].path, None);
+    assert!(spec.profile_snapshot.user_dictionaries[0].entries.is_some());
+
+    fs::remove_file(ws.paths().scan_spec_file(&scan_ulid).expect("spec path"))
+        .expect("remove scan_spec for legacy fallback check");
     let resume_res = resume_scan(&ws, &scan_ulid, ResumeScanOptions::default());
-    let resume_err = resume_res.expect_err("resume must fail after dictionary change");
+    let resume_err = resume_res.expect_err("legacy resume must fail after dictionary change");
     let err_msg = resume_err.to_string().to_ascii_lowercase();
     assert!(
         err_msg.contains("fingerprint") || err_msg.contains("plan"),

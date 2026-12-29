@@ -42,6 +42,9 @@ pub enum ScanSource {
         /// Optional per-scan narrowing scope override (`selected_roots`).
         scope_override: Option<ads_config::ConnectorScopeOverride>,
     },
+    /// Retry strictly the `ObjectStatus::Errored` objects from a previous scan
+    /// (requires [`StartScanOptions::retry_errored_from_scan`]).
+    RetryErrored,
 }
 
 impl fmt::Debug for ScanSource {
@@ -62,6 +65,7 @@ impl fmt::Debug for ScanSource {
                 .field("connection_id", connection_id)
                 .field("scope_override", scope_override)
                 .finish(),
+            Self::RetryErrored => f.write_str("RetryErrored"),
         }
     }
 }
@@ -216,6 +220,16 @@ pub struct StartScanOptions {
     pub export_out: Option<PathBuf>,
     /// Whether automatic post-scan export includes 64-character hex `value_hmac` (default `false`).
     pub export_include_value_hmac: bool,
+    /// Optional human-readable display name persisted in `ScanMeta` and `ScanIndexEntry`.
+    pub display_name: Option<String>,
+    /// Per-scan list of `.adspack` identifiers disabled for this scan without mutating [`crate::Workspace`].
+    pub disabled_packs: Vec<String>,
+    /// Optional per-scan OCR toggle (`Some(false)` strips OCR extractors; `Some(true)` requires an active OCR extractor).
+    pub ocr_enabled: Option<bool>,
+    /// Optional resource/concurrency load profile (`Background`, `Normal`, `Max`); explicit `io_threads`/`cpu_threads`/`memory_profile` take precedence.
+    pub load_profile: Option<ads_config::ScanLoadProfile>,
+    /// Optional parent scan ULID whose `ObjectStatus::Errored` objects should be retried (requires [`ScanSource::RetryErrored`]).
+    pub retry_errored_from_scan: Option<String>,
 }
 
 impl Default for StartScanOptions {
@@ -244,6 +258,11 @@ impl Default for StartScanOptions {
             export_format: None,
             export_out: None,
             export_include_value_hmac: false,
+            display_name: None,
+            disabled_packs: Vec::new(),
+            ocr_enabled: None,
+            load_profile: None,
+            retry_errored_from_scan: None,
         }
     }
 }
@@ -280,6 +299,11 @@ impl fmt::Debug for StartScanOptions {
             .field("export_format", &self.export_format)
             .field("export_out", &self.export_out)
             .field("export_include_value_hmac", &self.export_include_value_hmac)
+            .field("display_name", &self.display_name)
+            .field("disabled_packs", &self.disabled_packs)
+            .field("ocr_enabled", &self.ocr_enabled)
+            .field("load_profile", &self.load_profile)
+            .field("retry_errored_from_scan", &self.retry_errored_from_scan)
             .finish()
     }
 }
@@ -325,6 +349,10 @@ pub struct ResumeScanOptions {
     pub export_out: Option<PathBuf>,
     /// Whether automatic post-scan export includes 64-character hex `value_hmac` (default `false`).
     pub export_include_value_hmac: bool,
+    /// Optional OCR toggle override on resume (`None` inherits `scan_spec.json`).
+    pub ocr_enabled: Option<bool>,
+    /// Optional load profile override on resume (`None` inherits `scan_spec.json`); explicit `io_threads`/`cpu_threads`/`memory_profile` take precedence.
+    pub load_profile: Option<ads_config::ScanLoadProfile>,
 }
 
 impl Default for ResumeScanOptions {
@@ -349,6 +377,8 @@ impl Default for ResumeScanOptions {
             export_format: None,
             export_out: None,
             export_include_value_hmac: false,
+            ocr_enabled: None,
+            load_profile: None,
         }
     }
 }
@@ -378,6 +408,8 @@ impl fmt::Debug for ResumeScanOptions {
             .field("export_format", &self.export_format)
             .field("export_out", &self.export_out)
             .field("export_include_value_hmac", &self.export_include_value_hmac)
+            .field("ocr_enabled", &self.ocr_enabled)
+            .field("load_profile", &self.load_profile)
             .finish()
     }
 }
