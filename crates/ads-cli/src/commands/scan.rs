@@ -272,7 +272,7 @@ pub fn execute_scan(global: &GlobalArgs, args: &ScanArgs, policy: TerminalPolicy
                     format: selector.as_str().to_owned(),
                     available: registry.available_formats(),
                 }),
-                localizer,
+                localizer.as_ref(),
             ));
         };
         if !exporter.supports_streaming() && effective_export_out.is_none() {
@@ -397,12 +397,12 @@ fn run_post_scan_export(
     if let Some(out_path) = export_out {
         export_svc
             .export_scan_to_path(scan_ulid, out_path, &options)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+            .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?;
     } else {
         let writer = BufWriter::new(io::stdout());
         export_svc
             .export_scan_to_writer(scan_ulid, writer, &options)
-            .map_err(|err| localize_and_emit_app_hint(err, localizer))?;
+            .map_err(|err| localize_and_emit_app_hint(err, localizer.as_ref()))?;
     }
     Ok(())
 }
@@ -487,7 +487,7 @@ fn run_resume(
     };
     let starting_guard = signals.begin_starting_scan();
     let session = resume_scan(workspace, scan_ulid, options)
-        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
+        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer().as_ref()))?;
     await_session_with_ux(session, workspace, policy, signals, starting_guard)
 }
 
@@ -535,6 +535,7 @@ fn run_new_scan(
         job_id: job.map(|j| j.id.clone()),
         trigger: ads_app::ScanTrigger::Cli,
         object_telemetry_path: args.object_telemetry.clone(),
+        profile_selector: job.is_some().then(|| args.profile.clone()).flatten(),
         ..StartScanOptions::default()
     };
 
@@ -543,7 +544,7 @@ fn run_new_scan(
         if args.stdin || dash_present {
             let source = build_scan_source(args)?;
             let job_options = ads_app::apply_job_options_to_start_options(j, base_options)
-                .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
+                .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer().as_ref()))?;
             (source, job_options)
         } else {
             let mut effective_job = j.clone();
@@ -551,7 +552,7 @@ fn run_new_scan(
                 effective_job.targets.clone_from(&args.paths);
             }
             ads_app::prepare_scan_from_job(&effective_job, base_options)
-                .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?
+                .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer().as_ref()))?
         }
     } else {
         (build_scan_source(args)?, base_options)
@@ -563,7 +564,7 @@ fn run_new_scan(
 
     let starting_guard = signals.begin_starting_scan();
     let session = start_scan(workspace, source, options)
-        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))?;
+        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer().as_ref()))?;
     await_session_with_ux(session, workspace, policy, signals, starting_guard)
 }
 
@@ -597,7 +598,7 @@ fn await_session_with_ux(
     })?;
     owned_session
         .wait()
-        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer()))
+        .map_err(|err| localize_and_emit_app_hint(err, workspace.localizer().as_ref()))
 }
 
 fn build_scan_source(args: &ScanArgs) -> Result<ScanSource, Box<dyn Error>> {
@@ -768,7 +769,7 @@ fn print_scan_outcome(
     println!(
         "{}: {}",
         localizer.t("cli-summary-status"),
-        format_lifecycle_status(outcome.final_state, localizer)
+        format_lifecycle_status(outcome.final_state, localizer.as_ref())
     );
     let total_objects = outcome
         .summary

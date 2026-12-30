@@ -361,7 +361,10 @@ fn reveal_context_service_is_copy_and_key_registry_clear_disables_reveal() {
 
     // Clear all keys in WorkspaceKeyRegistry -> subsequent reveal returns KeyUnavailable.
     ws.key_registry().clear();
-    assert!(!ws.key_registry().contains(ws.active_key().key_id()));
+    assert!(
+        !ws.key_registry()
+            .contains(&ws.active_key_id_opt().expect("active key"))
+    );
 
     let after_clear = svc
         .reveal_finding_in_scan(&scan_ulid, 1, &findings[0], &opts)

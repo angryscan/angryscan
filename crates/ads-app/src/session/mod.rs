@@ -517,6 +517,7 @@ pub fn start_scan(
     source: ScanSource,
     mut options: StartScanOptions,
 ) -> Result<ScanSession, AppError> {
+    let active_key = workspace.try_active_key()?;
     validate_optional_display_name("display_name", options.display_name.as_deref())?;
 
     let retry_parent_ulid = options.retry_errored_from_scan.take();
@@ -612,7 +613,16 @@ pub fn start_scan(
         let effective_disabled_packs = options.disabled_packs.clone();
         let effective_ocr_enabled = options.ocr_enabled;
         let effective_load_profile = options.load_profile;
-        let plan_state = if effective_disabled_packs.is_empty() {
+        let plan_state = if let Some(ref selector) = options.profile_selector {
+            let profile = workspace.store().load_profile(selector)?;
+            workspace.build_per_scan_plan_state(
+                Some(profile),
+                &effective_disabled_packs,
+                None,
+                &active_analyzer_fp,
+                active_validator_fp,
+            )?
+        } else if effective_disabled_packs.is_empty() {
             workspace.plan_state()
         } else {
             workspace.build_per_scan_plan_state(
@@ -687,14 +697,18 @@ pub fn start_scan(
         other => other,
     };
 
-    let incremental_baseline =
-        resolve_incremental_baseline(workspace, &options.incremental, plan_fingerprint)?;
+    let incremental_baseline = resolve_incremental_baseline(
+        workspace,
+        &options.incremental,
+        plan_fingerprint,
+        active_key.key_id(),
+    )?;
     let boxed_source = resolved_source.source;
     let target_labels = resolved_source.target_labels;
     let spec_source = resolved_source.spec_source;
 
     let telemetry = Arc::new(TelemetryTracker::new());
-    let master_key = workspace.active_key();
+    let master_key = &active_key;
     let (store, streaming_sink) = build_sinks(
         workspace,
         options.output,
@@ -799,6 +813,7 @@ pub fn resume_scan(
     scan_ulid: &str,
     mut options: ResumeScanOptions,
 ) -> Result<ScanSession, AppError> {
+    let active_key = workspace.try_active_key()?;
     let scan_dir = workspace.scan_dir(scan_ulid)?;
     let pre_meta = ads_store::ScanMeta::read(&scan_dir)?;
     let scan_spec = workspace.store().try_load_scan_spec(scan_ulid)?;
@@ -866,14 +881,17 @@ pub fn resume_scan(
         )));
     }
 
-    let master_key = workspace
-        .key_registry()
-        .lookup_key(&pre_meta.key_id)
-        .ok_or_else(|| {
-            AppError::InvalidInput(format!(
-                "master key for scan '{scan_ulid}' is not available in workspace KeyStore"
-            ))
-        })?;
+    let master_key = if pre_meta.key_id == *active_key.key_id() {
+        active_key
+    } else if let Some(key) = workspace.key_registry().lookup_key(&pre_meta.key_id) {
+        key
+    } else if !workspace.is_unlocked() {
+        return Err(AppError::Config(ads_config::ConfigError::MissingPassphrase));
+    } else {
+        return Err(AppError::InvalidInput(format!(
+            "master key for scan '{scan_ulid}' is not available in workspace KeyStore"
+        )));
+    };
 
     let stored_labels = workspace
         .store()
@@ -1284,6 +1302,7 @@ fn resolve_incremental_baseline(
     workspace: &Workspace,
     mode: &IncrementalMode,
     plan_fingerprint: [u8; 32],
+    active_key_id: &[u8; 32],
 ) -> Result<Option<IncrementalBaseline>, AppError> {
     match mode {
         IncrementalMode::Off => Ok(None),
@@ -1294,7 +1313,6 @@ fn resolve_incremental_baseline(
             Ok(Some(store.export_incremental_baseline()))
         }
         IncrementalMode::LatestCompleted => {
-            let active_key_id = *workspace.active_key_id();
             for entry in workspace.store().list_scans()? {
                 if entry.status != ScanLifecycleState::Completed {
                     continue;
@@ -1305,7 +1323,7 @@ fn resolve_incremental_baseline(
                 let Ok(meta) = ads_store::ScanMeta::read(&scan_dir) else {
                     continue;
                 };
-                if meta.plan_fingerprint == plan_fingerprint && meta.key_id == active_key_id {
+                if meta.plan_fingerprint == plan_fingerprint && meta.key_id == *active_key_id {
                     let Ok(store) = ads_store::ScanStore::open_readonly(&scan_dir) else {
                         continue;
                     };
@@ -1373,7 +1391,7 @@ fn build_auto_export_spec(
         ignore_allowlist,
         workspace_store: workspace.store().clone(),
         exporter_registry: Arc::clone(registry),
-        localizer: workspace.localizer().clone(),
+        localizer: (*workspace.localizer()).clone(),
         shared_packs: Arc::clone(shared_packs),
     }))
 }
@@ -1555,7 +1573,7 @@ mod tests {
         StoreCreateParams {
             scan_ulid: Some(String::from(scan_ulid)),
             started_at_ns: 1,
-            key_id: *ws.active_key().key_id(),
+            key_id: *ws.try_active_key().expect("active key").key_id(),
             plan_fingerprint: plan_state.plan_fingerprint,
             read_plan: ReadPlan::Full,
             scan_profile_id: plan_state.profile.id.clone(),
@@ -1589,7 +1607,7 @@ mod tests {
             false,
             None,
             None,
-            *ws.active_key().as_bytes(),
+            *ws.try_active_key().expect("active key").as_bytes(),
             pause_flag,
             0,
             None,
@@ -1998,7 +2016,7 @@ mod tests {
             meta.status = ScanLifecycleState::Paused { epoch: 0 };
             ads_store::ScanMeta::write_atomic(&scan_dir, &meta).expect("write paused meta");
         }
-        let saved_key = ws_quiet.active_key().clone();
+        let saved_key = ws_quiet.try_active_key().expect("active key");
         drop(ws_quiet);
 
         // Simulate resuming on a host/workspace configured with MaxServer memory_profile.

@@ -186,6 +186,9 @@ pub fn apply_job_options_to_start_options(
     if base_options.display_name.is_none() {
         base_options.display_name.clone_from(&job.name);
     }
+    if base_options.profile_selector.is_none() {
+        base_options.profile_selector.clone_from(&job.profile);
+    }
     if base_options.read_plan.is_none() {
         base_options.read_plan = job.read_plan.map(|rp| rp.to_read_plan(1, 8, 65_536));
     }
@@ -554,7 +557,7 @@ pub(super) fn resolve_retry_errored_source(
                     connection_id, conn.plugin_id, plugin_id
                 )));
             }
-            let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
+            let secret_resolver = SecretResolver::new().with_vault(workspace.try_secret_vault()?);
             let opened = workspace.connector_registry().open_loaded_connection(
                 &connections,
                 conn,
@@ -754,7 +757,7 @@ pub(super) fn resolve_scan_source_with_spec(
             }
             _ => Vec::new(),
         };
-        let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
+        let secret_resolver = SecretResolver::new().with_vault(workspace.try_secret_vault()?);
         let opened = workspace.connector_registry().open_loaded_connection(
             &connections,
             conn,
@@ -945,7 +948,7 @@ fn resolve_resume_source_from_spec(
                 }
                 _ => Vec::new(),
             };
-            let secret_resolver = SecretResolver::new().with_vault(workspace.secret_vault());
+            let secret_resolver = SecretResolver::new().with_vault(workspace.try_secret_vault()?);
             let opened = workspace.connector_registry().open_loaded_connection(
                 &connections,
                 conn,

@@ -866,7 +866,7 @@ fn mask_service_zero_download_preflight_for_pdf_and_stage_limit() {
     let pdf_store_cfg = ads_store::ScanStoreConfig {
         scan_ulid: Some(pdf_scan_ulid.clone()),
         started_at_ns: 1,
-        key_id: *ws.active_key_id(),
+        key_id: ws.active_key_id_opt().expect("active key"),
         plan_fingerprint: ws.plan_fingerprint(),
         read_plan: ReadPlan::Full,
         scan_profile: ws.active_profile().id,
@@ -1797,7 +1797,7 @@ fn mask_service_enforces_streaming_download_cap_when_size_is_underreported() {
         ads_store::ScanStoreConfig {
             scan_ulid: Some(scan_ulid.clone()),
             started_at_ns: 1,
-            key_id: *ws.active_key_id(),
+            key_id: ws.active_key_id_opt().expect("active key"),
             plan_fingerprint: ws.plan_fingerprint(),
             read_plan: ReadPlan::Full,
             scan_profile: ws.active_profile().id,
@@ -2206,7 +2206,8 @@ fn scan_source_connector_full_cycle_sanitizes_spec_pauses_and_resumes_with_plugi
     let ws = Workspace::open_with_keystore(opts, Box::new(InMemoryKeystoreBackend::new()))
         .expect("open workspace");
 
-    ws.secret_vault()
+    ws.try_secret_vault()
+        .expect("secret vault")
         .set("s3_resume_key", "vault-super-secret-999")
         .expect("set vault secret");
     let conn: ConnectionConfig = serde_json::from_value(json!({
